@@ -560,6 +560,19 @@ function relationArm(
     BIND("${direction}" AS ?direction)`;
 }
 
+/** CELLAR's no-date placeholders formatted for a SPARQL `NOT IN (...)` filter. */
+const UNDATED_PLACEHOLDER_LITERALS = UNDATED_PLACEHOLDERS.map((date) => `"${date}"`).join(', ');
+
+/**
+ * Filtered `OPTIONAL` reading a national implementing measure's notification date
+ * while excluding CELLAR's undated placeholders before `MIN`/`MAX` aggregation so
+ * placeholders cannot dominate `MIN` on directives with mixed real and placeholder
+ * notification dates (#221).
+ */
+function notificationDateOptional(subject: string, variable: string): string {
+  return `OPTIONAL {\n    ${subject} cdm:measure_national_implementing_date_notification ${variable} .\n    FILTER(STR(${variable}) NOT IN (${UNDATED_PLACEHOLDER_LITERALS}))\n  }`;
+}
+
 /**
  * Build a single-relation-type SPARQL query, ordered by the related work's
  * document date DESC, then by work URI, and paged (LIMIT + OFFSET).
@@ -613,19 +626,6 @@ function relationArm(
  * joining the versions' CELEX literals instead was timed at 51–117 s on Charter Article
  * 47; the `VALUES` arm answers in well under a second there.
  */
-/** CELLAR's no-date placeholders formatted for a SPARQL `NOT IN (...)` filter. */
-const UNDATED_PLACEHOLDER_LITERALS = UNDATED_PLACEHOLDERS.map((date) => `"${date}"`).join(', ');
-
-/**
- * Filtered `OPTIONAL` reading a national implementing measure's notification date
- * while excluding CELLAR's undated placeholders before `MIN`/`MAX` aggregation so
- * placeholders cannot dominate `MIN` on directives with mixed real and placeholder
- * notification dates (#221).
- */
-function notificationDateOptional(subject: string, variable: string): string {
-  return `OPTIONAL {\n    ${subject} cdm:measure_national_implementing_date_notification ${variable} .\n    FILTER(STR(${variable}) NOT IN (${UNDATED_PLACEHOLDER_LITERALS}))\n  }`;
-}
-
 function buildRelationQuery(
   workUri: string,
   spec: { predicate: string; direction: Direction },
@@ -978,6 +978,17 @@ function continuationQuery(
 }
 
 /**
+ * True when an error from a best-effort follow-up query is a CELLAR failure that may
+ * degrade cleanly rather than ending the call (never a caller abort, `RequestCancelled`,
+ * or non-`McpError`).
+ */
+function isDegradableCellarError(error: unknown, signal: AbortSignal): error is McpError {
+  return (
+    !signal.aborted && error instanceof McpError && error.code !== JsonRpcErrorCode.RequestCancelled
+  );
+}
+
+/**
  * Traverse the requested CDM relation types for a work — one query per type, run
  * concurrently — and return de-duplicated relations tagged with their type and
  * direction. Each type is resolved through its own query (and its own LIMIT) so
@@ -1257,11 +1268,6 @@ export async function traverseRelations(
     }
   }
 
-  const isDegradableCellarError = (error: unknown): error is McpError =>
-    !ctx.signal.aborted &&
-    error instanceof McpError &&
-    error.code !== JsonRpcErrorCode.RequestCancelled;
-
   const provisionsUnavailable: RelationType[] = [];
   let countriesUnavailable = false;
   const followUps: Promise<void>[] = [];
@@ -1277,7 +1283,7 @@ export async function traverseRelations(
           } catch (error) {
             // Best effort: rows stay, without provisions, and the type is reported.
             // Cancellation and anything that is not a CELLAR failure still end the call.
-            if (!isDegradableCellarError(error)) throw error;
+            if (!isDegradableCellarError(error, ctx.signal)) throw error;
             ctx.log.warning('Provisions follow-up failed; rows returned without them', {
               relationType: type,
               error: error.message,
@@ -1320,7 +1326,7 @@ export async function traverseRelations(
           } catch (error) {
             // Best effort: rows stay with parsed title fields, without countries.
             // Caller abort, RequestCancelled, and non-CELLAR failures still end the call.
-            if (!isDegradableCellarError(error)) throw error;
+            if (!isDegradableCellarError(error, ctx.signal)) throw error;
             ctx.log.warning('Case-law countries follow-up failed; rows returned without them', {
               error: error.message,
             });
@@ -1413,13 +1419,7 @@ export async function summarizeTransposition(
   try {
     bindings = await svc.query(query, ctx);
   } catch (error) {
-    if (
-      ctx.signal.aborted ||
-      !(error instanceof McpError) ||
-      error.code === JsonRpcErrorCode.RequestCancelled
-    ) {
-      throw error;
-    }
+    if (!isDegradableCellarError(error, ctx.signal)) throw error;
     ctx.log.warning('Transposition summary failed; page returned without it', {
       error: error.message,
     });
