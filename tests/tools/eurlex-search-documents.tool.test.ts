@@ -3431,12 +3431,12 @@ SELECT
     );
 
     /**
-     * The typed, undated search's size at a measured input: the request with a
-     * 600-character keyword, 8,131 bytes, was answered by CELLAR on 2026-11-17; the one
-     * with 700 characters is 8,676 bytes and refused before it is sent.
+     * The typed, undated search's size under raw UTF-8 application/sparql-query (#214):
+     * 600-character (4,934 bytes) and 700-character (5,123 bytes) Greek keywords both
+     * fit and send, while a 2,500-character keyword exceeds 8,192 bytes and is refused unsent.
      */
-    it('sends an undated PROP search with include_consolidated and a 600-character Greek keyword, and refuses one of 700 unsent', async () => {
-      /** Ten title words, each Greek letter six bytes once form-encoded. */
+    it('sends an undated PROP search with include_consolidated for 600- and 700-character Greek keywords, and refuses 2,500 unsent', async () => {
+      /** Ten title words, each Greek letter two bytes in raw UTF-8. */
       const words =
         'προστασία δεδομένων κανονισμός συμβούλιο ευρωπαϊκό κοινοβούλιο οδηγία τροποποίηση ενέργεια αγορά';
       const keywordOf = (length: number) =>
