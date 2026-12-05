@@ -6,14 +6,19 @@
  * @module tests/services/act-citation.test
  */
 
-import { describe, expect, it } from 'vitest';
+import { JsonRpcErrorCode, McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { describe, expect, it, vi } from 'vitest';
 import {
+  actAmendmentsQuery,
   actCitationQuery,
   dateAmendmentsQuery,
+  fetchUnmergedAmendments,
   formatOjReference,
   type OjFacts,
   readActCitation,
   readDateAmendments,
+  readUnmergedAmendments,
 } from '@/services/cellar-sparql/act-citation.js';
 import { encodedComment } from '../fixtures/cellar-consolidations.js';
 import { bestCpuMs, CPU_TIMED_TEST_TIMEOUT_MS } from '../helpers/cpu-time.js';
@@ -583,6 +588,214 @@ describe('amending acts of a date-setting article (#188)', () => {
     // CELLAR's aggregate for an act with no date of effect.
     expect(readDateAmendments(rows, citation('||'))).toEqual([]);
     expect(readDateAmendments(rows, citation(effectItem('2020-01-01', 'EV')))).toEqual([]);
+  });
+});
+
+describe('unmerged amending acts on a current consolidated text (#217)', () => {
+  const OWL = RegExp.escape('http://www.w3.org/2002/07/owl#');
+  const ANNOTATION = RegExp.escape('http://publications.europa.eu/ontology/annotation#');
+  const query = actAmendmentsQuery(ACT);
+
+  const row = (
+    celex: string,
+    opts: { docDate?: string; eifDate?: string; effectCode?: string; rawType?: string } = {},
+  ) => ({
+    amendingCelex: literal(celex),
+    ...(opts.docDate ? { docDate: literal(opts.docDate) } : {}),
+    ...(opts.eifDate ? { eifDate: literal(opts.eifDate) } : {}),
+    ...(opts.rawType
+      ? { effectType: literal(opts.rawType) }
+      : opts.effectCode
+        ? { effectType: literal(`{${opts.effectCode}|${FD_335}${opts.effectCode}}`) }
+        : {}),
+  });
+
+  it('queries incoming amends triples on the base act with optional dates and EV axiom, with no LIMIT', () => {
+    expect(query).toMatch(
+      /SELECT DISTINCT \?amendingCelex \?docDate \?eifDate \?effectType\s+WHERE \{/,
+    );
+    expect(query).toContain(`?amender cdm:resource_legal_amends_resource_legal <${ACT}> ;`);
+    expect(query).toContain('cdm:resource_legal_id_celex ?amendingCelex .');
+    expect(query).toContain('OPTIONAL { ?amender cdm:work_date_document ?docDate . }');
+    expect(query).toMatch(
+      new RegExp(
+        `OPTIONAL \\{\\s*\\?amender cdm:resource_legal_date_entry-into-force \\?eifDate \\.\\s*OPTIONAL \\{\\s*\\?effectAxiom <${OWL}annotatedSource> \\?amender ;\\s*<${OWL}annotatedProperty> cdm:resource_legal_date_entry-into-force ;\\s*<${OWL}annotatedTarget> \\?eifDate ;\\s*<${ANNOTATION}type_of_date> \\?effectType \\.`,
+      ),
+    );
+    expect(query).not.toMatch(/\bLIMIT\b/i);
+    expect(query).not.toContain('GROUP BY');
+    expect(query).not.toContain('?amenderCelex');
+  });
+
+  it('prefers earliest real EV over retroactive MA, later MA, untyped EIF, and work_date_document', () => {
+    const rows = [
+      // Retroactive MA (2025-01-01) before asOf, EV (2026-11-23) after asOf -> EV wins.
+      row('32026R2382', { docDate: '2026-10-21', eifDate: '2025-01-01', effectCode: 'MA' }),
+      row('32026R2382', { docDate: '2026-10-21', eifDate: '2026-11-23', effectCode: 'EV' }),
+      // Merged staged act: EV equals asOf (2026-06-22), future MA (2028-06-22) must NOT trigger.
+      row('32026R1168', { docDate: '2026-06-01', eifDate: '2026-06-22', effectCode: 'EV' }),
+      row('32026R1168', { docDate: '2026-06-01', eifDate: '2028-06-22', effectCode: 'MA' }),
+      // Multiple real EV dates -> earliest EV wins.
+      row('32026R3000', { eifDate: '2026-12-20', effectCode: 'EV' }),
+      row('32026R3000', { eifDate: '2026-11-01', effectCode: 'EV' }),
+    ];
+    expect(readUnmergedAmendments(rows, '2026-06-22', '2026-12-05')).toEqual([
+      { celex: '32026R3000', date: '2026-11-01', status: 'in_force' },
+      { celex: '32026R2382', date: '2026-11-23', status: 'in_force' },
+    ]);
+  });
+
+  it('falls back from EV to earliest real entry-into-force, then to earliest real work_date_document', () => {
+    const rows = [
+      // Placeholder EV dropped -> falls back to earliest real EIF (MA).
+      row('32026R0100', { docDate: '2026-07-01', eifDate: '1001-01-01', effectCode: 'EV' }),
+      row('32026R0100', { docDate: '2026-07-01', eifDate: '2026-09-15', effectCode: 'MA' }),
+      row('32026R0100', { docDate: '2026-07-01', eifDate: '2027-01-01', effectCode: 'MA' }),
+      // Untyped EIF -> used ahead of work_date_document.
+      row('32026R0200', { docDate: '2026-07-05', eifDate: '2026-08-10T00:00:00Z' }),
+      // Only placeholder EIF -> falls back to work_date_document.
+      row('32026R0300', { docDate: '2026-10-02', eifDate: '1002-02-02', effectCode: 'EV' }),
+      // No EIF at all -> falls back to earliest real work_date_document.
+      row('32026R0400', { docDate: '2026-12-10' }),
+      row('32026R0400', { docDate: '2026-12-06' }),
+    ];
+    expect(readUnmergedAmendments(rows, '2026-06-22', '2026-12-05')).toEqual([
+      { celex: '32026R0200', date: '2026-08-10', status: 'in_force' },
+      { celex: '32026R0100', date: '2026-09-15', status: 'in_force' },
+      { celex: '32026R0300', date: '2026-10-02', status: 'in_force' },
+      { celex: '32026R0400', date: '2026-12-06', status: 'pending' },
+    ]);
+  });
+
+  it('omits amending acts with only placeholder, malformed, or missing dates, and skips rows with no CELEX', () => {
+    const rows = [
+      row('32026R9001', { docDate: '1001-01-01', eifDate: '1002-02-02', effectCode: 'EV' }),
+      row('32026R9002', { docDate: '1002-02-02', eifDate: '1001-01-01', effectCode: 'MA' }),
+      row('32026R9003'),
+      row('32026R9004', { docDate: 'not-a-date', eifDate: '' }),
+      { eifDate: literal('2026-10-01'), effectType: literal(`{EV|${FD_335}EV}`) },
+      row('32026R1221', { eifDate: '2026-09-12', effectCode: 'EV' }),
+    ];
+    expect(readUnmergedAmendments(rows, '2026-06-26', '2026-12-05')).toEqual([
+      { celex: '32026R1221', date: '2026-09-12', status: 'in_force' },
+    ]);
+  });
+
+  it('enforces strict > consolidatedAsOf, classifies <= today as in_force and > today as pending, and sorts by date then CELEX', () => {
+    const rows = [
+      row('32026R0001', { eifDate: '2026-06-22', effectCode: 'EV' }), // == asOf -> excluded
+      row('32026R0000', { eifDate: '2026-06-21', effectCode: 'EV' }), // < asOf -> excluded
+      row('32026R0005', { eifDate: '2026-12-05', effectCode: 'EV' }), // == today -> in_force
+      row('32026R0003', { eifDate: '2026-12-05', effectCode: 'EV' }), // == today -> in_force, sorts before R0005
+      row('32026R0006', { eifDate: '2026-12-06', effectCode: 'EV' }), // > today -> pending
+      row('32026R0004', { eifDate: '2026-12-06', effectCode: 'EV' }), // > today -> pending, sorts before R0006
+    ];
+    expect(readUnmergedAmendments(rows, '2026-06-22', '2026-12-05')).toEqual([
+      { celex: '32026R0003', date: '2026-12-05', status: 'in_force' },
+      { celex: '32026R0005', date: '2026-12-05', status: 'in_force' },
+      { celex: '32026R0004', date: '2026-12-06', status: 'pending' },
+      { celex: '32026R0006', date: '2026-12-06', status: 'pending' },
+    ]);
+    expect(readUnmergedAmendments(rows, '', '2026-12-05')).toEqual([]);
+    expect(readUnmergedAmendments([], '2026-06-22', '2026-12-05')).toEqual([]);
+  });
+
+  it('fetchUnmergedAmendments returns checked amendments on success and degrades to unchecked on CELLAR McpError', async () => {
+    const ctx = createMockContext();
+    const ok = await fetchUnmergedAmendments(
+      {
+        query: vi
+          .fn()
+          .mockResolvedValue([row('32026R1743', { eifDate: '2026-08-16', effectCode: 'EV' })]),
+      },
+      ACT,
+      '2025-04-14',
+      '2026-12-05',
+      ctx,
+    );
+    expect(ok).toEqual({
+      kind: 'checked',
+      amendments: [{ celex: '32026R1743', date: '2026-08-16', status: 'in_force' }],
+    });
+
+    const degraded = await fetchUnmergedAmendments(
+      {
+        query: vi
+          .fn()
+          .mockRejectedValue(
+            serviceUnavailable('CELLAR SPARQL query timed out', { reason: 'sparql_timeout' }),
+          ),
+      },
+      ACT,
+      '2025-04-14',
+      '2026-12-05',
+      ctx,
+    );
+    expect(degraded).toEqual({ kind: 'unchecked' });
+  });
+
+  it('fetchUnmergedAmendments rethrows AbortError, aborted ctx.signal, RequestCancelled, and programmer errors', async () => {
+    const abortCtx = createMockContext();
+    await expect(
+      fetchUnmergedAmendments(
+        {
+          query: vi
+            .fn()
+            .mockRejectedValue(new DOMException('The operation was aborted.', 'AbortError')),
+        },
+        ACT,
+        '2025-04-14',
+        '2026-12-05',
+        abortCtx,
+      ),
+    ).rejects.toThrow(/aborted/);
+
+    const cancelledCtx = createMockContext();
+    await expect(
+      fetchUnmergedAmendments(
+        {
+          query: vi
+            .fn()
+            .mockRejectedValue(
+              new McpError(JsonRpcErrorCode.RequestCancelled, 'Request cancelled'),
+            ),
+        },
+        ACT,
+        '2025-04-14',
+        '2026-12-05',
+        cancelledCtx,
+      ),
+    ).rejects.toThrow(/cancelled/);
+
+    const controller = new AbortController();
+    controller.abort();
+    const signaledCtx = createMockContext({ signal: controller.signal });
+    await expect(
+      fetchUnmergedAmendments(
+        {
+          query: vi
+            .fn()
+            .mockRejectedValue(
+              serviceUnavailable('aborted mid-flight', { reason: 'sparql_timeout' }),
+            ),
+        },
+        ACT,
+        '2025-04-14',
+        '2026-12-05',
+        signaledCtx,
+      ),
+    ).rejects.toThrow(/aborted mid-flight/);
+
+    const bugCtx = createMockContext();
+    await expect(
+      fetchUnmergedAmendments(
+        { query: vi.fn().mockRejectedValue(new TypeError('unexpected programmer error')) },
+        ACT,
+        '2025-04-14',
+        '2026-12-05',
+        bugCtx,
+      ),
+    ).rejects.toThrow(TypeError);
   });
 });
 

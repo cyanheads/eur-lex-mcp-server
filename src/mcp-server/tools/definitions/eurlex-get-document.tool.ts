@@ -20,8 +20,10 @@ import {
   type DateOfEffect,
   dateAmendmentsQuery,
   EFFECT_TYPE_VALUES,
+  fetchUnmergedAmendments,
   readActCitation,
   readDateAmendments,
+  type UnmergedAmendmentsResult,
 } from '@/services/cellar-sparql/act-citation.js';
 import { type CaseLawFacts, fetchCaseLawFacts } from '@/services/cellar-sparql/case-law-facts.js';
 import {
@@ -55,7 +57,7 @@ import {
   PROCEDURE_STATUS_VALUES,
 } from '@/services/cellar-sparql/legislative-procedures.js';
 import {
-  type ConsolidationBase,
+  type ConsolidationContext,
   findConsolidation,
   isConsolidatedCelex,
 } from '@/services/cellar-sparql/relation-traversal.js';
@@ -244,6 +246,33 @@ function dateAmendmentNotice(amendments: DateAmendment[], currentCelex?: string)
     ? `confirm them in the current consolidated version, ${currentCelex} (current_consolidated_celex), or, for an amendment it does not merge yet, in ${amendingActs}.`
     : `confirm them in ${amendingActs}.`;
   return `${several ? 'Amending acts' : 'An amending act'} changed ${articleCount === 1 ? 'an article' : 'articles'} setting dates listed in dates_of_effect: ${LIST.format(named)}. CELLAR may not have updated those dates; ${confirm}`;
+}
+
+/**
+ * The notice for amending acts dated after `consolidatedAsOf` that CELLAR records on the
+ * base act but the current consolidated version (`currentCelex`) does not merge yet
+ * (#217), or an unchecked disclosure when CELLAR failed to answer the check.
+ */
+function unmergedAmendmentNotice(
+  check: UnmergedAmendmentsResult,
+  currentCelex: string,
+  consolidatedAsOf: string,
+  baseCelex?: string,
+): string | undefined {
+  if (check.kind === 'unchecked') {
+    const target = baseCelex ? ` on ${baseCelex}` : '';
+    return `CELLAR did not answer whether later amending acts remain unmerged in ${currentCelex} (as of ${consolidatedAsOf}); check eurlex_get_relations${target} with relation_types ["amended_by"] or retry.`;
+  }
+  const { amendments } = check;
+  if (amendments.length === 0) return;
+  const named = amendments.map(
+    ({ celex, date, status }) =>
+      `${celex} (${date}, ${status === 'in_force' ? 'in force' : 'pending'})`,
+  );
+  const several = amendments.length > 1;
+  const anyInForce = amendments.some((a) => a.status === 'in_force');
+  const action = anyInForce ? 'to verify current wording' : 'for upcoming changes';
+  return `Consolidated version ${currentCelex} (as of ${consolidatedAsOf}) does not merge ${several ? 'later amending acts' : 'a later amending act'}: ${LIST.format(named)}. Fetch ${several ? 'the amending acts' : 'the amending act'} ${action}.`;
 }
 
 /** Sparse national-measure citation facts retain CELLAR's lexical strings. */
@@ -703,7 +732,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       .boolean()
       .optional()
       .describe(
-        'Whether a newer consolidated version (an unofficial reading aid merging later amendments) than the text served is in effect, so this text may lack those amendments. False when the text served is the newest consolidated version in effect, or a consolidated version dated after it that does not apply yet. Not a repeal/replacement signal — the base act remains the law and may still be in force (see in_force). Present whenever the act has a consolidated version in effect; absent otherwise.',
+        'Whether a newer consolidated version (an unofficial reading aid merging later amendments) than the text served is in effect, so this text may lack those amendments. False when the text served is the newest consolidated version in effect (check notice for any later amending acts after consolidated_as_of not yet merged into it), or a consolidated version dated after it that does not apply yet. Not a repeal/replacement signal — the base act remains the law and may still be in force (see in_force). Present whenever the act has a consolidated version in effect; absent otherwise.',
       ),
     current_consolidated_celex: z
       .string()
@@ -912,7 +941,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       .string()
       .optional()
       .describe(
-        'How to retrieve the remaining document content; when select.annexes asked for "ANNEX" on an act whose annexes are numbered, which numbers select one; when work_uri names an expression or manifestation, the work served in its place; when a work_uri carries several CELEX numbers, how many it carries and which one was served; when no consolidated version is in effect yet, that the consolidated text served does not apply yet, or that resolve "current_consolidated" served the base act; when resolve "current_consolidated" served a consolidated version in place of a consolidated CELEX that names no work, which version, of which act; and, when an amending act changed an article setting a date listed in dates_of_effect, that act\'s CELEX and the article, since CELLAR may not have updated the date, with where to confirm it.',
+        'How to retrieve the remaining document content; when select.annexes asked for "ANNEX" on an act whose annexes are numbered, which numbers select one; when work_uri names an expression or manifestation, the work served in its place; when a work_uri carries several CELEX numbers, how many it carries and which one was served; when no consolidated version is in effect yet, that the consolidated text served does not apply yet, or that resolve "current_consolidated" served the base act; when resolve "current_consolidated" served a consolidated version in place of a consolidated CELEX that names no work, which version, of which act; when serving current_consolidated_celex and CELLAR records later amending acts after consolidated_as_of (or fails to answer that check), each unmerged amending act\'s CELEX, effective date, and in-force or pending status; and, when an amending act changed an article setting a date listed in dates_of_effect, that act\'s CELEX and the article, since CELLAR may not have updated the date, with where to confirm it.',
       ),
     limit_clamp: limitClampEnrichment,
   },
@@ -1093,6 +1122,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
 
     const language = input.language as EurLexLanguage;
     const format = input.format as ContentFormat;
+    const today = new Date().toISOString().slice(0, 10);
 
     // Metadata fetch (#33): one query per multi-valued dimension, never a
     // cross-product. The old single query was a LIMIT-20 cross-product of author ×
@@ -1109,20 +1139,27 @@ export const eurlex_get_document = tool('eurlex_get_document', {
     // A consolidated text records none of its act's metadata — its author is the
     // Publications Office's provisional-data code, with no in-force flag, subjects,
     // or legal basis — so those come from its linked base act (#110), while its
-    // identity (type, date, title, work) stays its own. `base` arrives from the
-    // consolidation lookup, awaited alongside the resolution so it adds no serial
-    // round trip.
+    // identity (type, date, title, work) stays its own. `consolidationContext`
+    // arrives from the consolidation lookup, awaited alongside the resolution so it
+    // adds no serial round trip, and also tells whether this call is serving
+    // `current_consolidated_celex` so unmerged amending acts (#217) ride the same
+    // metadata batch.
     const fetchMetadata = async (
       celex: string,
-      base: Promise<ConsolidationBase | undefined> | undefined,
+      consolidationContext: Promise<ConsolidationContext> | undefined,
     ) => {
-      const [resolved, baseAct] = await Promise.all([
+      const [resolved, consolidationData] = await Promise.all([
         resolveCelexWorks(sparqlSvc, [celex], ctx),
-        base,
+        consolidationContext,
       ]);
+      const baseAct = consolidationData?.base;
       const workUri = resolved.get(celex);
       if (!workUri) return null;
       const actWork = baseAct?.workUri ?? workUri;
+      const currentConsolidated =
+        baseAct && consolidationData?.current?.celex === celex
+          ? consolidationData.current
+          : undefined;
       // Two of the in-force reasons (#111) ride the core query as aggregates: the
       // latest end of validity and the CELEX of every act explicitly repealing this
       // one. The end date aggregates over STR(): CELLAR computes a grouped MIN/MAX
@@ -1241,6 +1278,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
         caseLawFacts,
         procedures,
         dateAmendmentBindings,
+        unmergedAmendments,
       ] = await Promise.all([
         sparqlSvc.query(coreQuery, ctx),
         sparqlSvc.query(citationQuery, ctx),
@@ -1251,6 +1289,9 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
         caseLaw ? fetchCaseLawFacts(sparqlSvc, [workUri], ctx) : Promise.resolve(undefined),
         caseLaw ? Promise.resolve([]) : fetchLegislativeProcedures(sparqlSvc, actWork, ctx),
         caseLaw ? Promise.resolve([]) : sparqlSvc.query(dateAmendmentsQuery(actWork), ctx),
+        currentConsolidated && !caseLaw
+          ? fetchUnmergedAmendments(sparqlSvc, actWork, currentConsolidated.asOf, today, ctx)
+          : Promise.resolve(undefined),
       ]);
 
       /** One entry per distinct URI, carrying the companion literal when bound. */
@@ -1320,6 +1361,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
         caseLawFacts: caseLawFacts?.get(workUri),
         procedures,
         dateAmendments: readDateAmendments(dateAmendmentBindings, citationBindings[0]),
+        unmergedAmendments,
       };
     };
 
@@ -1337,8 +1379,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
     // — an inherent serial step on the opt-in path only. Whichever text is served,
     // the lookup's base act is its base when it is a consolidated text.
     const consolidation = findConsolidation(sparqlSvc, requestedCelex, ctx);
-    const baseOf = (celex: string) =>
-      isConsolidatedCelex(celex) ? consolidation.then((c) => c.base) : undefined;
+    const contextOf = (celex: string) => (isConsolidatedCelex(celex) ? consolidation : undefined);
 
     let servedCelex = requestedCelex;
     let metaResult: Awaited<ReturnType<typeof fetchMetadata>>;
@@ -1349,12 +1390,15 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
       context = await consolidation;
       servedCelex = context.current?.celex ?? requestedCelex;
       [metaResult, body] = await Promise.all([
-        fetchMetadata(servedCelex, baseOf(servedCelex)),
+        fetchMetadata(
+          servedCelex,
+          isConsolidatedCelex(servedCelex) ? Promise.resolve(context) : undefined,
+        ),
         fetchBody(servedCelex),
       ]);
     } else {
       [metaResult, body, context] = await Promise.all([
-        fetchMetadata(requestedCelex, baseOf(requestedCelex)),
+        fetchMetadata(requestedCelex, contextOf(requestedCelex)),
         fetchBody(requestedCelex),
         consolidation,
       ]);
@@ -1385,7 +1429,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
         servedCelex = celex;
         context = { base, current: { celex, asOf } };
         [metaResult, body] = await Promise.all([
-          fetchMetadata(celex, Promise.resolve(base)),
+          fetchMetadata(celex, Promise.resolve(context)),
           fetchBody(celex),
         ]);
         resolvedNotice = `No CELLAR work holds ${requestedCelex}, so resolve "current_consolidated" served ${celex}, the current consolidated version of ${base.celex}.`;
@@ -1517,7 +1561,6 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
     // act in force can still be the target of a partial repeal — and only the parts
     // that explain it: an entry into force still ahead (UTC today), and an end of
     // validity (the query already excludes CELLAR's open-ended placeholder).
-    const today = new Date().toISOString().slice(0, 10);
     if (metaResult.inForce === false) {
       if (metaResult.repealedBy.length > 0) result.repealed_by = metaResult.repealedBy;
       if (metaResult.entryIntoForce && metaResult.entryIntoForce > today) {
@@ -1563,6 +1606,16 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
     } else if (!current && context.pending && input.resolve === 'current_consolidated') {
       consolidationNotice = `No consolidated version of ${requestedCelex} is in effect yet (${context.pending.celex} applies from ${context.pending.asOf}), so resolve "current_consolidated" served the base act.`;
     }
+    // #217: amending acts dated after consolidated_as_of not yet merged into current_consolidated_celex.
+    const unmergedNotice =
+      current && servedCelex === current.celex && metaResult.unmergedAmendments
+        ? unmergedAmendmentNotice(
+            metaResult.unmergedAmendments,
+            current.celex,
+            current.asOf,
+            context.base?.celex,
+          )
+        : undefined;
     // #188: a date of effect an amending act may have moved since CELLAR recorded it.
     const amendmentNotice =
       metaResult.dateAmendments.length > 0
@@ -1686,8 +1739,8 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
     // discloses through this enrichment alone and points at the per-section
     // addresses instead (#80).
     // Both write the one notice field, so the numbered-annex (#156), served-in-place
-    // (#196), consolidation (#109), served-CELEX (#104), and amended-date (#188)
-    // notices ride behind it.
+    // (#196), consolidation (#109), served-CELEX (#104), unmerged-amendment (#217),
+    // and amended-date (#188) notices ride behind it.
     const omissionNotice = result.content_omissions
       ? `The source body omits ${result.content_omissions.tables} table(s), represented by table placeholders. This count covers the full source, including sections outside this view; pagination does not recover those tables. Consult an alternative representation where available.`
       : undefined;
@@ -1702,6 +1755,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
       resolvedNotice,
       consolidationNotice,
       celexNotice,
+      unmergedNotice,
       amendmentNotice,
     ]
       .filter(Boolean)

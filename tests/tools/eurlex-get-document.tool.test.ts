@@ -4053,6 +4053,7 @@ describe('eurlex_get_document', () => {
           'eurovoc',
           'procedures',
           'date_amendments',
+          'unmerged_amendments',
         ),
       );
       expect(queries.join('\n')).not.toMatch(/STR\(\?\w+\)\s*=/);
@@ -6942,5 +6943,346 @@ describe('eurlex_get_document sparql_timeout recovery (#177)', () => {
     expect(mockSparqlQuery.mock.calls.length).toBeGreaterThan(1);
     expect(data).toMatchObject({ reason: 'sparql_timeout', retryable: true });
     expect(data.recovery?.hint).toBe(CONTRACT);
+  });
+});
+
+// --- #217: unmerged amending acts on the current consolidated text ---
+
+describe('eurlex_get_document unmerged amending acts on current consolidated text (#217)', () => {
+  const FD_335 = 'http://publications.europa.eu/resource/authority/fd_335/';
+  const literal = (value: string) => ({ type: 'literal', value });
+  const amenderRow = (
+    celex: string,
+    opts: { docDate?: string; eifDate?: string; effectCode?: string } = {},
+  ) => ({
+    amendingCelex: literal(celex),
+    ...(opts.docDate ? { docDate: literal(opts.docDate) } : {}),
+    ...(opts.eifDate ? { eifDate: literal(opts.eifDate) } : {}),
+    ...(opts.effectCode
+      ? { effectType: literal(`{${opts.effectCode}|${FD_335}${opts.effectCode}}`) }
+      : {}),
+  });
+
+  const isUnmergedQuery = (q: string) =>
+    !isDateAmendmentsQuery(q) && q.includes('cdm:resource_legal_amends_resource_legal');
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-05T12:00:00Z'));
+    mockSparqlQuery.mockReset();
+    mockFetchContent.mockReset();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const routeWithAmenders = (
+    byWork: Record<string, Record<string, { type: string; value: string }>[]>,
+  ) => {
+    mockSparqlQuery.mockImplementation((q: string) => {
+      if (isUnmergedQuery(q)) {
+        for (const [workUri, rows] of Object.entries(byWork)) {
+          if (q.includes(`<${workUri}>`)) return Promise.resolve(rows);
+        }
+        return Promise.resolve([]);
+      }
+      return fakeConsolidationCellar(q);
+    });
+  };
+
+  const call = (args: Record<string, unknown>) =>
+    runToolContract(eurlex_get_document, { content_mode: 'metadata_only', ...args });
+  const noticeOf = (result: Awaited<ReturnType<typeof call>>) =>
+    (result.structuredContent as { notice?: string }).notice;
+  const textOf = (result: Awaited<ReturnType<typeof call>>) =>
+    result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+  const sent = () => mockSparqlQuery.mock.calls.map((c) => c[0] as string);
+
+  // Characterization: non-consolidated, superseded, future-dated, unconsolidated, and case-law
+  // works send no unmerged-amendments query and carry no unmerged-amendment notice.
+  it.each([
+    ['base act', { celex_number: '32016R0679' }],
+    ['superseded consolidated text', { celex_number: '02024R1689-20240712' }],
+    ['future-dated consolidated text', { celex_number: '02002L0087-20270130' }],
+    ['unconsolidated act', { celex_number: '32026R2099' }],
+    ['case law', { celex_number: '62012CJ0131' }],
+  ])('characterization: %s sends no unmerged-amendments query', async (_label, args) => {
+    routeWithAmenders({
+      [WORK.gdpr]: [amenderRow('32026R1743', { eifDate: '2026-08-16', effectCode: 'EV' })],
+      [WORK.aiAct]: [amenderRow('32026R9001', { eifDate: '2026-10-01', effectCode: 'EV' })],
+      [WORK.ets]: [amenderRow('32026R9002', { eifDate: '2026-10-01', effectCode: 'EV' })],
+    });
+    const result = await call(args);
+    expect(result.isError).toBeFalsy();
+    expect(sent().filter(isUnmergedQuery)).toEqual([]);
+    expect(noticeOf(result) ?? '').not.toContain('does not merge a later amending act');
+    expect(noticeOf(result) ?? '').not.toContain('does not merge later amending acts');
+  });
+
+  it('resolve "current_consolidated" emits a notice naming an unmerged in-force amending act and omits merged staged acts', async () => {
+    routeWithAmenders({
+      [WORK.gdpr]: [
+        // Merged staged act: EV matches consolidated_as_of (2016-05-04), later MA dates must not false-positive.
+        amenderRow('32025R0517', {
+          docDate: '2016-04-01',
+          eifDate: '2016-05-04',
+          effectCode: 'EV',
+        }),
+        amenderRow('32025R0517', {
+          docDate: '2016-04-01',
+          eifDate: '2028-07-01',
+          effectCode: 'MA',
+        }),
+        // Unmerged amending act: EV after 2016-05-04 and <= today (2026-12-05).
+        amenderRow('32026R1743', {
+          docDate: '2026-07-10',
+          eifDate: '2026-08-16',
+          effectCode: 'EV',
+        }),
+        amenderRow('32026R1743', {
+          docDate: '2026-07-10',
+          eifDate: '2030-07-01',
+          effectCode: 'MA',
+        }),
+      ],
+    });
+
+    const result = await call({ celex_number: '32016R0679', resolve: 'current_consolidated' });
+    expect(result.isError).toBeFalsy();
+    const expected =
+      'Consolidated version 02016R0679-20160504 (as of 2016-05-04) does not merge a later amending act: 32026R1743 (2026-08-16, in force). Fetch the amending act to verify current wording.';
+    expect(noticeOf(result)).toBe(expected);
+    expect(textOf(result)).toContain(expected);
+    expect(noticeOf(result)).not.toContain('32025R0517');
+  });
+
+  it('direct as_requested fetch of current_consolidated_celex emits the same notice and queries the base act', async () => {
+    routeWithAmenders({
+      [WORK.gdpr]: [
+        amenderRow('32026R1743', {
+          docDate: '2026-07-10',
+          eifDate: '2026-08-16',
+          effectCode: 'EV',
+        }),
+      ],
+    });
+
+    const result = await call({ celex_number: '02016R0679-20160504' });
+    expect(result.isError).toBeFalsy();
+    const expected =
+      'Consolidated version 02016R0679-20160504 (as of 2016-05-04) does not merge a later amending act: 32026R1743 (2026-08-16, in force). Fetch the amending act to verify current wording.';
+    expect(noticeOf(result)).toBe(expected);
+    expect(textOf(result)).toContain(expected);
+    const query = sent().find(isUnmergedQuery) as string;
+    expect(query).toContain(`<${WORK.gdpr}>`);
+    expect(query).not.toContain(`<${ACTS['02016R0679-20160504']?.uri}>`);
+  });
+
+  it('classifies in-force vs pending, keeps retroactive-MA acts by EV, drops placeholders/undated, and sorts by date then CELEX', async () => {
+    routeWithAmenders({
+      [WORK.ets]: [
+        // Merged staged act: EV == consolidated_as_of (2024-01-09), future MA excluded.
+        amenderRow('32024R1168', {
+          docDate: '2024-01-01',
+          eifDate: '2024-01-09',
+          effectCode: 'EV',
+        }),
+        amenderRow('32024R1168', {
+          docDate: '2024-01-01',
+          eifDate: '2028-06-22',
+          effectCode: 'MA',
+        }),
+        // Retroactive MA before asOf, EV after asOf -> kept by EV.
+        amenderRow('32026R2382', {
+          docDate: '2026-10-21',
+          eifDate: '2023-01-01',
+          effectCode: 'MA',
+        }),
+        amenderRow('32026R2382', {
+          docDate: '2026-10-21',
+          eifDate: '2026-11-23',
+          effectCode: 'EV',
+        }),
+        // Boundary: effective date == today (2026-12-05) -> in force.
+        amenderRow('32026R2501', { eifDate: '2026-12-05', effectCode: 'EV' }),
+        // Pending (> today) with tie on date to verify CELEX tie-break.
+        amenderRow('32026R2593', { eifDate: '2026-12-16', effectCode: 'EV' }),
+        amenderRow('32026R2530', { eifDate: '2026-12-07', effectCode: 'EV' }),
+        amenderRow('32026R2510', { eifDate: '2026-12-07', effectCode: 'EV' }),
+        // Placeholders only -> never reported.
+        amenderRow('32026R9999', {
+          docDate: '1001-01-01',
+          eifDate: '1002-02-02',
+          effectCode: 'EV',
+        }),
+      ],
+    });
+
+    const result = await call({ celex_number: '32002L0087', resolve: 'current_consolidated' });
+    expect(result.isError).toBeFalsy();
+    const expected =
+      'Consolidated version 02002L0087-20240109 (as of 2024-01-09) does not merge later amending acts: 32026R2382 (2026-11-23, in force), 32026R2501 (2026-12-05, in force), 32026R2510 (2026-12-07, pending), 32026R2530 (2026-12-07, pending), and 32026R2593 (2026-12-16, pending). Fetch the amending acts to verify current wording.';
+    expect(noticeOf(result)).toBe(expected);
+    expect(textOf(result)).toContain(expected);
+    expect(noticeOf(result)).not.toContain('32024R1168');
+    expect(noticeOf(result)).not.toContain('32026R9999');
+    expect(noticeOf(result)).not.toMatch(/1001-01-01|1002-02-02/);
+  });
+
+  it('uses upcoming-changes guidance when every unmerged amending act is pending', async () => {
+    routeWithAmenders({
+      [WORK.gdpr]: [amenderRow('32026R2530', { eifDate: '2026-12-07', effectCode: 'EV' })],
+    });
+
+    const result = await call({ celex_number: '02016R0679-20160504' });
+    const expected =
+      'Consolidated version 02016R0679-20160504 (as of 2016-05-04) does not merge a later amending act: 32026R2530 (2026-12-07, pending). Fetch the amending act for upcoming changes.';
+    expect(noticeOf(result)).toBe(expected);
+    expect(textOf(result)).toContain(expected);
+  });
+
+  it('coexists with #188 dates_of_effect notice and truncation guidance on both surfaces', async () => {
+    routeWithAmenders({
+      [WORK.aiAct]: [amenderRow('32026R9001', { eifDate: '2026-10-01', effectCode: 'EV' })],
+    });
+    const unmerged =
+      'Consolidated version 02024R1689-20260727 (as of 2026-07-27) does not merge a later amending act: 32026R9001 (2026-10-01, in force). Fetch the amending act to verify current wording.';
+    const dateAmended =
+      'An amending act changed an article setting dates listed in dates_of_effect: 32026R1744 (Article 113). CELLAR may not have updated those dates; confirm them in the current consolidated version, 02024R1689-20260727 (current_consolidated_celex), or, for an amendment it does not merge yet, in the amending act.';
+
+    const meta = await call({ celex_number: '02024R1689-20260727' });
+    expect(noticeOf(meta)).toBe(`${unmerged} ${dateAmended}`);
+    expect(textOf(meta)).toContain(`${unmerged} ${dateAmended}`);
+
+    mockFetchContent.mockResolvedValue({
+      content: 'Article 113 Entry into force and application',
+      contentAvailable: true,
+      language: 'EN',
+      format: 'html',
+    });
+    const cut = await call({
+      celex_number: '32024R1689',
+      resolve: 'current_consolidated',
+      content_mode: 'paged',
+      limit: 10,
+    });
+    expect(noticeOf(cut)).toBe(
+      `More document content is available. Continue with content_mode="paged" and offset=10. ${unmerged} ${dateAmended}`,
+    );
+    expect(textOf(cut)).toContain(unmerged);
+    expect(textOf(cut)).toContain(dateAmended);
+  });
+
+  it('keeps structuredContent.notice raw and escapes markdown-significant text only in content[]', async () => {
+    routeWithAmenders({
+      [WORK.gdpr]: [amenderRow('32026R0001*a*', { eifDate: '2026-08-16', effectCode: 'EV' })],
+    });
+
+    const result = await call({ celex_number: '02016R0679-20160504' });
+    expect(noticeOf(result)).toContain('32026R0001*a* (2026-08-16, in force)');
+    expect(noticeOf(result)).not.toContain('\\*');
+    expect(textOf(result)).toContain('32026R0001\\*a\\* (2026-08-16, in force)');
+  });
+
+  it('emits no notice when all amending acts are on or before consolidated_as_of', async () => {
+    routeWithAmenders({
+      [WORK.gdpr]: [amenderRow('32016R0001', { eifDate: '2016-05-04', effectCode: 'EV' })],
+    });
+
+    const result = await call({ celex_number: '02016R0679-20160504' });
+    expect(result.isError).toBeFalsy();
+    expect(noticeOf(result)).toBeUndefined();
+    expect(sent().filter(isUnmergedQuery)).toHaveLength(1);
+  });
+
+  it('runs the check on the #196 miss-recovery current_consolidated path alongside resolvedNotice', async () => {
+    mockSparqlQuery.mockImplementation((q: string) => {
+      if (isUnmergedQuery(q)) {
+        return Promise.resolve([
+          amenderRow('32026R1743', { eifDate: '2026-08-16', effectCode: 'EV' }),
+        ]);
+      }
+      if (q.includes('AS ?carriesCore)')) {
+        return Promise.resolve([
+          {
+            baseWorkUri: literal(WORK.gdpr),
+            baseCelex: literal('32016R0679'),
+            current: literal('2016-05-04|02016R0679-20160504'),
+            carriesCore: literal('1'),
+          },
+        ]);
+      }
+      return fakeConsolidationCellar(q);
+    });
+
+    const result = await call({ celex_number: '02016R0679', resolve: 'current_consolidated' });
+    expect(result.isError).toBeFalsy();
+    expect(noticeOf(result)).toContain(
+      'No CELLAR work holds 02016R0679, so resolve "current_consolidated" served 02016R0679-20160504, the current consolidated version of 32016R0679.',
+    );
+    expect(noticeOf(result)).toContain(
+      'Consolidated version 02016R0679-20160504 (as of 2016-05-04) does not merge a later amending act: 32026R1743 (2026-08-16, in force). Fetch the amending act to verify current wording.',
+    );
+  });
+
+  it('runs concurrently with the core and citation queries inside fetchMetadata', async () => {
+    const { promise: issued, resolve: markIssued } = Promise.withResolvers<void>();
+    mockSparqlQuery.mockImplementation(async (q: string) => {
+      if (isUnmergedQuery(q)) {
+        markIssued();
+        return [amenderRow('32026R1743', { eifDate: '2026-08-16', effectCode: 'EV' })];
+      }
+      if (q.includes('cdm:work_has_resource-type') || q.includes('AS ?datesOfEffect)')) {
+        await Promise.race([
+          issued,
+          new Promise((_, reject) =>
+            setTimeout(
+              () => reject(new Error('unmerged-amendments query waited on metadata')),
+              200,
+            ),
+          ),
+        ]);
+      }
+      return fakeConsolidationCellar(q);
+    });
+
+    const result = await call({ celex_number: '02016R0679-20160504' });
+    expect(result.isError).toBeFalsy();
+    expect(noticeOf(result)).toContain('32026R1743 (2026-08-16, in force)');
+  });
+
+  it('degrades gracefully on CELLAR failure and discloses that later amendments went unchecked', async () => {
+    const timeout = serviceUnavailable('CELLAR SPARQL query timed out after 55000ms', {
+      reason: 'sparql_timeout',
+    });
+    mockSparqlQuery.mockImplementation((q: string) =>
+      isUnmergedQuery(q) ? Promise.reject(timeout) : fakeConsolidationCellar(q),
+    );
+
+    const result = await call({ celex_number: '02016R0679-20160504' });
+    expect(result.isError).toBeFalsy();
+    const expected =
+      'CELLAR did not answer whether later amending acts remain unmerged in 02016R0679-20160504 (as of 2016-05-04); check eurlex_get_relations on 32016R0679 with relation_types ["amended_by"] or retry.';
+    expect(noticeOf(result)).toBe(expected);
+    expect(textOf(result)).toContain(
+      'CELLAR did not answer whether later amending acts remain unmerged in 02016R0679-20160504 (as of 2016-05-04); check eurlex_get_relations on 32016R0679 with relation_types \\["amended_by"\\] or retry.',
+    );
+    expect(noticeOf(result)).not.toContain('relation_type ');
+  });
+
+  it('propagates a caller cancellation (AbortError) from the unmerged-amendments query', async () => {
+    const ctx = createMockContext({ errors: eurlex_get_document.errors });
+    mockSparqlQuery.mockImplementation((q: string) =>
+      isUnmergedQuery(q)
+        ? Promise.reject(new DOMException('The operation was aborted.', 'AbortError'))
+        : fakeConsolidationCellar(q),
+    );
+
+    const input = eurlex_get_document.input.parse({
+      celex_number: '02016R0679-20160504',
+      content_mode: 'metadata_only',
+    });
+    await expect(eurlex_get_document.handler(input, ctx)).rejects.toThrow(/aborted/);
   });
 });

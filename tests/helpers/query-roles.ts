@@ -18,6 +18,10 @@ const MATCHERS: [role: string, matches: (sparql: string) => boolean][] = [
   ['consolidation', isConsolidationLookup],
   ['procedures', isProcedureLookup],
   ['case_law_facts', isCaseLawFactsQuery],
+  [
+    'unmerged_amendments',
+    (q) => q.includes('cdm:resource_legal_amends_resource_legal') && q.includes('?amendingCelex'),
+  ],
   ['date_amendments', isDateAmendmentsQuery],
   ['citation', (q) => q.includes('AS ?datesOfEffect)')],
   ['core', (q) => q.includes('cdm:work_has_resource-type')],

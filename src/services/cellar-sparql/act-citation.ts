@@ -2,11 +2,15 @@
  * @fileoverview An act's citation facts — its ELI, Official Journal reference,
  * typed dates of effect, and transposition deadlines — read by one aggregate-only
  * query that eurlex_get_document and the eurlex://document/{celexNumber} resource
- * run beside their other metadata queries; and the amending acts that changed an
- * article setting one of those dates, which eurlex_get_document reads beside them.
+ * run beside their other metadata queries; the amending acts that changed an
+ * article setting one of those dates (#188); and the amending acts dated after a
+ * current consolidated text's consolidation date (#217), which eurlex_get_document
+ * reads beside them.
  * @module services/cellar-sparql/act-citation
  */
 
+import type { Context } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { LANGUAGE_AUTHORITY_URI } from './cdm-labels.js';
 import { CellarSparqlService } from './cellar-sparql-service.js';
 import { cellarDate } from './sort-window.js';
@@ -515,4 +519,136 @@ export function readDateAmendments(
   return [...byCelex]
     .map(([celex, matched]) => ({ celex, articles: [...matched].sort(PROVISION_ORDER.compare) }))
     .sort((a, b) => a.celex.localeCompare(b.celex));
+}
+
+/** One amending act dated after a consolidated text's `consolidated_as_of` (#217). */
+export interface UnmergedAmendment {
+  /** CELEX of the amending act. */
+  celex: string;
+  /** Chosen effective date (`YYYY-MM-DD`): earliest real EV, else earliest real entry-into-force, else `work_date_document`. */
+  date: string;
+  /** Whether the effective date is on or before today (UTC) or still ahead. */
+  status: 'in_force' | 'pending';
+}
+
+/** Outcome of checking CELLAR for amending acts not yet merged into the current consolidated text (#217). */
+export type UnmergedAmendmentsResult =
+  | { amendments: UnmergedAmendment[]; kind: 'checked' }
+  | { kind: 'unchecked' };
+
+/** An ISO calendar day (`YYYY-MM-DD`), excluding CELLAR's undated placeholders. */
+function realIsoDate(value: string | undefined): string | undefined {
+  const day = value?.slice(0, 10);
+  return day && /^\d{4}-\d{2}-\d{2}$/.test(day) ? cellarDate(day) : undefined;
+}
+
+/**
+ * The query for an act's incoming amending acts and their dates (#217): each work
+ * carrying `cdm:resource_legal_amends_resource_legal` targeting `actWork` and a CELEX,
+ * with its optional `work_date_document`, `resource_legal_date_entry-into-force`, and
+ * the entry-into-force axiom's `annotation:type_of_date`. Carries no `LIMIT`, which
+ * `CellarSparqlService.query` would cap at `MAX_SPARQL_RESULTS` (100): heavily amended
+ * acts such as REACH (`32006R1907`) return over 100 rows and answer in ~230 ms.
+ */
+export function actAmendmentsQuery(actWork: string): string {
+  return `
+SELECT DISTINCT ?amendingCelex ?docDate ?eifDate ?effectType
+WHERE {
+  ?amender cdm:resource_legal_amends_resource_legal <${actWork}> ;
+    cdm:resource_legal_id_celex ?amendingCelex .
+  OPTIONAL { ?amender cdm:work_date_document ?docDate . }
+  OPTIONAL {
+    ?amender cdm:resource_legal_date_entry-into-force ?eifDate .
+    OPTIONAL {
+      ?effectAxiom <${OWL}annotatedSource> ?amender ;
+        <${OWL}annotatedProperty> cdm:resource_legal_date_entry-into-force ;
+        <${OWL}annotatedTarget> ?eifDate ;
+        ${TYPE_OF_DATE} ?effectType .
+    }
+  }
+}`;
+}
+
+/**
+ * The amending acts in {@link actAmendmentsQuery}'s rows whose chosen effective date is
+ * strictly after `consolidatedAsOf`, deduplicated by CELEX and sorted by date ascending,
+ * then CELEX ascending (#217). Per amending act, the effective date is:
+ *  1. the earliest real `EV` date (`type_of_date === 'EV'`),
+ *  2. else the earliest real `resource_legal_date_entry-into-force` date,
+ *  3. else the earliest real `work_date_document`.
+ *
+ * Placeholder dates (`1001-01-01`, `1002-02-02`) are dropped via {@link cellarDate}; an
+ * amending act with no real date at all is omitted rather than reported with a fabricated
+ * or placeholder date. Each retained act is classified against `today` (UTC `YYYY-MM-DD`):
+ * `<= today` is `in_force`, `> today` is `pending`.
+ */
+export function readUnmergedAmendments(
+  bindings: SparqlBinding[],
+  consolidatedAsOf: string,
+  today: string,
+): UnmergedAmendment[] {
+  if (!consolidatedAsOf) return [];
+  const minDate = (current: string | undefined, next: string): string =>
+    current === undefined || next < current ? next : current;
+  const byCelex = new Map<string, { doc?: string; eif?: string; ev?: string }>();
+  for (const binding of bindings) {
+    const celex = CellarSparqlService.bindingValue(binding, 'amendingCelex');
+    if (!celex) continue;
+    let entry = byCelex.get(celex);
+    if (!entry) {
+      entry = {};
+      byCelex.set(celex, entry);
+    }
+    const docDate = realIsoDate(CellarSparqlService.bindingValue(binding, 'docDate'));
+    if (docDate) entry.doc = minDate(entry.doc, docDate);
+    const eifDate = realIsoDate(CellarSparqlService.bindingValue(binding, 'eifDate'));
+    if (eifDate) {
+      entry.eif = minDate(entry.eif, eifDate);
+      const rawType = CellarSparqlService.bindingValue(binding, 'effectType');
+      if (rawType !== undefined && effectTypeOf(rawType) === 'entry_into_force') {
+        entry.ev = minDate(entry.ev, eifDate);
+      }
+    }
+  }
+
+  const unmerged: UnmergedAmendment[] = [];
+  for (const [celex, dates] of byCelex) {
+    const date = dates.ev ?? dates.eif ?? dates.doc;
+    if (!date || date <= consolidatedAsOf) continue;
+    unmerged.push({ celex, date, status: date <= today ? 'in_force' : 'pending' });
+  }
+  return unmerged.sort((a, b) => a.date.localeCompare(b.date) || a.celex.localeCompare(b.celex));
+}
+
+/**
+ * Read the amending acts on `actWork` not yet merged as of `consolidatedAsOf` (#217).
+ * Best-effort: a CELLAR failure logs a warning and returns `{ kind: 'unchecked' }` so a
+ * document fetch still succeeds and discloses the gap. Caller cancellation and anything
+ * that is not a CELLAR failure propagate.
+ */
+export async function fetchUnmergedAmendments(
+  svc: Pick<CellarSparqlService, 'query'>,
+  actWork: string,
+  consolidatedAsOf: string,
+  today: string,
+  ctx: Context,
+): Promise<UnmergedAmendmentsResult> {
+  let bindings: SparqlBinding[];
+  try {
+    bindings = await svc.query(actAmendmentsQuery(actWork), ctx);
+  } catch (error) {
+    if (
+      ctx.signal.aborted ||
+      !(error instanceof McpError) ||
+      error.code === JsonRpcErrorCode.RequestCancelled
+    ) {
+      throw error;
+    }
+    ctx.log.warning('Unmerged-amendments check failed; serving consolidated text without it', {
+      actWork,
+      error: error.message,
+    });
+    return { kind: 'unchecked' };
+  }
+  return { kind: 'checked', amendments: readUnmergedAmendments(bindings, consolidatedAsOf, today) };
 }
