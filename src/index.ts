@@ -21,6 +21,7 @@ await createApp({
   prompts: allPromptDefinitions,
   skills: 'skills',
   sessionMode: 'stateless',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   /**
    * Each resource template variable reaches `params` percent-decoded once, so a CELEX
    * holding "/" is read with each "/" as %2F; no handler decodes it again.
