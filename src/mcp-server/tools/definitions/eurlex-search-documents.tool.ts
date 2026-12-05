@@ -260,13 +260,14 @@ function documentTypeFamilyClause(
 
 /**
  * CDM resource-type URI for corrigenda. A corrigendum is a separate CELLAR work
- * with its own `…R(nn)` CELEX, its own — usually recent — `work_date_document`,
- * and no English expression title. It is co-typed CORRIGENDUM *plus* the base
- * type of the act it corrects, so it satisfies every `document_type` family and
- * sorts ahead of the acts themselves under `ORDER BY DESC(?docDate)`, crowding
- * primary acts off the page. Excluded by default and re-admitted by
- * include_corrigenda — the same shape eurlex_get_cases uses for sector-6
- * derivative records.
+ * carrying this resource type — usually, though not exclusively, with a `…R(nn)`
+ * CELEX, a recent `work_date_document`, and no English expression title (some
+ * sector-5 multi-volume parts carry `…R(nn)` without `CORRIGENDUM` and are primary
+ * parts, not corrigenda). It is co-typed CORRIGENDUM *plus* the base type of the
+ * act it corrects, so it satisfies every `document_type` family and sorts ahead of
+ * the acts themselves under `ORDER BY DESC(?docDate)`, crowding primary acts off
+ * the page. Excluded by default and re-admitted by include_corrigenda — the same
+ * shape eurlex_get_cases uses for sector-6 derivative records.
  */
 const CORRIGENDUM_URI = `${RESOURCE_TYPE_BASE}CORRIGENDUM`;
 
@@ -326,7 +327,7 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
       .string()
       .optional()
       .describe(
-        'Keyword matched against English document titles via the full-text index (multi-word input is treated as a phrase), and against CELEX numbers. A keyword that is a whole CELEX (e.g. 32016R0679) matches that document, its numbered siblings (…(01) to …(20)), and for case law its _INF, _RES, _SUM, and _EXT records, plus its corrigenda (…R(01) to …R(20), and any work recorded as correcting it) when include_corrigenda is set. A partial CELEX that opens with the sector and year (02016R0679), the year and type letters (2016R0679), or type letters followed by the number (R0679, J0131) matches every CELEX that holds it at that position, consolidated versions included; an OJ C fragment of a year, a slash, and at least four characters of the number (2024/01469, C/2024/0146) matches every CELEX holding it; one with a shorter number (2017/111) or opening with letters not followed by a digit (R(01), ROU_2024) tests every CELEX and can take tens of seconds; a bare year (2016) or a fragment opening mid-year or mid-number (016R0679, 0679, 0679R) matches titles only. A keyword with no digit, or with a character no CELEX holds (a space, a period), matches titles only. A keyword with no letter or digit is rejected.',
+        'Keyword matched against English document titles via the full-text index (multi-word input is treated as a phrase), and against CELEX numbers. A keyword that is a whole CELEX (e.g. 32016R0679) matches that document, its numbered siblings (…(01) to …(20) and non-corrigendum …R(01) to …R(20) parts, which return as is_corrigendum: false), and for case law its _INF, _RES, _SUM, and _EXT records; works typed CORRIGENDUM (typically …R(01) to …R(20), plus any work recorded as correcting it) join when include_corrigenda is set. A partial CELEX that opens with the sector and year (02016R0679), the year and type letters (2016R0679), or type letters followed by the number (R0679, J0131) matches every CELEX that holds it at that position, consolidated versions included; an OJ C fragment of a year, a slash, and at least four characters of the number (2024/01469, C/2024/0146) matches every CELEX holding it; one with a shorter number (2017/111) or opening with letters not followed by a digit (R(01), ROU_2024) tests every CELEX and can take tens of seconds; a bare year (2016) or a fragment opening mid-year or mid-number (016R0679, 0679, 0679R) matches titles only. A keyword with no digit, or with a character no CELEX holds (a space, a period), matches titles only. A keyword with no letter or digit is rejected.',
       ),
     document_type: enumInput(
       DOCUMENT_TYPES,
@@ -354,7 +355,7 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
       .boolean()
       .default(false)
       .describe(
-        'Include corrigenda — separate correction works, co-typed CORRIGENDUM alongside the base type of the act they correct, carrying a "…R(nn)" CELEX and usually no English title. Default false: they are excluded so primary acts fill the page. Every returned row is tagged is_corrigendum.',
+        'Include corrigenda — works carrying CELLAR’s CORRIGENDUM resource type (usually, though not exclusively, carrying a "…R(nn)" CELEX and often no English title; some sector-5 multi-volume parts carry "…R(nn)" without CORRIGENDUM and return by default as is_corrigendum: false). Default false: CORRIGENDUM works are excluded so primary acts fill the page. Every returned row is tagged is_corrigendum.',
       ),
     date_from: z
       .union([

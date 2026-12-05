@@ -1539,6 +1539,40 @@ describe('eurlex_search_documents', () => {
       expect(text).toContain('**Type:** Corrigendum, Implementing Regulation');
     });
 
+    it('keeps non-corrigendum R(nn) parts as is_corrigendum:false and defines corrigenda by CORRIGENDUM type in descriptions (#212)', async () => {
+      const ctx = createMockContext({ errors: eurlex_search_documents.errors });
+      mockQuery.mockResolvedValue([
+        makeDocBinding('51987DC0290', {
+          date: '1987-06-30',
+          types: `${RESOURCE_TYPE_BASE}COMMUNIC ${RESOURCE_TYPE_BASE}PAP_GREEN`,
+        }),
+        makeDocBinding('51987DC0290R(01)', {
+          date: '1987-06-30',
+          types: `${RESOURCE_TYPE_BASE}COMMUNIC`,
+        }),
+      ]);
+
+      const input = eurlex_search_documents.input.parse({ keyword: '51987DC0290' });
+      const result = await eurlex_search_documents.handler(input, ctx);
+
+      const part = result.documents.find((d) => d.celex_number === '51987DC0290R(01)');
+      expect(part?.is_corrigendum).toBe(false);
+      expect(part?.resource_type).toBe('Communication');
+      const text = (eurlex_search_documents.format!(result)[0] as { text: string }).text;
+      expect(text).toContain('51987DC0290R(01)');
+      expect(text).toContain('**Corrigendum:** false');
+
+      const keywordDesc = eurlex_search_documents.input.shape.keyword.description ?? '';
+      const corrigendaDesc =
+        eurlex_search_documents.input.shape.include_corrigenda.description ?? '';
+      expect(keywordDesc).not.toContain('plus its corrigenda (…R(01) to …R(20)');
+      expect(keywordDesc).toContain('CORRIGENDUM');
+      expect(corrigendaDesc).not.toContain(
+        'carrying a "…R(nn)" CELEX and usually no English title',
+      );
+      expect(corrigendaDesc).toContain('is_corrigendum: false');
+    });
+
     it('tags a primary act is_corrigendum:false on both surfaces', async () => {
       const ctx = createMockContext({ errors: eurlex_search_documents.errors });
       mockQuery.mockResolvedValue([
@@ -3422,19 +3456,30 @@ SELECT
           { rows: [] },
         );
 
-      const sent = await search(keywordOf(600));
+      const sent600 = await search(keywordOf(600));
 
       expect(keywordOf(600)).toHaveLength(600);
-      expect(sent.result.isError).toBeFalsy();
-      expect(sent.bodies.map((body) => body.length)).toEqual([8131]);
+      expect(sent600.result.isError).toBeFalsy();
+      expect(sent600.bodies.map((body) => Buffer.byteLength(body, 'utf8'))).toEqual([4934]);
 
-      const refused = await search(keywordOf(700));
+      const sent700 = await search(keywordOf(700));
 
       expect(keywordOf(700)).toHaveLength(700);
+      expect(sent700.result.isError).toBeFalsy();
+      expect(sent700.bodies.map((body) => Buffer.byteLength(body, 'utf8'))).toEqual([5123]);
+
+      const refused = await search(keywordOf(2500));
+
+      expect(keywordOf(2500)).toHaveLength(2500);
       expect(refused.result.isError).toBe(true);
-      expect((refused.result.structuredContent as { error: unknown }).error).toMatchObject({
-        data: { reason: 'request_too_large', requestBytes: 8676, limitBytes: 8_192 },
-      });
+      const errData = (
+        refused.result.structuredContent as {
+          error: { data: { reason: string; requestBytes: number; limitBytes: number } };
+        }
+      ).error.data;
+      expect(errData.reason).toBe('request_too_large');
+      expect(errData.limitBytes).toBe(8_192);
+      expect(errData.requestBytes).toBeGreaterThan(8_192);
       expect(refused.bodies).toEqual([]);
     });
 
@@ -4424,8 +4469,8 @@ describe('keyword requests within CELLAR’s 8,192-byte request limit (#208)', (
     cellar: { carried?: string[]; corpus?: string[]; rows: ReturnType<typeof makeDocBinding>[] },
   ) => cellarOnTheWire(mockQuery, () => runToolContract(eurlex_search_documents, input), cellar);
 
-  it('splits a 27-character whole-CELEX family lookup in two and matches a sibling only the second carried', async () => {
-    const keyword = '32016R0679R(02)(01)';
+  it('splits a 42-character whole-CELEX family lookup in two and matches a sibling only the second carried (#208, #214)', async () => {
+    const keyword = `32016R0679${'0'.repeat(32)}`;
     const sibling = `${keyword}(20)_EXT`;
     const { result, bodies, queries } = await onTheWire(
       { keyword },
@@ -4433,7 +4478,7 @@ describe('keyword requests within CELLAR’s 8,192-byte request limit (#208)', (
     );
 
     expect(result.isError).toBeFalsy();
-    for (const body of bodies) expect(body.length).toBeLessThanOrEqual(8192);
+    for (const body of bodies) expect(Buffer.byteLength(body, 'utf8')).toBeLessThanOrEqual(8192);
     const family = queries.filter((q) => q.includes('VALUES ?kwCelex') && !q.includes('GROUP BY'));
     expect(family).toHaveLength(2);
     expect(family[1]).toContain(`"${sibling}"^^xsd:string`);
@@ -4457,7 +4502,7 @@ describe('keyword requests within CELLAR’s 8,192-byte request limit (#208)', (
     );
 
     expect(result.isError).toBeFalsy();
-    for (const body of bodies) expect(body.length).toBeLessThanOrEqual(8192);
+    for (const body of bodies) expect(Buffer.byteLength(body, 'utf8')).toBeLessThanOrEqual(8192);
     const headLookup = 'SELECT DISTINCT (STRBEFORE(STR(?kwCelex), "R0679") AS ?kwHead)';
     expect(queries.filter((q) => q.includes(headLookup)).length).toBeGreaterThan(1);
     expect(queries.filter((q) => q.includes('SELECT DISTINCT ?kwCelex'))).toEqual([]);
