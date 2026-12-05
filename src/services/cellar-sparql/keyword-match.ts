@@ -89,16 +89,15 @@ export const FIRST_CELEX_YEAR = 1951;
 const MIN_PREFIX_TERM_LENGTH = 4;
 
 /**
- * Most bytes, form-encoded, a partial CELEX arm carries into the page query with every
+ * Most raw UTF-8 bytes a partial CELEX arm carries into the page query with every
  * prefix term its route gives; a longer one is first narrowed to the terms some CELEX
  * holding the keyword starts ({@link fragmentTerms}). Every page query carries the arm
- * once. Around it (2026-11-17), eurlex_get_cases with every filter but subject sends
- * 2,273 bytes, and the largest typed eurlex_search_documents (`PROP` with
- * include_consolidated and dates) 5,257, so this budget beside either stays within
- * CELLAR's 8,192-byte request limit. It admits the two-letter case-law fragments, one
- * sector of type codes (`CJ0362`, 1,849 bytes), and the year-led ones (`2016R0679`,
- * 410), which keep the page query they had; a fragment completed through type codes of
- * several sectors (`R0679`, 23,639 bytes; `C0001`, 33,726) is narrowed.
+ * once. Around it under `application/sparql-query` (#214), the largest typed
+ * `eurlex_search_documents` (`PROP` with `include_consolidated` and dates) sends 4,124
+ * bytes, so this budget stays well within CELLAR's 8,192-byte request limit. It admits
+ * the two-letter case-law fragments, one sector of type codes (`CJ0362`), and the
+ * year-led ones (`2016R0679`), which keep the page query they had; a fragment completed
+ * through type codes of several sectors (`R0679`, `C0001`) is narrowed.
  */
 const FRAGMENT_ARM_MAX_BYTES = 2048;
 
@@ -277,6 +276,10 @@ async function fragmentTerms(
 
   const run = /^[0-9A-Z]*/.exec(upperKeyword)?.[0] ?? '';
   const head = `(STRBEFORE(STR(?kwCelex), "${escapeSparqlLiteral(run)}") AS ?kwHead)`;
+  // Single-digit-tail head lookups (`R0`, `C0`, `J0`, `L0`, `R0-2016`) scan tens of
+  // thousands of CELEX and legitimately run 14–50 s, so cutting them at 20 s aborts
+  // working queries and double-sends them (#215).
+  const singleDigitTail = /^[A-Z]+\d$/.test(run);
   const rows = await queryRequestChunks(
     svc,
     terms,
@@ -285,6 +288,7 @@ async function fragmentTerms(
   ${celexPrefixMatch('?kwCelex', upperKeyword, chunk)}
 }`,
     ctx,
+    singleDigitTail ? { resendStalled: false } : undefined,
   );
   const heads = new Set(
     rows.flatMap((row) => CellarSparqlService.bindingValue(row, 'kwHead') ?? []),

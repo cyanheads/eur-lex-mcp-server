@@ -6,20 +6,19 @@
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
-import type { CellarSparqlService } from './cellar-sparql-service.js';
+import type { CellarSparqlService, QueryOptions } from './cellar-sparql-service.js';
 import { CELLAR_REQUEST_LIMIT_BYTES, sparqlRequestBytes } from './sparql-request-body.js';
 import type { SparqlBinding } from './types.js';
 
 /**
- * Most requests of one split lookup in flight at once. The splits measured
- * (2026-11-17): a type-letter fragment's lookups, 2 for `J0131`, 4 for `R0679`, 5 for
- * `C0001`, and 9 for `C0001` followed by 18 more digits; a whole-CELEX family, 2 once
- * the keyword costs 27 characters (each `(`, `)`, and `/` counting as three) and for
- * the heaviest CELEX CELLAR holds, 3 at the 100-character bound and
- * 6 there with 94 parentheses; the provisions of a 100-row page, 2, across a treaty
- * article's versions too. Six sends every split a real CELEX or fragment makes in one
- * round, and keeps a long synthetic keyword from fanning out at a shared public
- * endpoint.
+ * Most requests of one split lookup in flight at once. Under raw UTF-8
+ * `application/sparql-query` (#214): a type-letter fragment's head lookups split into
+ * 2 for `J0131`, 3 for `R0679`, 4 for `C0001`; a whole-CELEX family fits in 1 request
+ * up to 41 ASCII characters (including the heaviest real CELLAR CELEX at 6,099 bytes)
+ * and splits into 2 from 42 through the 100-character bound; the provisions of a
+ * 100-row page split into 2, across a treaty article's versions too. Six sends every
+ * split a real CELEX or fragment makes in one round, and keeps a long synthetic
+ * keyword from fanning out at a shared public endpoint.
  */
 const MAX_CONCURRENT_REQUESTS = 6;
 
@@ -79,6 +78,7 @@ export async function queryRequestChunks<T>(
   items: readonly T[],
   queryFor: (chunk: readonly T[]) => string,
   ctx: Context,
+  options?: Pick<QueryOptions, 'resendStalled'>,
 ): Promise<SparqlBinding[]> {
   const chunks = requestChunks(items, queryFor);
   const rows: SparqlBinding[] = [];
@@ -86,7 +86,11 @@ export async function queryRequestChunks<T>(
     const settled = await Promise.allSettled(
       chunks
         .slice(start, start + MAX_CONCURRENT_REQUESTS)
-        .map((chunk) => svc.query(queryFor(chunk), ctx)),
+        .map((chunk) =>
+          options === undefined
+            ? svc.query(queryFor(chunk), ctx)
+            : svc.query(queryFor(chunk), ctx, options),
+        ),
     );
     const failed = settled.find((result) => result.status === 'rejected');
     if (failed) throw failed.reason;

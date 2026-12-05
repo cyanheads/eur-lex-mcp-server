@@ -15,7 +15,7 @@ import { queryRequestChunks, requestChunks } from '@/services/cellar-sparql/requ
 import { sparqlRequestBytes } from '@/services/cellar-sparql/sparql-request-body.js';
 import type { SparqlBinding } from '@/services/cellar-sparql/types.js';
 
-/** CELLAR's limit on a SPARQL request body, form-encoded (HTTP 403 past it). */
+/** CELLAR's limit on a SPARQL request body, in raw UTF-8 bytes (HTTP 403 past it). */
 const LIMIT = 8192;
 
 /** A lookup keyed on string literals, the shape the keyword and provisions lookups take. */
@@ -68,10 +68,10 @@ describe('requestChunks', () => {
       seed = (seed * 1_103_515_245 + 12_345) % 2 ** 31;
       return seed;
     };
-    // Lengths 1–1,200, three-byte `(` and `)` mixed in, so each item's cost differs.
+    // Lengths 1–1,200 with multi-byte UTF-8 letters mixed in, so each item's byte cost differs.
     const items = Array.from(
       { length: 400 },
-      (_, i) => `${i}-${'(x)'.repeat(next() % 100)}${key(next() % 900)}`,
+      (_, i) => `${i}-${'αβ'.repeat(next() % 100)}${key(next() % 900)}`,
     );
     const chunks = requestChunks(items, queryFor);
 
@@ -83,6 +83,19 @@ describe('requestChunks', () => {
       const following = chunks[i + 1]?.[0];
       if (following !== undefined) expect(bytes([...chunk, following])).toBeGreaterThan(LIMIT);
     });
+  });
+
+  it('measures multi-byte UTF-8 bytes rather than UTF-16 code units when splitting (#214)', () => {
+    const items = Array.from({ length: 10 }, () => 'α'.repeat(300)); // 600 UTF-8 bytes each
+    const baseBytes = bytes([...items, '']);
+    const remaining = LIMIT - baseBytes;
+    const filler = '𝄞'.repeat(Math.floor(remaining / 4)) + 'a'.repeat(remaining % 4);
+    expect(bytes([...items, filler])).toBe(LIMIT);
+    expect(requestChunks([...items, filler], queryFor)).toEqual([[...items, filler]]);
+
+    const overByOne = `${filler}a`;
+    expect(bytes([...items, overByOne])).toBe(LIMIT + 1);
+    expect(requestChunks([...items, overByOne], queryFor)).toEqual([items, [overByOne]]);
   });
 });
 
@@ -213,5 +226,21 @@ describe('queryRequestChunks', () => {
       queryRequestChunks(service, [key(LIMIT)], queryFor, createMockContext()),
     ).rejects.toMatchObject({ data: { reason: 'request_too_large' } });
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('forwards resendStalled: false to svc.query for every chunk and keeps 2-arg calls when omitted (#215)', async () => {
+    const svc = { query: vi.fn<CellarSparqlService['query']>(async () => []) };
+    const ctx = createMockContext();
+
+    await queryRequestChunks(svc, ['k1'], queryFor, ctx);
+    expect(svc.query).toHaveBeenCalledWith(queryFor(['k1']), ctx);
+    expect(svc.query.mock.calls[0]).toHaveLength(2);
+
+    svc.query.mockClear();
+    await queryRequestChunks(svc, loneKeys(2), queryFor, ctx, { resendStalled: false });
+    expect(svc.query).toHaveBeenCalledTimes(2);
+    for (const call of svc.query.mock.calls) {
+      expect(call[2]).toEqual({ resendStalled: false });
+    }
   });
 });

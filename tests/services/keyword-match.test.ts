@@ -507,17 +507,19 @@ describe('keywordMatchPattern partial-CELEX arm (#123)', () => {
   });
 });
 
-/** CELLAR's limit on a SPARQL request body, form-encoded (HTTP 403 past it). */
+/** CELLAR's limit on a SPARQL request body, in raw UTF-8 bytes (HTTP 403 past it). */
 const REQUEST_LIMIT_BYTES = 8192;
 
+const utf8Bytes = (text: string) => Buffer.byteLength(text, 'utf8');
+
 /** The actual service, posting to a stubbed CELLAR endpoint. */
-function cellarService(): CellarSparqlService {
+function cellarService(timeoutMs = 5000): CellarSparqlService {
   return new CellarSparqlService(
     {} as AppConfig,
     {} as StorageService,
     {
       cellarSparqlEndpoint: 'http://cellar.test/sparql',
-      sparqlQueryTimeoutMs: 5000,
+      sparqlQueryTimeoutMs: timeoutMs,
       maxSparqlResults: 100,
     } as ServerConfig,
   );
@@ -541,7 +543,7 @@ function stubCellar(answer: (query: string) => CellarAnswer | Promise<CellarAnsw
     vi.fn(async (_url: string, init: RequestInit) => {
       const body = String(init.body);
       bodies.push(body);
-      const values = await answer(new URLSearchParams(body).get('query') ?? '');
+      const values = await answer(body);
       if (values instanceof Response) return values;
       const rows = values.map((value) => (typeof value === 'string' ? { kwCelex: value } : value));
       answered.push(rows);
@@ -556,7 +558,7 @@ function stubCellar(answer: (query: string) => CellarAnswer | Promise<CellarAnsw
   return {
     bodies,
     answered,
-    queries: () => bodies.map((body) => new URLSearchParams(body).get('query') ?? ''),
+    queries: () => [...bodies],
   };
 }
 
@@ -633,19 +635,20 @@ describe('keyword lookups on the wire, through the actual service (#208)', () =>
   });
 
   /**
-   * Characterization: the requests each of these keywords sent before the family
-   * lookup was split. The byte counts are the bodies measured on the wire against
-   * live CELLAR (2026-11-17).
+   * Whole-CELEX family lookups fitting in one raw UTF-8 `application/sparql-query`
+   * request (#214), up to 41 ASCII characters (including the heaviest real CELLAR
+   * CELEX `52016TA1013(01)R(02)R(01)` at 6,099 bytes).
    */
   it.each([
-    ['32016R0679', 6091],
-    ['62023CO0097R(01)', 7341],
-    [padded('32016R0679', 26), 8091],
+    ['32016R0679', 4224],
+    ['62023CO0097R(01)', 4974],
+    ['52016TA1013(01)R(02)R(01)', 6099],
+    [padded('32016R0679', 41), 8099],
   ])('sends the whole-CELEX keyword %s one family lookup of %i bytes', async (keyword, bytes) => {
     const cellar = stubCellar(() => []);
     await keywordMatchPattern(cellarService(), keyword, createMockContext());
 
-    expect(cellar.bodies.map((body) => body.length)).toEqual([bytes]);
+    expect(cellar.bodies.map(utf8Bytes)).toEqual([bytes]);
     expect(cellar.queries()).toEqual([expect.stringContaining(familyLookup(familyOf(keyword)))]);
   });
 
@@ -663,16 +666,16 @@ describe('keyword lookups on the wire, through the actual service (#208)', () =>
   });
 
   it.each([
-    ['CJ0362', 5591, Array.from({ length: YEARS }, (_, i) => `6${1951 + i}CJ0362`)],
-    ['2016R0679', 5966, SECTORS.map((s) => `${s}2016R0679`)],
-    [padded('32016R0679', 26), 8091, [padded('32016R0679', 26)]],
+    ['CJ0362', 3724, Array.from({ length: YEARS }, (_, i) => `6${1951 + i}CJ0362`)],
+    ['2016R0679', 4099, SECTORS.map((s) => `${s}2016R0679`)],
+    [padded('32016R0679', 41), 8099, [padded('32016R0679', 41)]],
   ])(
     'puts the full term list of %s, which no work carries whole, in the arm after its one family lookup',
     async (keyword, bytes, terms) => {
       const cellar = stubCellar(() => []);
       const pattern = await keywordMatchPattern(cellarService(), keyword, createMockContext());
 
-      expect(cellar.bodies.map((body) => body.length)).toEqual([bytes]);
+      expect(cellar.bodies.map(utf8Bytes)).toEqual([bytes]);
       expect(celexFullTextExpressions(pattern)).toEqual([
         terms.map((term) => `'${term}*'`).join(' OR '),
       ]);
@@ -681,13 +684,11 @@ describe('keyword lookups on the wire, through the actual service (#208)', () =>
   );
 
   it.each([
-    // 27 characters counted with `(` and `)` at three bytes: 8,216 bytes unsplit.
-    ['32016R0679R(02)(01)', 2],
-    // The heaviest CELEX CELLAR holds: 9,466 bytes unsplit.
-    ['52016TA1013(01)R(02)R(01)', 2],
-    [padded('32016R0679', 100), 3],
-    // 94 parentheses, each three bytes encoded: 40,841 bytes unsplit.
-    [`32016${'()'.repeat(47)}R`, 6],
+    // 42 ASCII characters: 8,224 raw UTF-8 bytes unsplit → splits cleanly into 2 requests.
+    [padded('32016R0679', 42), 2],
+    [padded('32016R0679', 100), 2],
+    // 94 parentheses, each 1 UTF-8 byte raw: 15,474 bytes unsplit → 2 requests.
+    [`32016${'()'.repeat(47)}R`, 2],
   ])(
     'splits the family lookup of %s across %i requests within the limit, each member asked once, in order',
     async (keyword, requests) => {
@@ -696,13 +697,13 @@ describe('keyword lookups on the wire, through the actual service (#208)', () =>
 
       expect(cellar.bodies).toHaveLength(requests);
       for (const body of cellar.bodies)
-        expect(body.length).toBeLessThanOrEqual(REQUEST_LIMIT_BYTES);
+        expect(utf8Bytes(body)).toBeLessThanOrEqual(REQUEST_LIMIT_BYTES);
       expect(cellar.queries().flatMap(valuesLiterals)).toEqual(familyOf(keyword));
     },
   );
 
   it('merges the CELEX every family request carries into the arm, a sibling only the second request asked about included', async () => {
-    const keyword = '32016R0679R(02)(01)';
+    const keyword = padded('32016R0679', 42);
     const lastSibling = `${keyword}(20)_EXT`;
     const cellar = stubCellar((query) =>
       [keyword, lastSibling].filter((celex) => valuesLiterals(query).includes(celex)),
@@ -730,7 +731,11 @@ describe('keyword lookups on the wire, through the actual service (#208)', () =>
       });
     });
     let settled = false;
-    const call = keywordMatchPattern(cellarService(), '32016R0679R(02)(01)', createMockContext());
+    const call = keywordMatchPattern(
+      cellarService(),
+      padded('32016R0679', 42),
+      createMockContext(),
+    );
     call.then(
       () => {
         settled = true;
@@ -743,7 +748,7 @@ describe('keyword lookups on the wire, through the actual service (#208)', () =>
     await Promise.resolve();
     expect(settled).toBe(false);
 
-    answerFirst(['32016R0679R(02)(01)']);
+    answerFirst([padded('32016R0679', 42)]);
     await expect(call).rejects.toMatchObject({ data: { reason: 'sparql_error' } });
   });
 
@@ -761,8 +766,8 @@ describe('keyword lookups on the wire, through the actual service (#208)', () =>
       message: `CELLAR SPARQL error: ${failure}`,
       data: { reason: 'sparql_error', retryable: false },
     });
-    // R0679 is no CELEX, so no family lookup: its four head lookups, all in one round.
-    expect(cellar.bodies).toHaveLength(4);
+    // R0679 is no CELEX, so no family lookup: its three head lookups, all in one round.
+    expect(cellar.bodies).toHaveLength(3);
     for (const query of cellar.queries()) {
       expect(query).toContain('SELECT DISTINCT (STRBEFORE(STR(?kwCelex), "R0679") AS ?kwHead)');
     }
@@ -784,7 +789,7 @@ describe('keyword lookups on the wire, through the actual service (#208)', () =>
     );
     const call = keywordMatchPattern(
       cellarService(),
-      '32016R0679R(02)(01)',
+      padded('32016R0679', 42),
       createMockContext({ signal: controller.signal }),
     );
     await vi.waitFor(() => expect(bodies).toHaveLength(2));
@@ -831,13 +836,14 @@ describe('keyword lookups on the wire, through the actual service (#208)', () =>
     const cellar = stubCellar(answer);
     const pattern = await keywordMatchPattern(cellarService(), keyword, createMockContext());
 
-    for (const body of cellar.bodies) expect(body.length).toBeLessThanOrEqual(REQUEST_LIMIT_BYTES);
-    // CELEX-shaped, so its family is looked up first, in three requests, and carried by no work.
+    for (const body of cellar.bodies)
+      expect(utf8Bytes(body)).toBeLessThanOrEqual(REQUEST_LIMIT_BYTES);
+    // CELEX-shaped, so its family is looked up first, in two requests, and carried by no work.
     const family = cellar.queries().filter((query) => query.includes('VALUES ?kwCelex'));
     expect(family.flatMap(valuesLiterals)).toEqual(familyOf(keyword));
-    expect(family).toHaveLength(3);
+    expect(family).toHaveLength(2);
     const lookups = cellar.queries().filter((query) => !query.includes('VALUES ?kwCelex'));
-    expect(lookups).toHaveLength(18);
+    expect(lookups).toHaveLength(17);
     expect(lookups.flatMap(askedTerms)).toEqual(termsOf(keyword));
     expect(termsOf(keyword)).toHaveLength(1078);
     for (const query of lookups) {
@@ -917,7 +923,7 @@ describe('keyword lookups on the wire, through the actual service (#208)', () =>
 
       expect(cellar.bodies.length).toBeGreaterThan(1);
       for (const body of cellar.bodies)
-        expect(body.length).toBeLessThanOrEqual(REQUEST_LIMIT_BYTES);
+        expect(utf8Bytes(body)).toBeLessThanOrEqual(REQUEST_LIMIT_BYTES);
       // Every term of the route is asked about once, in order, across the lookups.
       const asked = cellar
         .queries()
@@ -1003,7 +1009,7 @@ describe('keyword lookups on the wire, through the actual service (#208)', () =>
         );
       }
       for (const body of cellar.bodies)
-        expect(body.length).toBeLessThanOrEqual(REQUEST_LIMIT_BYTES);
+        expect(utf8Bytes(body)).toBeLessThanOrEqual(REQUEST_LIMIT_BYTES);
     },
   );
 
@@ -1055,5 +1061,149 @@ describe('keyword lookups on the wire, through the actual service (#208)', () =>
     const pattern = await keywordMatchPattern(cellarService(), 'R0679-2016', createMockContext());
 
     expect(pattern).toBe(partialPattern('R0679-2016', ['02002R0679', '02016R0679'], 'R0679 2016'));
+  });
+});
+
+describe('single-digit type-letter fragment head lookups skip the 20 s stall cut (#215)', () => {
+  const START = new Date('2026-12-05T12:00:00Z').getTime();
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    vi.setSystemTime(START);
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it.each(['R0', 'C0', 'J0', 'L0', 'R0-2016'])(
+    'passes resendStalled: false on %s head lookups so a 30 s chunk resolves on one fetch',
+    async (keyword) => {
+      const requests: { query: string; signal: AbortSignal }[] = [];
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (_url: string, init: RequestInit) => {
+          const query = String(init.body);
+          const signal = init.signal as AbortSignal;
+          requests.push({ query, signal });
+          // Family lookups (e.g. R0-2016 if matched) answer immediately; head lookups take 30 s.
+          if (query.includes('VALUES ?kwCelex')) {
+            return new Response(JSON.stringify({ head: { vars: [] }, results: { bindings: [] } }));
+          }
+          return new Promise<Response>((resolve, reject) => {
+            if (signal.aborted) {
+              reject(signal.reason);
+              return;
+            }
+            const timer = setTimeout(
+              () =>
+                resolve(
+                  new Response(
+                    JSON.stringify({
+                      head: { vars: ['kwHead'] },
+                      results: { bindings: [{ kwHead: { type: 'literal', value: '32016' } }] },
+                    }),
+                  ),
+                ),
+              30_000,
+            );
+            signal.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(timer);
+                reject(signal.reason);
+              },
+              { once: true },
+            );
+          });
+        }),
+      );
+
+      const ctx = createMockContext();
+      const pending = keywordMatchPattern(cellarService(55_000), keyword, ctx);
+
+      await vi.advanceTimersByTimeAsync(20_000);
+      const headRequests = requests.filter((r) => r.query.includes('STRBEFORE'));
+      expect(headRequests.length).toBeGreaterThan(0);
+      // None of the head-lookup requests was aborted at 20 s.
+      expect(headRequests.every((r) => !r.signal.aborted)).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      await pending;
+
+      // Exact 1 fetch per chunk — no duplicate re-sends.
+      const finalHeadRequests = requests.filter((r) => r.query.includes('STRBEFORE'));
+      expect(finalHeadRequests.length).toBe(headRequests.length);
+    },
+  );
+
+  it.each(['R01', 'L01', 'R0679', 'C0131', 'J0131', 'C2006'])(
+    'keeps the 20 s stall re-send on 2+-digit fragment %s',
+    async (keyword) => {
+      const seenByQuery = new Map<string, number>();
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (_url: string, init: RequestInit) => {
+          const query = String(init.body);
+          const signal = init.signal as AbortSignal;
+          const attempt = (seenByQuery.get(query) ?? 0) + 1;
+          seenByQuery.set(query, attempt);
+          if (attempt === 1 && query.includes('STRBEFORE')) {
+            return new Promise<Response>((_resolve, reject) => {
+              signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              head: { vars: [] },
+              results: { bindings: [] },
+            }),
+          );
+        }),
+      );
+
+      const pending = keywordMatchPattern(cellarService(55_000), keyword, createMockContext());
+      // First attempt stalls and is aborted at 20 s, then re-sent at 21.5 s and answers.
+      await vi.advanceTimersByTimeAsync(21_500);
+      await pending;
+
+      const headAttempts = [...seenByQuery.entries()]
+        .filter(([q]) => q.includes('STRBEFORE'))
+        .map(([, count]) => count);
+      expect(headAttempts.length).toBeGreaterThan(0);
+      expect(headAttempts.every((count) => count === 2)).toBe(true);
+    },
+  );
+
+  it('keeps the 20 s stall re-send on whole-CELEX family lookups', async () => {
+    let attempts = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init: RequestInit) => {
+        attempts += 1;
+        const signal = init.signal as AbortSignal;
+        if (attempts === 1) {
+          return new Promise<Response>((_resolve, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            head: { vars: ['kwCelex'] },
+            results: { bindings: [{ kwCelex: { type: 'literal', value: '32016R0679' } }] },
+          }),
+        );
+      }),
+    );
+
+    const pending = keywordMatchPattern(cellarService(55_000), '32016R0679', createMockContext());
+    await vi.advanceTimersByTimeAsync(21_500);
+    const pattern = await pending;
+
+    expect(attempts).toBe(2);
+    expect(pattern).toContain('"32016R0679"^^xsd:string');
   });
 });

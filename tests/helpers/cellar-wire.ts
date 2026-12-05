@@ -50,8 +50,10 @@ export async function cellarOnTheWire<Result>(
       maxSparqlResults: 100,
     } as never,
   );
-  mockQuery.mockImplementation((q: string, ctx: never) =>
-    q.includes('GROUP BY ?celexNumber') ? svc.queryWithContinuation(q, ctx) : svc.query(q, ctx),
+  mockQuery.mockImplementation((q: string, ctx: never, ...rest: unknown[]) =>
+    q.includes('GROUP BY ?celexNumber')
+      ? svc.queryWithContinuation(q, ctx, rest[0] as number | undefined)
+      : svc.query(q, ctx, ...(rest as [Parameters<typeof svc.query>[2]?])),
   );
   const bodies: string[] = [];
   vi.stubGlobal(
@@ -59,7 +61,7 @@ export async function cellarOnTheWire<Result>(
     vi.fn(async (_url: string, init: RequestInit) => {
       const body = String(init.body);
       bodies.push(body);
-      const q = new URLSearchParams(body).get('query') ?? '';
+      const q = body;
       const terms = [
         ...(/\?kwCelex bif:contains "([^"]*)"/.exec(q)?.[1] ?? '').matchAll(/'(\w+)\*'/g),
       ].map((m) => m[1] ?? '');
@@ -95,7 +97,7 @@ export async function cellarOnTheWire<Result>(
     return {
       result,
       bodies,
-      queries: bodies.map((b) => new URLSearchParams(b).get('query') ?? ''),
+      queries: [...bodies],
     };
   } finally {
     vi.unstubAllGlobals();

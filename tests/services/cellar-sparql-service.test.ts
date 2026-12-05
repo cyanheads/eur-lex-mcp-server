@@ -57,6 +57,15 @@ SELECT ?w ?c WHERE { ?w cdm:resource_legal_id_celex ?c } ORDER BY ?c LIMIT 100 O
 const TIMEOUT_BODY =
   'Virtuoso 42000 Error SP031: SPARQL compiler: Estimated query execution time exceeds the limit';
 
+const VECSL_BODY =
+  'Virtuoso VECSL Error VECSL: Internal error, ssl referenced before set, please report query to support';
+
+const VECUP_BODY =
+  'Virtuoso VECUP Error VECUP: Internal error in vectored updater, please report query to support';
+
+const SP031_COMPILER_BODY =
+  'Virtuoso 37000 Error SP031: SPARQL compiler: Undefined namespace prefix "foo"';
+
 const GATEWAY_PAGE =
   '<html><head><title>502 Bad Gateway</title></head><body><center><h1>502 Bad Gateway</h1></center></body></html>';
 
@@ -80,7 +89,7 @@ function stubFetchCapturing(payload: unknown): { sentQuery: () => string } {
   vi.stubGlobal(
     'fetch',
     vi.fn(async (_url: string, init: { body: string }) => {
-      calls.push(new URLSearchParams(init.body).get('query') ?? '');
+      calls.push(init.body);
       return { ok: true, status: 200, text: async () => JSON.stringify(payload) };
     }),
   );
@@ -517,6 +526,48 @@ describe('CellarSparqlService typed failures (#26)', () => {
     });
   });
 
+  it('fails an HTTP-200 plain-text VECSL error body as sparql_error (#216)', async () => {
+    stubFetchRaw({ ok: true, status: 200, body: VECSL_BODY });
+
+    await expect(
+      makeService().query('SELECT ?w WHERE { ?w ?p ?o }', createMockContext()),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      message: `CELLAR SPARQL error: ${VECSL_BODY.slice(0, 300)}`,
+      data: { reason: 'sparql_error', retryable: false },
+    });
+  });
+
+  it('classifies an HTTP-200 37000 SP031 compiler error as sparql_error, not sparql_timeout', async () => {
+    stubFetchRaw({ ok: true, status: 200, body: SP031_COMPILER_BODY });
+
+    await expect(
+      makeService().query('SELECT ?w WHERE { ?w foo:bar ?o }', createMockContext()),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      message: `CELLAR SPARQL error: ${SP031_COMPILER_BODY.slice(0, 300)}`,
+      data: { reason: 'sparql_error', retryable: false },
+    });
+  });
+
+  it('reads an HTTP-200 results body quoting Virtuoso VECSL Error as rows (#216)', async () => {
+    stubFetchRaw({
+      ok: true,
+      status: 200,
+      body: JSON.stringify({
+        head: { vars: ['note'] },
+        results: { bindings: [{ note: { type: 'literal', value: VECSL_BODY } }] },
+      }),
+    });
+
+    const rows = await makeService().query(
+      'SELECT ?note WHERE { ?s ?p ?note }',
+      createMockContext(),
+    );
+
+    expect(rows).toEqual([{ note: { type: 'literal', value: VECSL_BODY } }]);
+  });
+
   it('reads an HTTP-200 results body whose literal quotes a Virtuoso error as rows', async () => {
     // A real result can quote error text — a title, a comment, a raw query's own
     // literal — and the parsed results are the answer, not a failure.
@@ -578,20 +629,30 @@ describe('CellarSparqlService typed failures (#26)', () => {
     it.each([
       ['an HTTP 400 syntax error', 400, "Virtuoso 37000 Error SP030: syntax error at '}'"],
       ['an HTTP 500 compile error', 500, SQ156_BODY],
+      ['an HTTP 500 VECSL compiler error (#216)', 500, VECSL_BODY],
+      ['an HTTP 500 37000 SP031 compiler error', 500, SP031_COMPILER_BODY],
     ])('carries the tool’s sparql_error recovery for %s', async (_label, status, body) => {
       stubFetchRaw({ ok: false, status, body });
 
-      const error = await wireError();
+      const result = await runToolContract(eurlex_query_sparql, {
+        sparql_query: 'SELECT ?s WHERE { ?s ?p ?o } LIMIT 1',
+      });
+      expect(result.isError).toBe(true);
+      const error = (result.structuredContent as { error: Record<string, never> }).error;
 
+      const hint =
+        'Fix the SPARQL query syntax, ensure predicates use the cdm: prefix, and verify variable names.';
       expect(error).toMatchObject({
         code: JsonRpcErrorCode.ValidationError,
         data: {
           reason: 'sparql_error',
-          recovery: {
-            hint: 'Fix the SPARQL query syntax, ensure predicates use the cdm: prefix, and verify variable names.',
-          },
+          retryable: false,
+          recovery: { hint },
         },
       });
+      const text = result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+      expect(text).toContain(`Recovery: ${hint}`);
+      expect(text.trimEnd().endsWith('(reason sparql_error · not retryable)')).toBe(true);
     });
 
     it('carries the sort-window recovery, not the syntax one, for an HTTP 500 SR353', async () => {
@@ -703,6 +764,36 @@ describe('CellarSparqlService non-200 bodies (#145)', () => {
       500,
       'Virtuoso 40001 Error SR172: Transaction deadlocked',
     ],
+    [
+      'a Virtuoso S1T00 timeout SQLSTATE on 500 (#216)',
+      500,
+      'Virtuoso S1T00 Error SR171: Transaction timed out',
+    ],
+    [
+      'a Virtuoso HYT00 timeout SQLSTATE on 500 (#216)',
+      500,
+      'Virtuoso HYT00 Error SR171: Transaction timed out',
+    ],
+    [
+      'a Virtuoso HYT01 timeout SQLSTATE on 500 (#216)',
+      500,
+      'Virtuoso HYT01 Error CL066: Connection timed out',
+    ],
+    [
+      'a Virtuoso 08S01 connection SQLSTATE on 500 (#216)',
+      500,
+      'Virtuoso 08S01 Error CL065: Lost connection to server',
+    ],
+    [
+      'a Virtuoso HTCLI HTTP client SQLSTATE on 500 (#216)',
+      500,
+      'Virtuoso HTCLI Error HC001: Connection refused',
+    ],
+    [
+      'a Virtuoso HY000 general error SQLSTATE on 500 (#216)',
+      500,
+      'Virtuoso HY000 Error SR325: Transaction aborted',
+    ],
   ])('retries %s as a transient outage carrying the status', async (_label, status, body) => {
     const fetchMock = stubStatus(status, body);
 
@@ -749,6 +840,17 @@ describe('CellarSparqlService non-200 bodies (#145)', () => {
     expect(error.data).toEqual({ status: 403 });
   });
 
+  it('fails an HTTP 501 on the first attempt as non-retryable ServiceUnavailable', async () => {
+    const fetchMock = stubStatus(501, 'Not Implemented');
+
+    const error = await rejectionOfQuery();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(error.message).toBe('CELLAR SPARQL HTTP 501');
+    expect(error.data).toEqual({ status: 501, retryable: false });
+  });
+
   it('stops retrying an outage once the next backoff would outlast the budget, reporting the outage', async () => {
     const fetchMock = stubStatus(502, GATEWAY_PAGE);
 
@@ -763,6 +865,9 @@ describe('CellarSparqlService non-200 bodies (#145)', () => {
   it.each([
     ['SQ156 compile error', SQ156_BODY, 'SQ156'],
     ['SR353 sort-window error', SR353_BODY, 'SR353'],
+    ['VECSL compiler error (#216)', VECSL_BODY, 'VECSL'],
+    ['VECUP compiler error (#216)', VECUP_BODY, 'VECUP'],
+    ['37000 SP031 compiler error (not timeout)', SP031_COMPILER_BODY, 'SP031'],
   ])('fails a 500 %s on the first attempt as sparql_error', async (_label, body, code) => {
     const fetchMock = stubStatus(500, body);
 
@@ -776,8 +881,14 @@ describe('CellarSparqlService non-200 bodies (#145)', () => {
     expect(error.message).toBe(`CELLAR SPARQL error: ${body.slice(0, 300)}`);
   });
 
-  it('fails a 500 timeout body on the first attempt as sparql_timeout', async () => {
-    const fetchMock = stubStatus(500, TIMEOUT_BODY);
+  it.each([
+    ['42000 SP031 timeout body', TIMEOUT_BODY],
+    [
+      '37000 SP031 estimated-time refusal',
+      'Virtuoso 37000 Error SP031: SPARQL compiler: Estimated query execution time exceeds the limit',
+    ],
+  ])('fails a 500 %s on the first attempt as sparql_timeout', async (_label, body) => {
+    const fetchMock = stubStatus(500, body);
 
     const error = await rejectionOfQuery();
 
@@ -808,6 +919,8 @@ describe('CellarSparqlService non-200 bodies (#145)', () => {
       [200, "Virtuoso 37000 Error SP030: SPARQL compiler, line 2: syntax error at '}'"],
       [200, TIMEOUT_BODY],
       [500, SQ156_BODY],
+      [500, VECSL_BODY],
+      [500, SP031_COMPILER_BODY],
       [500, TIMEOUT_BODY],
     ] as const) {
       stubStatus(status, body);
@@ -1364,20 +1477,69 @@ describe('CellarSparqlService stalled lookup re-send (#193)', () => {
     expect(text).toContain(BUDGET_SPENT.message);
     expect(text.trimEnd().endsWith('(reason sparql_timeout · retryable)')).toBe(true);
   });
+
+  it('sends one request across the full budget when resendStalled is false (#215)', async () => {
+    const fetchMock = stubCellar([{ rowsAfterMs: 35_000 }]);
+    const ctx = createMockContext();
+    const pending = service().query(QUERY, ctx, { resendStalled: false });
+    const outcome = track(pending);
+
+    await clockAt(20_000);
+    expect(signalOf(fetchMock, 1).aborted).toBe(false);
+    expect(outcome.settled).toBe(false);
+    expect((ctx.log as MockContextLogger).calls).toEqual([]);
+
+    await clockAt(35_000);
+    expect(outcome).toEqual({
+      settled: true,
+      value: [{ work: { type: 'uri', value: 'http://work/0' } }],
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails at the budget after one fetch when resendStalled is false and the request never answers (#215)', async () => {
+    const fetchMock = stubCellar(['stall']);
+    const pending = service().query(QUERY, createMockContext(), { resendStalled: false });
+    const outcome = track(pending);
+
+    await clockAt(54_999);
+    expect(signalOf(fetchMock, 1).aborted).toBe(false);
+    expect(outcome.settled).toBe(false);
+
+    await clockAt(55_000);
+    await expect(pending).rejects.toMatchObject(BUDGET_SPENT);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps numeric timeoutMs backward compatible and still re-sends at 20 s when timeoutMs > 20 s (#215)', async () => {
+    const fetchMock = stubCellar(['stall', 'rows']);
+    const pending = service().query(QUERY, createMockContext(), 30_000);
+    const outcome = track(pending);
+
+    await clockAt(20_000);
+    expect(signalOf(fetchMock, 1).aborted).toBe(true);
+
+    await clockAt(21_500);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(outcome.settled).toBe(true);
+    expect(outcome.value).toHaveLength(1);
+  });
 });
 
-// --- #206: CELLAR refuses a request body over 8,192 bytes, so none is sent ---
+// --- #206 / #214: CELLAR refuses a request body over 8,192 raw UTF-8 bytes, so none is sent ---
 //
-// CELLAR's load balancer answers a form-encoded POST body over 8,192 bytes with HTTP
-// 403, counting the whole body. The service measures the body it would send — the
-// PREFIX block it prepends and the LIMIT it appends or rewrites included — and
-// refuses a longer one before any request, as a typed input error.
+// CELLAR's load balancer answers an application/sparql-query POST body over 8,192
+// raw UTF-8 bytes with HTTP 403, counting the whole body. The service measures the
+// body it would send — the PREFIX block it prepends and the LIMIT it appends or
+// rewrites included — and refuses a longer one before any request, as a typed input error.
 
-describe('CellarSparqlService request size limit (#206)', () => {
+describe('CellarSparqlService request size limit (#206, #214)', () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
+
+  const utf8Bytes = (text: string) => Buffer.byteLength(text, 'utf8');
 
   /** A fetch answering every request with no rows; `bodies` holds each body sent. */
   function stubRecording(): { fetchMock: ReturnType<typeof vi.fn>; bodies: string[] } {
@@ -1392,12 +1554,12 @@ describe('CellarSparqlService request size limit (#206)', () => {
 
   /*
    * A query every entry point sends as written: its top-level LIMIT 1 is under every
-   * ceiling, and a comment line takes the padding. Form-encoded behind the 222-byte
-   * PREFIX block the service prepends, inside the 49-byte `query=…&format=…` frame, it
-   * takes 325 bytes, so 7,867 single-byte characters of padding make 8,192.
+   * ceiling, and a comment line takes the padding. Behind the 158-byte PREFIX block
+   * the service prepends, it takes 196 UTF-8 bytes, so 7,996 ASCII bytes of padding
+   * make 8,192 (8,034 query bytes total).
    */
   const BOUNDED = 'SELECT ?s WHERE { ?s ?p ?o } LIMIT 1\n#';
-  const BOUNDED_ROOM = 7_867;
+  const BOUNDED_ROOM = 7_996;
 
   const REFUSAL = {
     code: JsonRpcErrorCode.ValidationError,
@@ -1416,7 +1578,7 @@ describe('CellarSparqlService request size limit (#206)', () => {
 
     await send(makeService(), BOUNDED + 'x'.repeat(BOUNDED_ROOM), createMockContext());
 
-    expect(bodies.map((body) => body.length)).toEqual([8_192]);
+    expect(bodies.map(utf8Bytes)).toEqual([8_192]);
   });
 
   it.each(ENTRY_POINTS)(
@@ -1436,19 +1598,20 @@ describe('CellarSparqlService request size limit (#206)', () => {
       expect(error.data).toEqual(REFUSAL.data);
       expect(error.message).toContain('8,193 bytes');
       expect(error.message).toContain('8,192 bytes');
+      expect(error.message).not.toContain('form-encoded');
     },
   );
 
   /*
-   * Form encoding sends a letter, digit, space, or `-._*` as one byte, other ASCII as
-   * three (`%23`), and each UTF-8 byte of anything else as three: six for `é`, twelve
-   * for `𝄞`. A query of a few thousand characters can pass the limit.
+   * Raw UTF-8 counts every ASCII character as 1 byte (`#` included), `é` and `α` as 2,
+   * and `𝄞` as 4 bytes.
    */
   it.each([
-    ['#', 3],
-    ['é', 6],
-    ['𝄞', 12],
-  ] as const)('counts %s as %i bytes of the body sent', async (char, bytes) => {
+    ['#', 1],
+    ['é', 2],
+    ['α', 2],
+    ['𝄞', 4],
+  ] as const)('counts %s as %i UTF-8 bytes of the body sent', async (char, bytes) => {
     const count = Math.floor(BOUNDED_ROOM / bytes);
     const fill = char.repeat(count) + 'x'.repeat(BOUNDED_ROOM - count * bytes);
     const { fetchMock, bodies } = stubRecording();
@@ -1460,44 +1623,59 @@ describe('CellarSparqlService request size limit (#206)', () => {
     );
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(bodies[0]).toHaveLength(8_192);
+    expect(utf8Bytes(bodies[0] ?? '')).toBe(8_192);
   });
 
   it('leaves out the PREFIX block a query that declares cdm: is sent without', async () => {
-    // 181 bytes form-encoded, frame included, before the padding.
+    // 96 raw UTF-8 bytes before the padding.
     const declared =
       'PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>\nSELECT ?s WHERE { ?s ?p ?o } LIMIT 1\n#';
     const { fetchMock, bodies } = stubRecording();
     const service = makeService();
 
-    await service.query(declared + 'x'.repeat(8_011), createMockContext());
+    await service.query(declared + 'x'.repeat(8_096), createMockContext());
     await expect(
-      service.query(declared + 'x'.repeat(8_012), createMockContext()),
+      service.query(declared + 'x'.repeat(8_097), createMockContext()),
     ).rejects.toMatchObject(REFUSAL);
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(bodies[0]).toHaveLength(8_192);
+    expect(utf8Bytes(bodies[0] ?? '')).toBe(8_192);
     expect(bodies[0]).not.toContain('skos');
   });
 
   /*
-   * Issue #206's boundary on the raw path: a query with no PREFIX cdm: and no top-level
-   * LIMIT gains the 222-byte block and a 12-byte `\nLIMIT 100`, so it is sent at 7,909
-   * bytes of its own form encoding and refused at 7,910.
+   * Issue #214's boundary on the raw path: without `PREFIX cdm:` (158 bytes), a query
+   * with no top-level LIMIT gains `\nLIMIT 100` (10 bytes), so it is sent at 8,024
+   * UTF-8 bytes of its own and refused at 8,025; one with its own LIMIT is sent at
+   * 8,034 bytes and refused at 8,035.
    */
-  it('measures a raw query after the LIMIT the raw path appends', async () => {
-    const unbounded = 'SELECT ?s WHERE { ?s ?p ?o }\n#'; // 46 bytes form-encoded
+  it('measures a raw query after the LIMIT the raw path appends (8,024 sent / 8,025 refused)', async () => {
+    const unbounded = 'SELECT ?s WHERE { ?s ?p ?o }\n#'; // 30 raw UTF-8 bytes
     const { fetchMock, bodies } = stubRecording();
     const service = makeService();
 
-    await service.queryWithVars(unbounded + 'x'.repeat(7_909 - 46), createMockContext());
+    await service.queryWithVars(unbounded + 'x'.repeat(8_024 - 30), createMockContext());
     await expect(
-      service.queryWithVars(unbounded + 'x'.repeat(7_910 - 46), createMockContext()),
+      service.queryWithVars(unbounded + 'x'.repeat(8_025 - 30), createMockContext()),
     ).rejects.toMatchObject(REFUSAL);
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(bodies[0]).toHaveLength(8_192);
-    expect(bodies[0]).toContain('%0ALIMIT+100&format=');
+    expect(utf8Bytes(bodies[0] ?? '')).toBe(8_192);
+    expect(bodies[0]?.endsWith('\nLIMIT 100')).toBe(true);
+  });
+
+  it('measures a raw query with its own LIMIT at 8,034 UTF-8 bytes sent and 8,035 refused (#214)', async () => {
+    const withLimit = 'SELECT ?s WHERE { ?s ?p ?o } LIMIT 1\n#'; // 38 raw UTF-8 bytes
+    const { fetchMock, bodies } = stubRecording();
+    const service = makeService();
+
+    await service.queryWithVars(withLimit + 'x'.repeat(8_034 - 38), createMockContext());
+    await expect(
+      service.queryWithVars(withLimit + 'x'.repeat(8_035 - 38), createMockContext()),
+    ).rejects.toMatchObject(REFUSAL);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(utf8Bytes(bodies[0] ?? '')).toBe(8_192);
   });
 
   it('measures a query after the ceiling rewrites its LIMIT down', async () => {
@@ -1505,12 +1683,12 @@ describe('CellarSparqlService request size limit (#206)', () => {
     const { bodies } = stubRecording();
 
     await makeService().query(
-      `SELECT ?s WHERE { ?s ?p ?o } LIMIT 1000\n#${'x'.repeat(7_865)}`,
+      `SELECT ?s WHERE { ?s ?p ?o } LIMIT 1000\n#${'x'.repeat(7_994)}`,
       createMockContext(),
     );
 
-    expect(bodies.map((body) => body.length)).toEqual([8_192]);
-    expect(bodies[0]).toContain('LIMIT+100%0A%23');
+    expect(bodies.map(utf8Bytes)).toEqual([8_192]);
+    expect(bodies[0]).toContain('LIMIT 100\n#');
   });
 
   /*
@@ -1532,5 +1710,56 @@ describe('CellarSparqlService request size limit (#206)', () => {
       REFUSAL,
     );
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('posts raw UTF-8 application/sparql-query with Accept application/sparql-results+json (#214)', async () => {
+    const calls: { headers: Record<string, string>; body: string }[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init: { headers: Record<string, string>; body: string }) => {
+        calls.push({ headers: init.headers, body: init.body });
+        return { ok: true, status: 200, text: async () => JSON.stringify(rowsPayload(0)) };
+      }),
+    );
+
+    const query = 'SELECT ?s WHERE { ?s ?p "αé𝄞" } LIMIT 1';
+    await makeService().query(query, createMockContext());
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.headers).toEqual({
+      'Content-Type': 'application/sparql-query',
+      Accept: 'application/sparql-results+json',
+    });
+    expect(calls[0]?.body.endsWith(query)).toBe(true);
+    expect(calls[0]?.body.startsWith('PREFIX cdm:')).toBe(true);
+  });
+
+  it('counts multi-byte UTF-8 bytes rather than UTF-16 code units and omits form-encoded wording (#214)', async () => {
+    // 158 prefix bytes + 38 bytes of BOUNDED = 196 UTF-8 bytes; 7,996 bytes of room remain.
+    // Fill with 'α' (2 UTF-8 bytes, 1 UTF-16 code unit), 'é' (2 bytes, 1 unit), and '𝄞' (4 bytes, 2 units).
+    const base = 'SELECT ?s WHERE { ?s ?p ?o } LIMIT 1\n#';
+    const room = 8_192 - 158 - base.length;
+    const fill = 'α'.repeat(2_000) + 'é'.repeat(1_000) + '𝄞'.repeat(499); // 4000 + 2000 + 1996 = 7996 bytes
+    expect(utf8Bytes(fill)).toBe(room);
+    // UTF-16 length is 2000 + 1000 + 998 = 3,998 — well below 8,192.
+    expect((base + fill).length).toBeLessThan(8_192);
+
+    const { fetchMock, bodies } = stubRecording();
+    const service = makeService();
+
+    await service.query(base + fill, createMockContext());
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(utf8Bytes(bodies[0] ?? '')).toBe(8_192);
+
+    const error = (await service
+      .query(`${base + fill}x`, createMockContext())
+      .catch((e: unknown) => e)) as { code?: number; message: string; data?: unknown };
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(error).toMatchObject({ code: REFUSAL.code });
+    expect(error.data).toEqual(REFUSAL.data);
+    expect(error.message).toContain('8,193 bytes');
+    expect(error.message).toContain('8,192 bytes');
+    expect(error.message).not.toContain('form-encoded');
   });
 });

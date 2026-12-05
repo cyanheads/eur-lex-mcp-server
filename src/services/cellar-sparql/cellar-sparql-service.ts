@@ -13,25 +13,32 @@ import { defaultIsTransient, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import type { ServerConfig } from '@/config/server-config.js';
 import {
   CELLAR_REQUEST_LIMIT_BYTES,
-  sparqlRequestBody,
+  utf8ByteLength,
   withSparqlPrefixes,
 } from './sparql-request-body.js';
 import type { SparqlBinding, SparqlResultsJson } from './types.js';
 
 /**
- * A Virtuoso error body (`Virtuoso <SQLSTATE> Error <code>: …`), capturing a
- * numeric SQLSTATE. CELLAR sends one on HTTP 200, 400, and 500.
+ * A Virtuoso error body (`Virtuoso <SQLSTATE> Error <code>: …`), capturing a numeric
+ * or alphanumeric SQLSTATE (e.g. `37000`, `22023`, `VECSL`, `S1T00`). CELLAR sends
+ * one on HTTP 200, 400, and 500.
  */
-const VIRTUOSO_ERROR_RE = /Virtuoso\s+(\d+)\s+Error/i;
-/** Pattern for Virtuoso timeout messages (SP031). */
-const VIRTUOSO_TIMEOUT_RE = /SP031|query execution timed out/i;
+const VIRTUOSO_ERROR_RE = /Virtuoso\s+([A-Z0-9]+)\s+Error/i;
+/** Virtuoso SPARQL compiler code shared by estimated-cost refusals (`42000`) and semantic errors (`37000`). */
+const VIRTUOSO_SP031_RE = /\bSP031\b/i;
+/** Virtuoso estimated-cost refusal phrase paired with `SP031`. */
+const VIRTUOSO_ESTIMATED_TIME_RE = /estimated query execution time/i;
+/** Virtuoso execution-timeout phrase. */
+const VIRTUOSO_EXEC_TIMEOUT_RE = /query execution timed out/i;
 
 /**
  * SQLSTATEs that fail the same way on every attempt: `37000` (syntax and compile
- * errors, e.g. SQ156) and class `22` (data exceptions, e.g. SR353's sort window).
- * Any other SQLSTATE on a 5xx, such as a `40001` deadlock, may clear on a retry.
+ * errors, e.g. SQ156), class `22` (data exceptions, e.g. SR353's sort window), and
+ * vectored-compiler internal errors (`VECSL`, `VECUP`). Any other SQLSTATE on a 5xx,
+ * such as a `40001` deadlock or transient alphanumeric timeout/connection SQLSTATEs
+ * (`S1T00`, `HYT00`, `HYT01`, `08S01`, `HTCLI`, `HY000`), may clear on a retry.
  */
-const DETERMINISTIC_SQLSTATE_RE = /^(?:37000|22\d{3})$/;
+const DETERMINISTIC_SQLSTATE_RE = /^(?:37000|22\d{3}|VECSL|VECUP)$/i;
 
 /** Virtuoso's sort-window error: a sorted query reading past row 10,000. */
 const SORT_WINDOW_ERROR_RE = /\bSR353\b/;
@@ -52,6 +59,18 @@ const STALL_RESEND_MS = 20_000;
  */
 class StalledRequest extends Error {
   override name = 'StalledRequest';
+}
+
+/** Optional per-query overrides for {@link CellarSparqlService.query}. */
+export interface QueryOptions {
+  /**
+   * Abort a first request still silent after {@link STALL_RESEND_MS} and send it
+   * again (default `true`). Disable for lookups whose first response legitimately
+   * runs past 20 s, such as single-digit type-letter fragment head lookups (#215).
+   */
+  resendStalled?: boolean;
+  /** Client-side timeout in milliseconds; falls back to `sparqlQueryTimeoutMs` when omitted. */
+  timeoutMs?: number;
 }
 
 /** How an entry point runs its query through `CellarSparqlService.execute`. */
@@ -99,7 +118,11 @@ function sparqlError(text: string) {
 function virtuosoFailure(text: string) {
   const sqlState = VIRTUOSO_ERROR_RE.exec(text)?.[1];
   if (sqlState === undefined) return;
-  if (VIRTUOSO_TIMEOUT_RE.test(text)) {
+  const isTimeout =
+    VIRTUOSO_EXEC_TIMEOUT_RE.test(text) ||
+    (VIRTUOSO_SP031_RE.test(text) &&
+      (sqlState === '42000' || VIRTUOSO_ESTIMATED_TIME_RE.test(text)));
+  if (isTimeout) {
     // Virtuoso's estimated-cost limit is deterministic for the query as
     // written — a retry re-runs the same estimate and fails the same way. A
     // query that ran out of time is the other `sparql_timeout`, and retryable.
@@ -270,17 +293,24 @@ export class CellarSparqlService {
    *
    * These are keyed lookups, which answer in seconds, so a first request with no
    * complete response after 20 s is aborted and sent once more inside the call's
-   * budget (#193); the other entry points send once.
+   * budget (#193) unless `options.resendStalled` is `false` (#215); the other entry
+   * points send once.
    *
-   * @param timeoutMs - Optional per-query client-side timeout in milliseconds.
-   *   Falls back to the server-configured `sparqlQueryTimeoutMs` when omitted;
-   *   either way no query runs past the budget its call's queries share.
+   * @param options - Optional per-query client-side timeout in milliseconds, or a
+   *   {@link QueryOptions} object. `timeoutMs` falls back to `sparqlQueryTimeoutMs`
+   *   when omitted; either way no query runs past the budget its call's queries share.
    */
-  async query(rawQuery: string, ctx: Context, timeoutMs?: number): Promise<SparqlBinding[]> {
+  async query(
+    rawQuery: string,
+    ctx: Context,
+    options?: number | QueryOptions,
+  ): Promise<SparqlBinding[]> {
+    const { timeoutMs, resendStalled = true } =
+      typeof options === 'number' ? { timeoutMs: options } : (options ?? {});
     const { parsed } = await this.execute(rawQuery, ctx, timeoutMs, {
       boundOuterResult: false,
       limitCeiling: this.maxResults,
-      resendStalled: true,
+      resendStalled,
     });
     return parsed.results.bindings;
   }
@@ -355,20 +385,20 @@ export class CellarSparqlService {
       limitCeiling,
       boundOuterResult,
     );
-    const body = sparqlRequestBody(cappedQuery);
+    const requestBytes = utf8ByteLength(cappedQuery);
     /*
-     * CELLAR refuses a longer body with HTTP 403 on every attempt (#206), so it is never
-     * sent. Checked before the time budget: a refusal that every call meets is reported
-     * as itself, never as a spent budget a later call could clear. The recovery is the
-     * calling tool's, naming the input that sized the query.
+     * CELLAR refuses a longer body with HTTP 403 on every attempt (#206, #214), so it is
+     * never sent. Checked before the time budget: a refusal that every call meets is
+     * reported as itself, never as a spent budget a later call could clear. The recovery
+     * is the calling tool's, naming the input that sized the query.
      */
-    if (body.length > CELLAR_REQUEST_LIMIT_BYTES) {
+    if (requestBytes > CELLAR_REQUEST_LIMIT_BYTES) {
       throw validationError(
-        `CELLAR accepts a SPARQL request of at most ${CELLAR_REQUEST_LIMIT_BYTES.toLocaleString('en-US')} bytes; this one is ${body.length.toLocaleString('en-US')} bytes form-encoded, so it was not sent.`,
+        `CELLAR accepts a SPARQL request of at most ${CELLAR_REQUEST_LIMIT_BYTES.toLocaleString('en-US')} bytes; this one is ${requestBytes.toLocaleString('en-US')} bytes, so it was not sent.`,
         {
           reason: 'request_too_large',
           retryable: false,
-          requestBytes: body.length,
+          requestBytes,
           limitBytes: CELLAR_REQUEST_LIMIT_BYTES,
         },
       );
@@ -417,10 +447,10 @@ export class CellarSparqlService {
           response = await fetch(this.endpoint, {
             method: 'POST',
             headers: {
-              'Content-Type': 'application/x-www-form-urlencoded',
+              'Content-Type': 'application/sparql-query',
               Accept: 'application/sparql-results+json',
             },
-            body,
+            body: cappedQuery,
             // The caller's cancellation (ctx.signal, carried by withRetry) aborts the
             // request in flight; without it a cancelled call ran to completion (#122).
             signal: AbortSignal.any([
@@ -466,11 +496,13 @@ export class CellarSparqlService {
           if (response.status === 400) throw sparqlError(text);
           // CELLAR answers compile and sort-window errors with HTTP 500. Those fail the
           // same way on every attempt; a gateway page, an empty body, or a Virtuoso
-          // state that can clear stays a retryable outage (a 403 is sent once; see isTransient).
+          // state that can clear stays a retryable outage (a 403 is sent once; see isTransient;
+          // a 501 Not Implemented is permanent and carries retryable: false).
           const failure = virtuosoFailure(text);
           if (failure?.deterministic) throw failure.error;
           throw serviceUnavailable(`CELLAR SPARQL HTTP ${response.status}`, {
             status: response.status,
+            ...(response.status === 501 ? { retryable: false } : {}),
           });
         }
 

@@ -203,8 +203,11 @@ describe('request_too_large on every definition whose query grows with its input
       });
       const text = result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
       expect(text).toContain(`Recovery: ${recovery}`);
+      expect(text).not.toContain('form-encoded');
       expect(text.trimEnd().endsWith('(reason request_too_large · not retryable)')).toBe(true);
-      expect(bodies.filter((body) => body.length > 8_192).map((body) => body.length)).toEqual([]);
+      expect(
+        bodies.map((body) => Buffer.byteLength(body, 'utf8')).filter((bytes) => bytes > 8_192),
+      ).toEqual([]);
     },
   );
 
@@ -222,6 +225,8 @@ describe('request_too_large on every definition whose query grows with its input
         recovery: { hint: recovery },
       },
     });
-    expect(bodies.filter((body) => body.length > 8_192).map((body) => body.length)).toEqual([]);
+    expect(
+      bodies.map((body) => Buffer.byteLength(body, 'utf8')).filter((bytes) => bytes > 8_192),
+    ).toEqual([]);
   });
 });
