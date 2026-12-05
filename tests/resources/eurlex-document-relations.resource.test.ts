@@ -1364,4 +1364,157 @@ describe('eurlex_document_relations_resource', () => {
       true,
     );
   });
+
+  // --- #221: national_transposition rows carry notification_date with zero extra queries ---
+
+  describe('notification_date on national_transposition rows (#221)', () => {
+    const NOTIF_PREDICATE = 'cdm:measure_national_implementing_date_notification';
+
+    it('characterizes pre-change query count: 1 resolve + 15 relation-type queries', async () => {
+      mockQuery.mockImplementation(
+        routeQuery({ resolve: [makeResolveBinding(DIRECTIVE_680_WORK_URI)] }),
+      );
+
+      const params = eurlex_document_relations_resource.params!.parse({
+        celexNumber: '32016L0680',
+      });
+      await eurlex_document_relations_resource.handler(
+        params,
+        createMockContext({
+          tenantId: 'test-tenant',
+          errors: eurlex_document_relations_resource.errors,
+        }),
+      );
+
+      // 1 CELEX resolution + 15 relation types = 16 queries total.
+      expect(mockQuery).toHaveBeenCalledTimes(16);
+    });
+
+    it('returns notification_date on national_transposition rows (omitting placeholders), keeps zero extra queries, and omits it on other types', async () => {
+      const fraWork = `${CELLAR}72022L2555FRA_202605675`;
+      const placeholderWork = `${CELLAR}72022L2555IRL_100001`;
+      const zonedWork = `${CELLAR}72022L2555DEU_100002`;
+      const citeWork = `${CELLAR}citing-work`;
+      mockQuery.mockImplementation(
+        routeQuery({
+          resolve: [makeResolveBinding(DIRECTIVE_680_WORK_URI)],
+          nationalTransposition: [
+            {
+              ...makeRelationBinding({
+                relatedWork: fraWork,
+                direction: 'incoming',
+                relatedCelex: '72016L0680FRA_202605675',
+              }),
+              relatedDateMax: { type: 'literal', value: '2014-07-17' },
+              notificationDateMin: { type: 'literal', value: '2026-07-19' },
+            },
+            {
+              ...makeRelationBinding({
+                relatedWork: placeholderWork,
+                direction: 'incoming',
+                relatedCelex: '72016L0680IRL_100001',
+              }),
+              relatedDateMax: { type: 'literal', value: '1001-01-01' },
+              notificationDateMin: { type: 'literal', value: '1001-01-01' },
+            },
+            {
+              ...makeRelationBinding({
+                relatedWork: zonedWork,
+                direction: 'incoming',
+                relatedCelex: '72016L0680DEU_100002',
+              }),
+              relatedDateMax: { type: 'literal', value: '2019-05-01' },
+              notificationDateMin: { type: 'literal', value: '2020-01-15+01:00' },
+            },
+          ],
+          cites: [
+            {
+              ...makeRelationBinding({
+                relatedWork: citeWork,
+                direction: 'incoming',
+                relatedCelex: '32020R0001',
+              }),
+              relatedDateMax: { type: 'literal', value: '2020-02-01' },
+              notificationDateMin: { type: 'literal', value: '2020-03-01' },
+            },
+          ],
+        }),
+      );
+
+      const params = eurlex_document_relations_resource.params!.parse({
+        celexNumber: '32016L0680',
+      });
+      const result = (await eurlex_document_relations_resource.handler(
+        params,
+        createMockContext({
+          tenantId: 'test-tenant',
+          errors: eurlex_document_relations_resource.errors,
+        }),
+      )) as { relations: Array<Record<string, unknown>> };
+
+      // Exact same query count (1 resolve + 15 relation types = 16); zero added queries.
+      expect(mockQuery).toHaveBeenCalledTimes(16);
+      const sent = mockQuery.mock.calls.map((c) => c[0] as string);
+      const ntQuery = sent.find((q) =>
+        q.includes('cdm:measure_national_implementing_implements_resource_legal'),
+      )!;
+      expect(ntQuery).toContain('(MIN(STR(?notificationDate)) AS ?notificationDateMin)');
+      expect(ntQuery).toContain(NOTIF_PREDICATE);
+      expect(ntQuery).toContain(
+        'FILTER(STR(?notificationDate) NOT IN ("1001-01-01", "1002-02-02"))',
+      );
+      const otherQueries = sent.filter(
+        (q) =>
+          q.includes('?relatedWork') &&
+          !q.includes('cdm:measure_national_implementing_implements_resource_legal'),
+      );
+      expect(otherQueries).toHaveLength(14);
+      for (const q of otherQueries) {
+        expect(q).not.toContain(NOTIF_PREDICATE);
+      }
+
+      const expectedNt = [
+        {
+          relation_type: 'national_transposition',
+          direction: 'incoming',
+          related_work_uri: fraWork,
+          related_celex_number: '72016L0680FRA_202605675',
+          related_member_state: 'FRA',
+          related_date: '2014-07-17',
+          notification_date: '2026-07-19',
+        },
+        {
+          relation_type: 'national_transposition',
+          direction: 'incoming',
+          related_work_uri: placeholderWork,
+          related_celex_number: '72016L0680IRL_100001',
+          related_member_state: 'IRL',
+        },
+        {
+          relation_type: 'national_transposition',
+          direction: 'incoming',
+          related_work_uri: zonedWork,
+          related_celex_number: '72016L0680DEU_100002',
+          related_member_state: 'DEU',
+          related_date: '2019-05-01',
+          notification_date: '2020-01-15',
+        },
+      ];
+      expect(result.relations.filter((r) => r.relation_type === 'national_transposition')).toEqual(
+        expectedNt,
+      );
+      const citeRow = result.relations.find((r) => r.relation_type === 'cites');
+      expect(citeRow).toBeDefined();
+      expect(citeRow).not.toHaveProperty('notification_date');
+
+      const { result: read, error } = await readOverWire('eurlex://document/32016L0680/relations');
+      expect(error).toBeUndefined();
+      const text = read?.contents[0]?.text ?? '';
+      const wireRelations = (JSON.parse(text).relations as Array<Record<string, unknown>>).filter(
+        (r) => r.relation_type === 'national_transposition',
+      );
+      expect(wireRelations).toEqual(expectedNt);
+      expect(text).not.toContain('1001-01-01');
+    });
+  });
 });

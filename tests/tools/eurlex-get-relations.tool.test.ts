@@ -6,9 +6,11 @@
 import { z } from '@cyanheads/mcp-ts-core';
 import {
   JsonRpcErrorCode,
+  McpError,
   serviceUnavailable,
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
+import { validateDefinitions } from '@cyanheads/mcp-ts-core/linter';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { eurlex_get_relations } from '@/mcp-server/tools/definitions/eurlex-get-relations.tool.js';
@@ -93,6 +95,9 @@ function makeRelationBinding(opts: {
 /** The provisions follow-up: one ungrouped query per annotated type, keyed on a page's rows (#168). */
 const isProvisionsQuery = (q: string) => q.includes('SELECT DISTINCT ?relatedWork ?location WHERE');
 
+/** The case-law countries follow-up: one ungrouped query per page over sector-6 works (#220). */
+const isCountriesQuery = (q: string) => q.includes('cdm:case-law_originates_in_country');
+
 /**
  * CELLAR answering a provisions follow-up: one `(relatedWork, location)` row per
  * recorded designator, for the works its `VALUES` block keys alone.
@@ -103,6 +108,25 @@ function provisionRows(q: string, byWork: Record<string, string[]> = {}): Row[] 
     (byWork[work] ?? []).map((location) => ({
       relatedWork: { type: 'uri', value: work },
       location: { type: 'literal', value: location },
+    })),
+  );
+}
+
+/**
+ * CELLAR answering a case-law countries follow-up: one `(work, country)` row per
+ * recorded country code/URI, for the works its `VALUES` block keys alone (#220).
+ */
+function countryRows(q: string, byWork: Record<string, string[]> = {}): Row[] {
+  const values = /VALUES \?work \{ ([^}]*) \}/.exec(q)?.[1] ?? '';
+  return [...values.matchAll(/<([^>]+)>/g)].flatMap(([, work = '']) =>
+    (byWork[work] ?? []).map((code) => ({
+      work: { type: 'uri', value: work },
+      country: {
+        type: 'uri',
+        value: code.includes('://')
+          ? code
+          : `http://publications.europa.eu/resource/authority/country/${code}`,
+      },
     })),
   );
 }
@@ -133,12 +157,15 @@ function routeQuery(handlers: {
   adoptedBy?: Row[];
   /** Recorded designators by related work URI, served to the provisions follow-up. */
   provisions?: Record<string, string[]>;
+  /** Recorded country codes or authority URIs by related work URI, served to the countries follow-up (#220). */
+  countries?: Record<string, string[]>;
 }) {
   return async (q: string): Promise<Row[]> => {
     // Tolerate any unrecognized call shape (e.g. a stray no-arg call from the
     // test harness's async cleanup) — an unmatched query yields no rows.
     if (typeof q !== 'string') return [];
     if (isProvisionsQuery(q)) return provisionRows(q, handlers.provisions);
+    if (isCountriesQuery(q)) return countryRows(q, handlers.countries);
     if (isResolutionQuery(q)) return resolveRowsFor(q, handlers.resolve);
     if (q.includes('SELECT ?sourceCelex WHERE')) return handlers.sourceCelex ?? [];
     if (q.includes('cdm:resource_legal_adopts_resource_legal')) {
@@ -214,6 +241,7 @@ const pageQueries = () =>
         !isResolutionQuery(q) &&
         !q.includes('SELECT ?sourceCelex WHERE') &&
         !isProvisionsQuery(q) &&
+        !isCountriesQuery(q) &&
         !isSummaryQuery(q),
     );
 
@@ -3838,6 +3866,12 @@ describe('eurlex_get_relations', () => {
             related_celex_number: relatedCelex,
             related_date: date,
             related_title: title,
+            ...(type === 'interpreted_by'
+              ? {
+                  referring_court: 'Sofiyski rayonen sad',
+                  case_reference: 'Case C-312/24.',
+                }
+              : {}),
           },
         ]);
         expect(structured.requested_relation_types).toEqual([type]);
@@ -4624,7 +4658,11 @@ describe('eurlex_get_relations', () => {
         'related_celex_number',
         'related_member_state',
         'related_date',
+        'notification_date',
         'related_title',
+        'countries',
+        'referring_court',
+        'case_reference',
         'provisions',
         'recorded_against',
       ]);
@@ -5854,6 +5892,18 @@ describe('eurlex_get_relations', () => {
 
       mockQuery.mockImplementation(
         cellar(() => {
+          throw new McpError(JsonRpcErrorCode.RequestCancelled, 'cancelled');
+        }),
+      );
+      await expect(
+        eurlex_get_relations.handler(
+          input,
+          createMockContext({ errors: eurlex_get_relations.errors }),
+        ),
+      ).rejects.toThrow('cancelled');
+
+      mockQuery.mockImplementation(
+        cellar(() => {
           throw new TypeError('bindings is not iterable');
         }),
       );
@@ -5920,7 +5970,7 @@ describe('eurlex_get_relations', () => {
   ${PAGING}${TITLE_JOIN}`);
       expect(
         queryOn('cdm:measure_national_implementing_implements_resource_legal'),
-      ).toBe(`${SELECT_PAGE}
+      ).toBe(`SELECT ?relatedWork ?relatedCelexSample ?direction ?relatedDateMax (MAX(STR(?relatedTitle)) AS ?relatedTitleMax) (MIN(STR(?notificationDate)) AS ?notificationDateMin) WHERE {
   ${SELECT_ARM}
     ?relatedWork cdm:measure_national_implementing_implements_resource_legal <${GDPR_WORK_URI}> .
     ?relatedWork cdm:resource_legal_id_celex ?relatedCelex .
@@ -5928,7 +5978,17 @@ describe('eurlex_get_relations', () => {
     ${COPY_EXCLUSION}
     OPTIONAL { ?relatedWork cdm:work_date_document ?relatedDate . }
     BIND("incoming" AS ?direction)
-  ${PAGING}${TITLE_JOIN}`);
+  ${PAGING}
+  OPTIONAL {
+    ?relatedExpr cdm:expression_belongs_to_work ?relatedWork .
+    ?relatedExpr cdm:expression_uses_language <http://publications.europa.eu/resource/authority/language/ENG> .
+    ?relatedExpr cdm:expression_title ?relatedTitle .
+  }
+  OPTIONAL {
+    ?relatedWork cdm:measure_national_implementing_date_notification ?notificationDate .
+    FILTER(STR(?notificationDate) NOT IN ("1001-01-01", "1002-02-02"))
+  }
+} GROUP BY ?relatedWork ?relatedCelexSample ?direction ?relatedDateMax ORDER BY ?direction DESC(?relatedDateMax) ?relatedWork`);
     });
 
     interface Related {
@@ -6712,6 +6772,498 @@ describe('eurlex_get_relations over-maximum limit (#151)', () => {
   });
 });
 
+// --- #221: national transposition notification_date & summary first/last notification ---
+
+describe('eurlex_get_relations national transposition notification dates (#221)', () => {
+  beforeEach(() => {
+    mockQuery.mockReset();
+    mockMaxResults = 100;
+  });
+
+  const MEASURE_PREDICATE = 'cdm:measure_national_implementing_implements_resource_legal';
+  const NOTIF_PREDICATE = 'cdm:measure_national_implementing_date_notification';
+  const NIS2_WORK_URI = `${CELLAR}directive-2022-2555`;
+  const BIRDS_WORK_URI = `${CELLAR}directive-1979-0409`;
+
+  it('characterizes pre-change query count and keeps non-transposition queries free of notification joins', async () => {
+    mockQuery.mockImplementation(
+      routeQuery({
+        resolve: [makeResolveBinding(DIRECTIVE_680_WORK_URI)],
+        nationalTransposition: [
+          datedRow({
+            relatedWork: CZECH_MEASURE_WORK_URI,
+            direction: 'incoming',
+            relatedCelex: '72016L0680CZE_225030',
+            date: '2019-02-27',
+          }),
+        ],
+        cites: [
+          datedRow({
+            relatedWork: `${CELLAR}citing-work`,
+            direction: 'incoming',
+            relatedCelex: '32020R0001',
+            date: '2020-01-01',
+          }),
+        ],
+      }),
+    );
+
+    const result = await runToolContract(eurlex_get_relations, {
+      celex_number: '32016L0680',
+      relation_types: ['national_transposition', 'cites'],
+    });
+    expect(result.isError).toBeFalsy();
+    // 1 resolve + 2 relation page queries + 1 transposition_summary query = 4 total.
+    expect(mockQuery).toHaveBeenCalledTimes(4);
+    const citesQuery = pageQueries().find((q) => q.includes('cdm:work_cites_work'))!;
+    expect(citesQuery).not.toContain(NOTIF_PREDICATE);
+    const structured = eurlex_get_relations.output.parse(result.structuredContent);
+    const citeRow = structured.relations.find((r) => r.relation_type === 'cites');
+    expect(citeRow).toBeDefined();
+    expect(citeRow).not.toHaveProperty('notification_date');
+  });
+
+  it('joins notification_date in the outer national_transposition query with placeholder filtering and zero extra queries', async () => {
+    const fraWork = `${CELLAR}72022L2555FRA_202605675`;
+    const undatedDocWork = `${CELLAR}72022L2555DEU_100001`;
+    const placeholderNotifWork = `${CELLAR}72022L2555IRL_100002`;
+    const secondPlaceholderWork = `${CELLAR}72022L2555BEL_100003`;
+    const zonedNotifWork = `${CELLAR}72022L2555NLD_100004`;
+    mockQuery.mockImplementation(async (q: string): Promise<Row[]> => {
+      if (isResolutionQuery(q)) return resolveRowsFor(q, [makeResolveBinding(NIS2_WORK_URI)]);
+      if (isSummaryQuery(q)) return [];
+      if (q.includes(MEASURE_PREDICATE)) {
+        return [
+          {
+            ...datedRow({
+              relatedWork: fraWork,
+              direction: 'incoming',
+              relatedCelex: '72022L2555FRA_202605675',
+              date: '2014-07-17',
+            }),
+            notificationDateMin: { type: 'literal', value: '2026-07-19' },
+          },
+          {
+            ...datedRow({
+              relatedWork: undatedDocWork,
+              direction: 'incoming',
+              relatedCelex: '72022L2555DEU_100001',
+              date: '1001-01-01',
+            }),
+            notificationDateMin: { type: 'literal', value: '2025-11-03' },
+          },
+          {
+            ...datedRow({
+              relatedWork: placeholderNotifWork,
+              direction: 'incoming',
+              relatedCelex: '72022L2555IRL_100002',
+              date: '2024-01-10',
+            }),
+            notificationDateMin: { type: 'literal', value: '1001-01-01' },
+          },
+          {
+            ...datedRow({
+              relatedWork: secondPlaceholderWork,
+              direction: 'incoming',
+              relatedCelex: '72022L2555BEL_100003',
+              date: '2024-01-09',
+            }),
+            notificationDateMin: { type: 'literal', value: '1002-02-02+01:00' },
+          },
+          {
+            ...datedRow({
+              relatedWork: zonedNotifWork,
+              direction: 'incoming',
+              relatedCelex: '72022L2555NLD_100004',
+              date: '2024-01-08',
+            }),
+            notificationDateMin: { type: 'literal', value: '2025-06-15+02:00' },
+          },
+        ];
+      }
+      // Simulate a stray binding on a non-transposition type to prove belt-and-suspenders omission.
+      if (q.includes('cdm:work_cites_work')) {
+        return [
+          {
+            ...datedRow({
+              relatedWork: `${CELLAR}citing`,
+              direction: 'incoming',
+              relatedCelex: '32024R0001',
+              date: '2024-02-01',
+            }),
+            notificationDateMin: { type: 'literal', value: '2025-01-01' },
+          },
+        ];
+      }
+      return [];
+    });
+
+    const result = await runToolContract(eurlex_get_relations, {
+      celex_number: '32022L2555',
+      relation_types: ['national_transposition', 'cites'],
+      limit: 100,
+    });
+    expect(result.isError).toBeFalsy();
+    // Zero extra queries: 1 resolve + 2 relation page queries + 1 summary = 4.
+    expect(mockQuery).toHaveBeenCalledTimes(4);
+
+    const ntQuery = pageQueries().find((q) => q.includes(MEASURE_PREDICATE))!;
+    // Outer query joins notification date AFTER the paged subquery closes.
+    const outerAfterPaging = ntQuery.slice(ntQuery.lastIndexOf('LIMIT 101 OFFSET 0 }'));
+    expect(ntQuery).toContain('(MIN(STR(?notificationDate)) AS ?notificationDateMin)');
+    expect(outerAfterPaging).toContain(`?relatedWork ${NOTIF_PREDICATE} ?notificationDate .`);
+    expect(outerAfterPaging).toContain(
+      'FILTER(STR(?notificationDate) NOT IN ("1001-01-01", "1002-02-02"))',
+    );
+    // Inner subquery keeps work_date_document unfiltered and has no notification predicate.
+    const innerBeforePaging = ntQuery.slice(0, ntQuery.lastIndexOf('LIMIT 101 OFFSET 0 }'));
+    expect(innerBeforePaging).not.toContain(NOTIF_PREDICATE);
+    expect(innerBeforePaging).toContain(
+      'OPTIONAL { ?relatedWork cdm:work_date_document ?relatedDate . }',
+    );
+
+    const structured = eurlex_get_relations.output.parse(result.structuredContent);
+    const ntRows = structured.relations.filter((r) => r.relation_type === 'national_transposition');
+    expect(ntRows).toEqual([
+      expect.objectContaining({
+        related_celex_number: '72022L2555FRA_202605675',
+        related_member_state: 'FRA',
+        related_date: '2014-07-17',
+        notification_date: '2026-07-19',
+      }),
+      expect.objectContaining({
+        related_celex_number: '72022L2555DEU_100001',
+        related_member_state: 'DEU',
+        notification_date: '2025-11-03',
+      }),
+      expect.objectContaining({
+        related_celex_number: '72022L2555IRL_100002',
+        related_member_state: 'IRL',
+        related_date: '2024-01-10',
+      }),
+      expect.objectContaining({
+        related_celex_number: '72022L2555BEL_100003',
+        related_member_state: 'BEL',
+        related_date: '2024-01-09',
+      }),
+      expect.objectContaining({
+        related_celex_number: '72022L2555NLD_100004',
+        related_member_state: 'NLD',
+        related_date: '2024-01-08',
+        notification_date: '2025-06-15',
+      }),
+    ]);
+    expect(ntRows[1]).not.toHaveProperty('related_date');
+    expect(ntRows[2]).not.toHaveProperty('notification_date');
+    expect(ntRows[3]).not.toHaveProperty('notification_date');
+    const citeRow = structured.relations.find((r) => r.relation_type === 'cites');
+    expect(citeRow).not.toHaveProperty('notification_date');
+
+    const text = contentText(result);
+    expect(text).toContain(
+      `- 72022L2555FRA_202605675 (${fraWork}) — member state FRA · 2014-07-17 · notified 2026-07-19\n`,
+    );
+    expect(text).toContain(
+      `- 72022L2555DEU_100001 (${undatedDocWork}) — member state DEU · notified 2025-11-03\n`,
+    );
+    expect(text).toContain(
+      `- 72022L2555IRL_100002 (${placeholderNotifWork}) — member state IRL · 2024-01-10\n`,
+    );
+    expect(text).not.toContain('1001-01-01');
+    expect(text).not.toContain('1002-02-02');
+    expect(text).not.toContain('+02:00');
+    const parsed = readCommonMark(text);
+    expect(parsed).toContain('notified 2026-07-19');
+    expect(parsed).toContain('notified 2025-11-03');
+    expect(parsed).toContain('notified 2025-06-15');
+  });
+
+  it('aggregates first_notification and last_notification in transposition_summary over real dates without altering measures or latest_date', async () => {
+    // Mixed directive modeled on 31979L0409:
+    // - DEU mixes a 1001-01-01 placeholder with real notification dates (plus a measure with 2 notification dates)
+    // - FRA has multiple measures all notified on one date
+    // - BEL mixes 1002-02-02 placeholder with one real notification date
+    // - IRL has only 1001-01-01 placeholders on both document and notification dates
+    // - NLD has real document dates and no notification triples at all
+    interface SummaryMeasure {
+      celex: string;
+      docDate?: string;
+      notifications: string[];
+      work: string;
+    }
+    const measures: SummaryMeasure[] = [
+      {
+        work: `${CELLAR}deu-1`,
+        celex: '71979L0409DEU_100001',
+        docDate: '2002-04-30',
+        notifications: ['2002-05-27', '2002-06-01'],
+      },
+      {
+        work: `${CELLAR}deu-2`,
+        celex: '71979L0409DEU_100002',
+        docDate: '1976-09-01',
+        notifications: ['1976-10-01'],
+      },
+      {
+        work: `${CELLAR}deu-3`,
+        celex: '71979L0409DEU_100003',
+        docDate: '1980-01-01',
+        notifications: ['1001-01-01'],
+      },
+      {
+        work: `${CELLAR}fra-1`,
+        celex: '71979L0409FRA_100001',
+        docDate: '2014-07-17',
+        notifications: ['2026-07-19'],
+      },
+      {
+        work: `${CELLAR}fra-2`,
+        celex: '71979L0409FRA_100002',
+        docDate: '2023-08-03',
+        notifications: ['2026-07-19'],
+      },
+      {
+        work: `${CELLAR}bel-1`,
+        celex: '71979L0409BEL_100001',
+        docDate: '2007-10-08',
+        notifications: ['1002-02-02', '2007-10-10'],
+      },
+      {
+        work: `${CELLAR}irl-1`,
+        celex: '71979L0409IRL_100001',
+        docDate: '1001-01-01',
+        notifications: ['1001-01-01'],
+      },
+      {
+        work: `${CELLAR}irl-2`,
+        celex: '71979L0409IRL_100002',
+        docDate: '1001-01-01',
+        notifications: ['1001-01-01'],
+      },
+      {
+        work: `${CELLAR}nld-1`,
+        celex: '71979L0409NLD_100001',
+        docDate: '2007-11-22',
+        notifications: [],
+      },
+    ];
+
+    mockQuery.mockImplementation(async (q: string): Promise<Row[]> => {
+      if (isResolutionQuery(q)) return resolveRowsFor(q, [makeResolveBinding(BIRDS_WORK_URI)]);
+      if (isSummaryQuery(q)) {
+        // Evaluate the SPARQL query's OPTIONAL + NOT IN filter faithfully so
+        // omitting the filter inside OPTIONAL causes MIN() to return 1001-01-01.
+        const hasNotifOptional = q.includes(NOTIF_PREDICATE);
+        const notInMatch = /FILTER\(STR\(\?\w+\)\s+NOT\s+IN\s*\(([^)]+)\)\)/.exec(q);
+        const excluded = new Set(
+          notInMatch?.[1]?.match(/"([^"]+)"/g)?.map((s) => s.slice(1, -1)) ?? [],
+        );
+        const prefix = /CONCAT\("([^"]+)"/.exec(q)?.[1] ?? '';
+        const byState = new Map<string, SummaryMeasure[]>();
+        for (const m of measures) {
+          const state = m.celex.slice('71979L0409'.length, '71979L0409'.length + 3);
+          byState.set(state, [...(byState.get(state) ?? []), m]);
+        }
+        return [...byState].map(([code, group]) => {
+          const latest = group
+            .flatMap((m) => m.docDate ?? [])
+            .sort()
+            .at(-1);
+          const notifs = hasNotifOptional
+            ? group
+                .flatMap((m) => m.notifications)
+                .filter((d) => !excluded.has(d))
+                .sort()
+            : [];
+          const firstNotif = notifs.at(0);
+          const lastNotif = notifs.at(-1);
+          return {
+            memberState: { type: 'uri', value: `${prefix}${code}` },
+            measures: { type: 'literal', value: String(new Set(group.map((m) => m.work)).size) },
+            ...(latest ? { latestDate: { type: 'literal', value: latest } } : {}),
+            ...(firstNotif ? { firstNotification: { type: 'literal', value: firstNotif } } : {}),
+            ...(lastNotif ? { lastNotification: { type: 'literal', value: lastNotif } } : {}),
+          };
+        });
+      }
+      return [];
+    });
+
+    const result = await runToolContract(eurlex_get_relations, {
+      celex_number: '31979L0409',
+      relation_types: ['national_transposition'],
+    });
+    expect(result.isError).toBeFalsy();
+
+    const summaryQuery = mockQuery.mock.calls.map((c) => c[0] as string).find(isSummaryQuery)!;
+    expect(summaryQuery).toContain('(MIN(STR(?notificationDate)) AS ?firstNotification)');
+    expect(summaryQuery).toContain('(MAX(STR(?notificationDate)) AS ?lastNotification)');
+    expect(summaryQuery).toContain('OPTIONAL { ?measure cdm:work_date_document ?date . }');
+    expect(summaryQuery).toContain(
+      `OPTIONAL {\n    ?measure ${NOTIF_PREDICATE} ?notificationDate .\n    FILTER(STR(?notificationDate) NOT IN ("1001-01-01", "1002-02-02"))\n  }`,
+    );
+
+    const structured = eurlex_get_relations.output.parse(result.structuredContent);
+    expect(structured.transposition_summary?.by_member_state).toEqual([
+      {
+        member_state: 'BEL',
+        measures: 1,
+        latest_date: '2007-10-08',
+        first_notification: '2007-10-10',
+        last_notification: '2007-10-10',
+      },
+      {
+        member_state: 'DEU',
+        measures: 3,
+        latest_date: '2002-04-30',
+        first_notification: '1976-10-01',
+        last_notification: '2002-06-01',
+      },
+      {
+        member_state: 'FRA',
+        measures: 2,
+        latest_date: '2023-08-03',
+        first_notification: '2026-07-19',
+        last_notification: '2026-07-19',
+      },
+      {
+        member_state: 'IRL',
+        measures: 2,
+      },
+      {
+        member_state: 'NLD',
+        measures: 1,
+        latest_date: '2007-11-22',
+      },
+    ]);
+
+    const text = contentText(result);
+    expect(text).toContain('- BEL: 1 measure, latest 2007-10-08, notified 2007-10-10\n');
+    expect(text).toContain(
+      '- DEU: 3 measures, latest 2002-04-30, notified 1976-10-01 to 2002-06-01\n',
+    );
+    expect(text).toContain('- FRA: 2 measures, latest 2023-08-03, notified 2026-07-19\n');
+    expect(text).toContain('- IRL: 2 measures\n');
+    expect(text).toContain('- NLD: 1 measure, latest 2007-11-22\n');
+    expect(text).not.toContain('1001-01-01');
+    expect(text).not.toContain('1002-02-02');
+    const parsed = readCommonMark(text);
+    expect(parsed).toContain('notified 1976-10-01 to 2002-06-01');
+    expect(parsed).toContain('notified 2026-07-19');
+  });
+
+  it('drops placeholder notification dates on read in transposition_summary and trims zoned values', async () => {
+    mockQuery.mockImplementation(async (q: string): Promise<Row[]> => {
+      if (isResolutionQuery(q)) return resolveRowsFor(q, [makeResolveBinding(BIRDS_WORK_URI)]);
+      if (isSummaryQuery(q)) {
+        return [
+          {
+            memberState: { type: 'uri', value: 'urn:member-state:IRL' },
+            measures: { type: 'literal', value: '21' },
+            latestDate: { type: 'literal', value: '1001-01-01' },
+            firstNotification: { type: 'literal', value: '1001-01-01' },
+            lastNotification: { type: 'literal', value: '1002-02-02' },
+          },
+          {
+            memberState: { type: 'uri', value: 'urn:member-state:AUT' },
+            measures: { type: 'literal', value: '2' },
+            latestDate: { type: 'literal', value: '2015-01-13+01:00' },
+            firstNotification: { type: 'literal', value: '1999-05-26T00:00:00' },
+            lastNotification: { type: 'literal', value: '2015-04-28+02:00' },
+          },
+        ];
+      }
+      return [];
+    });
+
+    const result = await runToolContract(eurlex_get_relations, {
+      celex_number: '31979L0409',
+      relation_types: ['national_transposition'],
+    });
+    expect(result.isError).toBeFalsy();
+
+    const structured = eurlex_get_relations.output.parse(result.structuredContent);
+    expect(structured.transposition_summary?.by_member_state).toEqual([
+      {
+        member_state: 'AUT',
+        measures: 2,
+        latest_date: '2015-01-13',
+        first_notification: '1999-05-26',
+        last_notification: '2015-04-28',
+      },
+      {
+        member_state: 'IRL',
+        measures: 21,
+      },
+    ]);
+    expect(contentText(result)).not.toContain('1001-01-01');
+    expect(contentText(result)).not.toContain('1002-02-02');
+  });
+
+  it('renders every notification field in format() for parity, including single-sided entries, and documents document vs notification date', () => {
+    const rendered = (
+      eurlex_get_relations.format!({
+        celex_number: '32022L2555',
+        work_uri: NIS2_WORK_URI,
+        relations: [
+          {
+            relation_type: 'national_transposition',
+            direction: 'incoming',
+            related_work_uri: `${CELLAR}m1`,
+            related_celex_number: '72022L2555FRA_202605675',
+            related_member_state: 'FRA',
+            related_date: '2014-07-17',
+            notification_date: '2026-07-19',
+          },
+        ],
+        total: 1,
+        offset: 0,
+        has_more: false,
+        requested_relation_types: ['national_transposition'],
+        transposition_summary: {
+          by_member_state: [
+            {
+              member_state: 'DEU',
+              measures: 3,
+              first_notification: '1976-10-01',
+              last_notification: '2002-05-27',
+            },
+            {
+              member_state: 'FRA',
+              measures: 1,
+              first_notification: '2026-07-19',
+            },
+            {
+              member_state: 'ITA',
+              measures: 1,
+              last_notification: '2026-08-01',
+            },
+          ],
+          member_states_without_measures: [],
+        },
+        empty_relation_types: [],
+      })[0] as { text: string }
+    ).text;
+
+    expect(rendered).toContain('notified 2026-07-19');
+    expect(rendered).toContain('- DEU: 3 measures, notified 1976-10-01 to 2002-05-27');
+    expect(rendered).toContain('- FRA: 1 measure, first notified 2026-07-19');
+    expect(rendered).toContain('- ITA: 1 measure, last notified 2026-08-01');
+
+    const relationShape = eurlex_get_relations.output.shape.relations.element.shape;
+    expect(relationShape.related_date.description).toContain('document date');
+    expect(relationShape.related_date.description).toContain('notification_date');
+    expect(relationShape.notification_date.description).toContain('notification');
+    expect(relationShape.notification_date.description?.toLowerCase()).toContain('work-level');
+
+    const summaryEntryShape =
+      eurlex_get_relations.output.shape.transposition_summary.unwrap().shape.by_member_state.element
+        .shape;
+    expect(summaryEntryShape.first_notification.description).toContain('notification');
+    expect(summaryEntryShape.last_notification.description).toContain('notification');
+  });
+});
+
 // --- CELLAR failures carry this tool's own recovery ---
 
 describe('eurlex_get_relations CELLAR failures', () => {
@@ -6756,5 +7308,373 @@ describe('eurlex_get_relations CELLAR failures', () => {
     expect(hint).toContain('relation_types');
     expect(hint).toBe(eurlex_get_relations.errors?.find((e) => e.reason === reason)?.recovery);
     expect(contentText(result)).toContain(hint);
+  });
+});
+
+// --- #220: sector-6 case-law enrichment (countries, referring_court, case_reference) ---
+
+describe('eurlex_get_relations case-law row enrichment (#220)', () => {
+  beforeEach(() => {
+    mockQuery.mockReset();
+    mockMaxResults = 100;
+  });
+
+  const countriesQueries = () =>
+    mockQuery.mock.calls.map((c) => c[0] as string).filter(isCountriesQuery);
+
+  it('characterizes pre-change non-sector-6 behavior: zero countries queries and no case-law fields', async () => {
+    mockQuery.mockImplementation(
+      routeQuery({
+        resolve: [makeResolveBinding(GDPR_WORK_URI)],
+        amends: [
+          datedRow({
+            relatedWork: `${CELLAR}act-32024R1689`,
+            direction: 'outgoing',
+            relatedCelex: '32024R1689',
+            date: '2024-06-13',
+            title:
+              'Regulation (EU) 2024/1689#Not a case#Request for a preliminary ruling from Fake.#Case C-1/24.',
+          }),
+        ],
+        cites: [
+          datedRow({
+            relatedWork: `${CELLAR}celex-less`,
+            direction: 'incoming',
+            date: '2025-01-01',
+            title:
+              'Judgment of the Court of 1 January 2025.#A v B.#Request for a preliminary ruling from Court.#Case C-2/25.',
+          }),
+        ],
+        countries: {
+          [`${CELLAR}act-32024R1689`]: ['DEU'],
+          [`${CELLAR}celex-less`]: ['FRA'],
+        },
+      }),
+    );
+
+    const result = await runToolContract(eurlex_get_relations, {
+      celex_number: '32016R0679',
+      relation_types: ['amends', 'cites'],
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(countriesQueries()).toHaveLength(0);
+    const structured = eurlex_get_relations.output.parse(result.structuredContent);
+    expect(structured.relations).toHaveLength(2);
+    for (const row of structured.relations) {
+      expect(row).not.toHaveProperty('countries');
+      expect(row).not.toHaveProperty('referring_court');
+      expect(row).not.toHaveProperty('case_reference');
+    }
+  });
+
+  const POLISH_TITLE =
+    'Judgment of the Court (Grand Chamber) of 24 March 2026.#MJ v AA.#Request for a preliminary ruling from the Sąd Rejonowy Poznań - Stare Miasto w Poznaniu.#Reference for a preliminary ruling – Rule of law.#Case C-521/21.';
+  const DIRECT_ACTION_TITLE =
+    'Judgment of the General Court (Third Chamber) of 12 February 2025.#Example Corp v European Commission.#Competition – State aid.#Case T-100/22.';
+
+  it('enriches every sector-6 relation row across cites, interpreted_by, interprets, and legal_basis while keeping related_title and deduplicating country lookups', async () => {
+    const polishWork = `${CELLAR}62021CJ0521`;
+    const directWork = `${CELLAR}62022TJ0100`;
+    const sparseWork = `${CELLAR}62015CJ0042`;
+    const legalBasisCaseWork = `${CELLAR}62008CA0278`;
+    const actWork = `${CELLAR}32016R0679`;
+    mockQuery.mockImplementation(
+      routeQuery({
+        resolve: [makeResolveBinding(`${CELLAR}62019CJ0791`)],
+        cites: [
+          datedRow({
+            relatedWork: polishWork,
+            direction: 'incoming',
+            relatedCelex: '62021CJ0521',
+            date: '2026-03-24',
+            title: POLISH_TITLE,
+          }),
+          datedRow({
+            relatedWork: directWork,
+            direction: 'outgoing',
+            relatedCelex: '62022TJ0100',
+            date: '2025-02-12',
+            title: DIRECT_ACTION_TITLE,
+          }),
+          datedRow({
+            relatedWork: actWork,
+            direction: 'outgoing',
+            relatedCelex: '32016R0679',
+            date: '2016-04-27',
+            title: 'Regulation (EU) 2016/679',
+          }),
+        ],
+        interpretedBy: [
+          // Same work URI appearing in a second relation type must be queried once.
+          datedRow({
+            relatedWork: polishWork,
+            direction: 'incoming',
+            relatedCelex: '62021CJ0521',
+            date: '2026-03-24',
+            title: POLISH_TITLE,
+          }),
+        ],
+        interprets: [
+          // Sector-6 row with no English title and only OP_DATPRO in countries.
+          datedRow({
+            relatedWork: sparseWork,
+            direction: 'outgoing',
+            relatedCelex: '62015CJ0042',
+            date: '2016-05-01',
+          }),
+        ],
+        legalBasis: [
+          datedRow({
+            relatedWork: legalBasisCaseWork,
+            direction: 'outgoing',
+            relatedCelex: '62008CA0278',
+            date: '2008-09-01',
+            title: 'Plain title without hash segments',
+          }),
+        ],
+        countries: {
+          [polishWork]: ['POL'],
+          [directWork]: ['FRA', 'DEU'],
+          [sparseWork]: ['OP_DATPRO'],
+          [legalBasisCaseWork]: ['BEL', 'OP_DATPRO'],
+          [actWork]: ['LUX'],
+        },
+      }),
+    );
+
+    const result = await runToolContract(eurlex_get_relations, {
+      celex_number: '62019CJ0791',
+      relation_types: ['cites', 'interpreted_by', 'interprets', 'legal_basis'],
+      limit: 100,
+    });
+
+    expect(result.isError).toBeFalsy();
+    // Exactly one batched countries query, containing the four distinct sector-6 URIs only.
+    const cQueries = countriesQueries();
+    expect(cQueries).toHaveLength(1);
+    const keyed = [...(cQueries[0] ?? '').matchAll(/<([^>]+)>/g)].map(([, uri]) => uri);
+    expect(keyed).toEqual([polishWork, directWork, sparseWork, legalBasisCaseWork]);
+    expect(cQueries[0]).not.toContain(actWork);
+
+    const structured = eurlex_get_relations.output.parse(result.structuredContent);
+    const byKey = (type: string, celex: string) =>
+      structured.relations.find(
+        (r) => r.relation_type === type && r.related_celex_number === celex,
+      );
+
+    expect(byKey('cites', '62021CJ0521')).toMatchObject({
+      related_title: POLISH_TITLE,
+      countries: ['POL'],
+      referring_court: 'Sąd Rejonowy Poznań - Stare Miasto w Poznaniu',
+      case_reference: 'Case C-521/21.',
+    });
+    expect(byKey('interpreted_by', '62021CJ0521')).toMatchObject({
+      related_title: POLISH_TITLE,
+      countries: ['POL'],
+      referring_court: 'Sąd Rejonowy Poznań - Stare Miasto w Poznaniu',
+      case_reference: 'Case C-521/21.',
+    });
+    // Direct action has countries + case_reference, no referring_court.
+    const directRow = byKey('cites', '62022TJ0100');
+    expect(directRow).toMatchObject({
+      related_title: DIRECT_ACTION_TITLE,
+      countries: ['DEU', 'FRA'],
+      case_reference: 'Case T-100/22.',
+    });
+    expect(directRow).not.toHaveProperty('referring_court');
+
+    // Sparse sector-6 row with only OP_DATPRO and no title omits all three fields.
+    const sparseRow = byKey('interprets', '62015CJ0042');
+    expect(sparseRow).toBeDefined();
+    expect(sparseRow).not.toHaveProperty('countries');
+    expect(sparseRow).not.toHaveProperty('referring_court');
+    expect(sparseRow).not.toHaveProperty('case_reference');
+
+    // legal_basis sector-6 row with plain title gets countries (OP_DATPRO dropped) and no parsed fields.
+    const lbRow = byKey('legal_basis', '62008CA0278');
+    expect(lbRow).toMatchObject({ countries: ['BEL'] });
+    expect(lbRow).not.toHaveProperty('referring_court');
+    expect(lbRow).not.toHaveProperty('case_reference');
+
+    // Non-sector-6 row in same page gets none of the case-law fields.
+    const actRow = byKey('cites', '32016R0679');
+    expect(actRow).toBeDefined();
+    expect(actRow).not.toHaveProperty('countries');
+    expect(actRow).not.toHaveProperty('referring_court');
+    expect(actRow).not.toHaveProperty('case_reference');
+
+    // Format parity: all three fields appear in content[] and round-trip through CommonMark.
+    const text = contentText(result);
+    const parsedMd = readCommonMark(text);
+    expect(parsedMd).toContain('countries: POL');
+    expect(parsedMd).toContain('referring court: Sąd Rejonowy Poznań - Stare Miasto w Poznaniu');
+    expect(parsedMd).toContain('case reference: Case C-521/21.');
+    expect(parsedMd).toContain('countries: DEU, FRA');
+    expect(parsedMd).toContain('case reference: Case T-100/22.');
+    expect(parsedMd).toContain('countries: BEL');
+  });
+
+  it('degrades gracefully on CELLAR countries failure: keeps rows and parsed title fields, omits countries, and composes notice cleanly with provisions and pagination notices', async () => {
+    const polishWork = `${CELLAR}62021CJ0521`;
+    const sentinelWork = `${CELLAR}62020CJ0001`;
+    const route = routeQuery({
+      resolve: [makeResolveBinding(GDPR_WORK_URI)],
+      interpretedBy: [
+        datedRow({
+          relatedWork: polishWork,
+          direction: 'incoming',
+          relatedCelex: '62021CJ0521',
+          date: '2026-03-24',
+          title: POLISH_TITLE,
+        }),
+        datedRow({
+          relatedWork: sentinelWork,
+          direction: 'incoming',
+          relatedCelex: '62020CJ0001',
+          date: '2020-01-01',
+        }),
+      ],
+    });
+    mockQuery.mockImplementation(async (q: string) => {
+      if (isCountriesQuery(q)) {
+        throw serviceUnavailable('CELLAR SPARQL query timed out on Virtuoso', {
+          reason: 'sparql_timeout',
+          retryable: true,
+        });
+      }
+      if (isProvisionsQuery(q)) {
+        throw serviceUnavailable('CELLAR SPARQL query timed out on Virtuoso', {
+          reason: 'sparql_timeout',
+          retryable: false,
+        });
+      }
+      return route(q);
+    });
+
+    const result = await runToolContract(eurlex_get_relations, {
+      celex_number: '32016R0679',
+      relation_types: ['interpreted_by'],
+      limit: 1,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const structured = eurlex_get_relations.output.parse(result.structuredContent);
+    expect(structured.has_more).toBe(true);
+    expect(structured.relations).toHaveLength(1);
+    expect(structured.relations[0]).toMatchObject({
+      related_celex_number: '62021CJ0521',
+      related_title: POLISH_TITLE,
+      referring_court: 'Sąd Rejonowy Poznań - Stare Miasto w Poznaniu',
+      case_reference: 'Case C-521/21.',
+    });
+    expect(structured.relations[0]).not.toHaveProperty('countries');
+    // Countries query must be keyed only on the kept page row, never the sentinel row.
+    expect(countriesQueries()[0]).toContain(polishWork);
+    expect(countriesQueries()[0]).not.toContain(sentinelWork);
+
+    const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+    expect(notice).toContain('CELLAR did not return the provisions of interpreted_by');
+    expect(notice).toContain('CELLAR did not return the originating countries of case-law rows');
+    expect(notice).toContain('offset=1');
+    expect(contentText(result)).toContain(notice);
+  });
+
+  it('rethrows caller abort, RequestCancelled McpError, and non-McpError failures from countries follow-up', async () => {
+    const route = routeQuery({
+      resolve: [makeResolveBinding(GDPR_WORK_URI)],
+      cites: [
+        datedRow({
+          relatedWork: `${CELLAR}62021CJ0521`,
+          direction: 'incoming',
+          relatedCelex: '62021CJ0521',
+          date: '2026-03-24',
+        }),
+      ],
+    });
+    const input = eurlex_get_relations.input.parse({
+      celex_number: '32016R0679',
+      relation_types: ['cites'],
+    });
+
+    // 1. Caller AbortSignal aborted during countries follow-up.
+    const controller = new AbortController();
+    mockQuery.mockImplementation(async (q: string) => {
+      if (!isCountriesQuery(q)) return route(q);
+      controller.abort();
+      throw serviceUnavailable('CELLAR SPARQL request aborted', { reason: 'sparql_timeout' });
+    });
+    await expect(
+      eurlex_get_relations.handler(
+        input,
+        createMockContext({ errors: eurlex_get_relations.errors, signal: controller.signal }),
+      ),
+    ).rejects.toThrow('aborted');
+
+    // 2. McpError with JsonRpcErrorCode.RequestCancelled even if signal wasn't flipped locally.
+    mockQuery.mockImplementation(async (q: string) => {
+      if (isCountriesQuery(q)) {
+        throw new McpError(JsonRpcErrorCode.RequestCancelled, 'Request cancelled by caller');
+      }
+      return route(q);
+    });
+    await expect(
+      eurlex_get_relations.handler(
+        input,
+        createMockContext({ errors: eurlex_get_relations.errors }),
+      ),
+    ).rejects.toThrow('Request cancelled by caller');
+
+    // 3. Non-McpError programmer failure.
+    mockQuery.mockImplementation(async (q: string) => {
+      if (isCountriesQuery(q)) throw new TypeError('unexpected binding shape');
+      return route(q);
+    });
+    await expect(
+      eurlex_get_relations.handler(
+        input,
+        createMockContext({ errors: eurlex_get_relations.errors }),
+      ),
+    ).rejects.toThrow('unexpected binding shape');
+  });
+
+  it('escapes hostile Markdown in countries, referring_court, and case_reference in format() and passes format parity lint', () => {
+    const hostileCourt = 'Sąd *Rejonowy* _Poznań_ [1](http://e.test) \\ `x`';
+    const hostileRef = 'Case *C-521/21*_[1].';
+    const rendered = (
+      eurlex_get_relations.format!({
+        celex_number: '62019CJ0791',
+        work_uri: `${CELLAR}62019CJ0791`,
+        relations: [
+          {
+            relation_type: 'cites',
+            direction: 'incoming',
+            related_work_uri: `${CELLAR}62021CJ0521`,
+            related_celex_number: '62021CJ0521',
+            related_date: '2026-03-24',
+            related_title: POLISH_TITLE,
+            countries: ['POL', 'EFTA_SUC'],
+            referring_court: hostileCourt,
+            case_reference: hostileRef,
+          },
+        ],
+        total: 1,
+        offset: 0,
+        has_more: false,
+        requested_relation_types: ['cites'],
+        empty_relation_types: [],
+      })[0] as { text: string }
+    ).text;
+
+    const read = readCommonMark(rendered);
+    expect(read).toContain('countries: POL, EFTA_SUC');
+    expect(read).toContain(`referring court: ${hostileCourt}`);
+    expect(read).toContain(`case reference: ${hostileRef}`);
+
+    const report = validateDefinitions({ tools: [eurlex_get_relations] });
+    const parityDiagnostics = [...report.errors, ...report.warnings].filter((d) =>
+      d.rule.startsWith('format-parity'),
+    );
+    expect(parityDiagnostics).toEqual([]);
   });
 });

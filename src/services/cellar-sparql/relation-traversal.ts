@@ -7,13 +7,20 @@
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
-import { McpError } from '@cyanheads/mcp-ts-core/errors';
-import { ENG_LANGUAGE_URI } from './cdm-labels.js';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { isCaseLawCelex } from '@/services/eurlex-content/act-structure.js';
+import { fetchCaseLawCountries } from './case-law-facts.js';
+import { ENG_LANGUAGE_URI, parseCaseLawTitle } from './cdm-labels.js';
 import { CellarSparqlService } from './cellar-sparql-service.js';
 import { celexLiteral, escapeSparqlLiteral, isSafeSparqlIri } from './eli-resolution.js';
 import type { CelexSector } from './keyword-match.js';
 import { queryRequestChunks } from './request-chunks.js';
-import { cellarDate, readWindowedPage, windowedLimit } from './sort-window.js';
+import {
+  cellarDate,
+  readWindowedPage,
+  UNDATED_PLACEHOLDERS,
+  windowedLimit,
+} from './sort-window.js';
 import type { SparqlBinding, WorkRelation } from './types.js';
 import { aliasRivalPattern } from './work-resolution.js';
 
@@ -606,6 +613,19 @@ function relationArm(
  * joining the versions' CELEX literals instead was timed at 51–117 s on Charter Article
  * 47; the `VALUES` arm answers in well under a second there.
  */
+/** CELLAR's no-date placeholders formatted for a SPARQL `NOT IN (...)` filter. */
+const UNDATED_PLACEHOLDER_LITERALS = UNDATED_PLACEHOLDERS.map((date) => `"${date}"`).join(', ');
+
+/**
+ * Filtered `OPTIONAL` reading a national implementing measure's notification date
+ * while excluding CELLAR's undated placeholders before `MIN`/`MAX` aggregation so
+ * placeholders cannot dominate `MIN` on directives with mixed real and placeholder
+ * notification dates (#221).
+ */
+function notificationDateOptional(subject: string, variable: string): string {
+  return `OPTIONAL {\n    ${subject} cdm:measure_national_implementing_date_notification ${variable} .\n    FILTER(STR(${variable}) NOT IN (${UNDATED_PLACEHOLDER_LITERALS}))\n  }`;
+}
+
 function buildRelationQuery(
   workUri: string,
   spec: { predicate: string; direction: Direction },
@@ -614,6 +634,7 @@ function buildRelationQuery(
   celex?: CelexConstraint,
   article?: ArticleFilter,
   versions?: readonly TreatyVersion[],
+  includeNotificationDate = false,
 ): string {
   const projection =
     'SELECT ?relatedWork (SAMPLE(?relatedCelex) AS ?relatedCelexSample) ?direction (MAX(STR(?relatedDate)) AS ?relatedDateMax)';
@@ -635,13 +656,21 @@ function buildRelationQuery(
       ? `${subquery('outgoing')} UNION ${subquery('incoming')}`
       : subquery(spec.direction);
   const recorded = versions ? ' ?recordedAgainst' : '';
-  return `SELECT ?relatedWork ?relatedCelexSample ?direction ?relatedDateMax${recorded} (MAX(STR(?relatedTitle)) AS ?relatedTitleMax) WHERE {
+  // For national_transposition (#221), join the work-level notification date in the
+  // outer query (zero extra round trips) with placeholder filtering inside OPTIONAL.
+  const notificationProjection = includeNotificationDate
+    ? ' (MIN(STR(?notificationDate)) AS ?notificationDateMin)'
+    : '';
+  const notificationBlock = includeNotificationDate
+    ? `\n  ${notificationDateOptional('?relatedWork', '?notificationDate')}`
+    : '';
+  return `SELECT ?relatedWork ?relatedCelexSample ?direction ?relatedDateMax${recorded} (MAX(STR(?relatedTitle)) AS ?relatedTitleMax)${notificationProjection} WHERE {
   ${page}
   OPTIONAL {
     ?relatedExpr cdm:expression_belongs_to_work ?relatedWork .
     ?relatedExpr cdm:expression_uses_language <${ENG_LANGUAGE_URI}> .
     ?relatedExpr cdm:expression_title ?relatedTitle .
-  }
+  }${notificationBlock}
 } GROUP BY ?relatedWork ?relatedCelexSample ?direction ?relatedDateMax${recorded} ORDER BY ?direction DESC(?relatedDateMax) ?relatedWork`;
 }
 
@@ -1016,6 +1045,14 @@ function continuationQuery(
  * fails, in any of its requests, is reported in `provisionsUnavailable` and the type's
  * rows are returned without provisions; the caller's cancellation still ends the call.
  *
+ * With `caseLaw` set (#220), every kept page row whose `relatedCelexNumber` is sector
+ * 6 (`isCaseLawCelex`) parses `referringCourt` and `caseReference` from `relatedTitle`
+ * (keeping `relatedTitle` intact) and reads originating countries via one batched
+ * {@link fetchCaseLawCountries} follow-up running alongside `readProvisions`. Non-sector-6
+ * rows stay untouched and send no countries query. A CELLAR failure on the countries
+ * follow-up (excluding caller abort and `RequestCancelled`) sets `countriesUnavailable`
+ * and keeps all rows with their parsed title fields.
+ *
  * `versions`, for a Lisbon treaty article or text (#199), are its versions, the source
  * work among them: every incoming arm but `national_transposition` (a measure's CELEX
  * names the one act it transposes) reads the edges reaching any of them as one arm —
@@ -1032,6 +1069,7 @@ export async function traverseRelations(
   ctx: Context,
   options: {
     article?: ArticleFilter | undefined;
+    caseLaw?: boolean;
     interpretedByVersions?: readonly TreatyVersion[] | undefined;
     memberStates?: readonly MemberStateCode[] | undefined;
     offset?: number;
@@ -1042,6 +1080,7 @@ export async function traverseRelations(
     versions?: readonly TreatyVersion[] | undefined;
   },
 ): Promise<{
+  countriesUnavailable: boolean;
   hasMore: boolean;
   provisionsUnavailable: RelationType[];
   relations: WorkRelation[];
@@ -1100,6 +1139,7 @@ export async function traverseRelations(
               celex,
               articleFor(type),
               versions,
+              type === 'national_transposition',
             ),
             ctx,
           ),
@@ -1138,6 +1178,10 @@ export async function traverseRelations(
       const relatedCelex = CellarSparqlService.bindingValue(b, 'relatedCelexSample');
       const sortDate = CellarSparqlService.bindingValue(b, 'relatedDateMax')?.slice(0, 10);
       const relatedDate = cellarDate(sortDate);
+      const notificationDate =
+        type === 'national_transposition'
+          ? cellarDate(CellarSparqlService.bindingValue(b, 'notificationDateMin')?.slice(0, 10))
+          : undefined;
       const relatedTitle = CellarSparqlService.bindingValue(b, 'relatedTitleMax');
       // The version works the grouped incoming row's edges reach, as their CELEX.
       const recordedAgainst = [
@@ -1174,6 +1218,7 @@ export async function traverseRelations(
           ...(relatedCelex ? { relatedCelexNumber: relatedCelex } : {}),
           ...(relatedMemberState ? { relatedMemberState } : {}),
           ...(relatedDate ? { relatedDate } : {}),
+          ...(notificationDate ? { notificationDate } : {}),
           ...(relatedTitle ? { relatedTitle } : {}),
           ...(recordedAgainst.length > 0 ? { recordedAgainst } : {}),
         },
@@ -1212,19 +1257,27 @@ export async function traverseRelations(
     }
   }
 
+  const isDegradableCellarError = (error: unknown): error is McpError =>
+    !ctx.signal.aborted &&
+    error instanceof McpError &&
+    error.code !== JsonRpcErrorCode.RequestCancelled;
+
   const provisionsUnavailable: RelationType[] = [];
+  let countriesUnavailable = false;
+  const followUps: Promise<void>[] = [];
+
   if (options.provisions) {
-    await Promise.all(
-      [...pageRowsByType]
-        .filter(([type]) => RELATION_SPECS[type].annotated)
-        .map(async ([type, rows]) => {
+    for (const [type, rows] of pageRowsByType) {
+      if (!RELATION_SPECS[type].annotated) continue;
+      followUps.push(
+        (async () => {
           let byWork: Map<string, string[]>;
           try {
             byWork = await readProvisions(svc, workUri, type, rows, ctx, versionsFor(type));
           } catch (error) {
             // Best effort: rows stay, without provisions, and the type is reported.
             // Cancellation and anything that is not a CELLAR failure still end the call.
-            if (ctx.signal.aborted || !(error instanceof McpError)) throw error;
+            if (!isDegradableCellarError(error)) throw error;
             ctx.log.warning('Provisions follow-up failed; rows returned without them', {
               relationType: type,
               error: error.message,
@@ -1236,14 +1289,63 @@ export async function traverseRelations(
             const provisions = byWork.get(row.relatedWorkUri);
             if (provisions) row.provisions = provisions;
           }
-        }),
-    );
+        })(),
+      );
+    }
   }
-  return { relations, hasMore, windowEnds, provisionsUnavailable };
+
+  if (options.caseLaw) {
+    // Sector-6 case-law enrichment (#220): parse referring_court and case_reference
+    // from related_title and read originating countries in one batched follow-up
+    // alongside provisions, leaving non-sector-6 rows and related_title untouched.
+    const caseLawRows = relations.filter(
+      (row) => row.relatedCelexNumber !== undefined && isCaseLawCelex(row.relatedCelexNumber),
+    );
+    for (const row of caseLawRows) {
+      if (!row.relatedTitle) continue;
+      const parsed = parseCaseLawTitle(row.relatedTitle, row.relatedDate);
+      if (parsed.referringCourt) row.referringCourt = parsed.referringCourt;
+      if (parsed.caseReference) row.caseReference = parsed.caseReference;
+    }
+    if (caseLawRows.length > 0) {
+      followUps.push(
+        (async () => {
+          let byWork: Map<string, string[]>;
+          try {
+            byWork = await fetchCaseLawCountries(
+              svc,
+              caseLawRows.map((row) => row.relatedWorkUri),
+              ctx,
+            );
+          } catch (error) {
+            // Best effort: rows stay with parsed title fields, without countries.
+            // Caller abort, RequestCancelled, and non-CELLAR failures still end the call.
+            if (!isDegradableCellarError(error)) throw error;
+            ctx.log.warning('Case-law countries follow-up failed; rows returned without them', {
+              error: error.message,
+            });
+            countriesUnavailable = true;
+            return;
+          }
+          for (const row of caseLawRows) {
+            const countries = byWork.get(row.relatedWorkUri);
+            if (countries) row.countries = countries;
+          }
+        })(),
+      );
+    }
+  }
+
+  if (followUps.length > 0) await Promise.all(followUps);
+  return { relations, hasMore, windowEnds, provisionsUnavailable, countriesUnavailable };
 }
 
 /** One member state's national implementing measures of an act. */
 export interface MemberStateTransposition {
+  /** Earliest recorded notification date among the measures (YYYY-MM-DD); absent when none has a real one. */
+  firstNotification?: string;
+  /** Latest recorded notification date among the measures (YYYY-MM-DD); absent when none has a real one. */
+  lastNotification?: string;
   /** Newest document date among the measures (YYYY-MM-DD); absent when none has a real one. */
   latestDate?: string;
   /** Distinct measures whose CELEX carries this code after the act core. */
@@ -1299,18 +1401,25 @@ export async function summarizeTransposition(
 ): Promise<TranspositionSummary | undefined> {
   const sourceActCore = sourceCelex ? celexActCore(sourceCelex) : undefined;
   if (!sourceActCore) return;
-  const query = `SELECT ?memberState (COUNT(DISTINCT ?measure) AS ?measures) (MAX(STR(?date)) AS ?latestDate) WHERE {
+  const query = `SELECT ?memberState (COUNT(DISTINCT ?measure) AS ?measures) (MAX(STR(?date)) AS ?latestDate) (MIN(STR(?notificationDate)) AS ?firstNotification) (MAX(STR(?notificationDate)) AS ?lastNotification) WHERE {
   ?measure cdm:measure_national_implementing_implements_resource_legal <${workUri}> .
   ?measure cdm:resource_legal_id_celex ?celex .
   FILTER(REGEX(STR(?celex), "${nationalMeasureCelexPattern(sourceActCore, memberStates)}"))
   BIND(IRI(CONCAT("${MEMBER_STATE_KEY}", SUBSTR(STRAFTER(STR(?celex), "7${sourceActCore}"), 1, 3))) AS ?memberState)
   OPTIONAL { ?measure cdm:work_date_document ?date . }
+  ${notificationDateOptional('?measure', '?notificationDate')}
 } GROUP BY ?memberState`;
   let bindings: SparqlBinding[];
   try {
     bindings = await svc.query(query, ctx);
   } catch (error) {
-    if (ctx.signal.aborted || !(error instanceof McpError)) throw error;
+    if (
+      ctx.signal.aborted ||
+      !(error instanceof McpError) ||
+      error.code === JsonRpcErrorCode.RequestCancelled
+    ) {
+      throw error;
+    }
     ctx.log.warning('Transposition summary failed; page returned without it', {
       error: error.message,
     });
@@ -1324,10 +1433,18 @@ export async function summarizeTransposition(
     const latestDate = cellarDate(
       CellarSparqlService.bindingValue(binding, 'latestDate')?.slice(0, 10),
     );
+    const firstNotification = cellarDate(
+      CellarSparqlService.bindingValue(binding, 'firstNotification')?.slice(0, 10),
+    );
+    const lastNotification = cellarDate(
+      CellarSparqlService.bindingValue(binding, 'lastNotification')?.slice(0, 10),
+    );
     byMemberState.push({
       memberState: key.slice(MEMBER_STATE_KEY.length),
       measures,
       ...(latestDate ? { latestDate } : {}),
+      ...(firstNotification ? { firstNotification } : {}),
+      ...(lastNotification ? { lastNotification } : {}),
     });
   }
   if (byMemberState.length === 0) return;

@@ -53,7 +53,11 @@ import {
   treatyArticleRoute,
   treatyVersionCelex,
 } from '@/services/cellar-sparql/relation-traversal.js';
-import { isPastSortWindow, UNDATED_PLACEHOLDER } from '@/services/cellar-sparql/sort-window.js';
+import {
+  isPastSortWindow,
+  UNDATED_PLACEHOLDER,
+  UNDATED_PLACEHOLDERS,
+} from '@/services/cellar-sparql/sort-window.js';
 import { resolveCelexWorks } from '@/services/cellar-sparql/work-resolution.js';
 
 /** The tool's domain output, before framework enrichment. */
@@ -100,13 +104,37 @@ const RelationsOutputSchema = z.object({
             .string()
             .optional()
             .describe(
-              `Document date of the related work (YYYY-MM-DD), the date rows are ordered by within each relation type and direction. Absent when CELLAR records no real document date — none, or the ${UNDATED_PLACEHOLDER} it records for an undated work; such rows sort last.`,
+              `Document date of the related work (YYYY-MM-DD), the date rows are ordered by within each relation type and direction. On national_transposition rows this is the national measure's own document date (which can precede the directive for pre-existing national laws), while notification_date gives the measure's work-level notification date. Absent when CELLAR records no real document date — none, or the ${UNDATED_PLACEHOLDER} it records for an undated work; such rows sort last.`,
+            ),
+          notification_date: z
+            .string()
+            .optional()
+            .describe(
+              `Lowest recorded notification date of a national implementing measure (YYYY-MM-DD), matching eurlex_get_document's national_measure.notification_date. Work-level rather than directive-scoped, and not proof of complete transposition. Present on national_transposition rows only, and absent when CELLAR records no real notification date (${UNDATED_PLACEHOLDERS.join(', ')} placeholders omitted).`,
             ),
           related_title: z
             .string()
             .optional()
             .describe(
               "The related work's English title, whole. Absent when the work has no English title — most national_transposition measures are titled only in their member state's language — with no other language substituted.",
+            ),
+          countries: z
+            .array(z.string().describe('ISO 3166-1 alpha-3 country code, e.g. "POL".'))
+            .optional()
+            .describe(
+              "Countries CELLAR records a sector-6 case-law related work as originating in, as ISO 3166-1 alpha-3 codes, sorted (matching eurlex_get_cases): the referring court's state on a preliminary reference, the defendant state on an action for failure to fulfil obligations, the applicant's state on a direct action. Present on sector-6 rows only; absent on other sectors, when CELLAR records none (provisional placeholder OP_DATPRO omitted), and when CELLAR did not return them, which the notice then says.",
+            ),
+          referring_court: z
+            .string()
+            .optional()
+            .describe(
+              'National court that referred a preliminary ruling, parsed from related_title (matching eurlex_get_cases, e.g. "Sąd Rejonowy Poznań - Stare Miasto w Poznaniu"). Present on sector-6 rows only; absent on direct actions, appeals, non-sector-6 rows, and rows without a referral segment in related_title.',
+            ),
+          case_reference: z
+            .string()
+            .optional()
+            .describe(
+              'Case reference parsed from related_title (matching eurlex_get_cases, e.g. "Case C-521/21."). Present on sector-6 rows only; absent on non-sector-6 rows and rows without a case-reference segment in related_title.',
             ),
           provisions: z
             .array(z.string())
@@ -187,6 +215,18 @@ const RelationsOutputSchema = z.object({
                 .describe(
                   "Newest document date (YYYY-MM-DD) among this member state's measures: the related_date of its first row under member_states: [this code]. Absent when none of them has a related_date.",
                 ),
+              first_notification: z
+                .string()
+                .optional()
+                .describe(
+                  `Earliest recorded notification date (YYYY-MM-DD) among this member state's measures (work-level, not directive-scoped). Absent when none of them has a real notification date (${UNDATED_PLACEHOLDERS.join(', ')} placeholders omitted).`,
+                ),
+              last_notification: z
+                .string()
+                .optional()
+                .describe(
+                  `Latest recorded notification date (YYYY-MM-DD) among this member state's measures (work-level, not directive-scoped). Absent when none of them has a real notification date (${UNDATED_PLACEHOLDERS.join(', ')} placeholders omitted).`,
+                ),
             })
             .describe("One member state's national transposition measures."),
         )
@@ -248,7 +288,7 @@ const relationEnrichment = {
     .string()
     .optional()
     .describe(
-      'Guidance for the next call: on an empty first page, how to widen the traversal and, for a treaty article or text, the versions its incoming edges were read against; on a first page where member_states matched no national_transposition measures, the codes it named; on a first page with related_sectors, the sectors and the requested types that returned no related work in them; with article, that interpreted_by leaves out rulings CELLAR records no provision for, or on a first page with none, the article it named — on a treaty text, the versions of the article it read, and on a treaty article naming another article, that the CELEX already names its own; on a page with more rows, the offset to continue from; on a page ending at row 10,000, the relation types and directions that reached it, each with a ready-to-run eurlex_query_sparql query listing its older works; the relation types whose provisions CELLAR did not return; and on a first page with national_transposition, that CELLAR did not return transposition_summary.',
+      'Guidance for the next call: on an empty first page, how to widen the traversal and, for a treaty article or text, the versions its incoming edges were read against; on a first page where member_states matched no national_transposition measures, the codes it named; on a first page with related_sectors, the sectors and the requested types that returned no related work in them; with article, that interpreted_by leaves out rulings CELLAR records no provision for, or on a first page with none, the article it named — on a treaty text, the versions of the article it read, and on a treaty article naming another article, that the CELEX already names its own; on a page with more rows, the offset to continue from; on a page ending at row 10,000, the relation types and directions that reached it, each with a ready-to-run eurlex_query_sparql query listing its older works; the relation types whose provisions CELLAR did not return; that CELLAR did not return the originating countries of case-law rows; and on a first page with national_transposition, that CELLAR did not return transposition_summary.',
     ),
   limit_clamp: limitClampEnrichment,
 };
@@ -312,7 +352,7 @@ function treatyArticleNotice(
 export const eurlex_get_relations = tool('eurlex_get_relations', {
   title: 'Get CELLAR Relationship Graph',
   description:
-    'Traverse the one-hop CDM relationship graph of an EU act: what it amends or is amended by, what it repeals or is repealed by (explicit and implicit), its consolidated versions, national transposition measures (on a first page also counted per member state, naming the member states with none), its legal basis and the works adopted under it, the proposal it adopts (or, for a proposal, the act that adopted it), the CJEU rulings interpreting it (or, for a ruling, the acts it interprets), and works that cite it. Amendment, repeal, interpretation, and adoption rows carry the provisions CELLAR records each edge as targeting, article narrows interpreted_by to the rulings on one article, and related_sectors keeps only the related works of the named CELEX sectors (3 legal acts, 5 preparatory acts, 6 case law, …). Returns direct relations only, paginated per relation type and direction. Requires a CELEX number or CELLAR work URI.',
+    'Traverse the one-hop CDM relationship graph of an EU act: what it amends or is amended by, what it repeals or is repealed by (explicit and implicit), its consolidated versions, national transposition measures (on a first page also counted per member state, naming the member states with none), its legal basis and the works adopted under it, the proposal it adopts (or, for a proposal, the act that adopted it), the CJEU rulings interpreting it (or, for a ruling, the acts it interprets), and works that cite it. Amendment, repeal, interpretation, and adoption rows carry the provisions CELLAR records each edge as targeting, sector-6 case-law rows carry their originating countries, referring court, and case reference where recorded, article narrows interpreted_by to the rulings on one article, and related_sectors keeps only the related works of the named CELEX sectors (3 legal acts, 5 preparatory acts, 6 case law, …). Returns direct relations only, paginated per relation type and direction. Requires a CELEX number or CELLAR work URI.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     celex_number: z
@@ -659,7 +699,13 @@ SELECT ?sourceCelex WHERE {
       route?.kind === 'text' ? resolvedVersions(route.versionCelex, works) : undefined;
     const articleFilter = route ? undefined : article;
     const [
-      { relations: workRelations, hasMore, windowEnds, provisionsUnavailable },
+      {
+        relations: workRelations,
+        hasMore,
+        windowEnds,
+        provisionsUnavailable,
+        countriesUnavailable,
+      },
       transposition,
     ] = await Promise.all([
       traverseRelations(svc, workUri, addressable ? requestedTypes : [], ctx, {
@@ -670,6 +716,7 @@ SELECT ?sourceCelex WHERE {
         article: articleFilter,
         relatedSectors,
         provisions: true,
+        caseLaw: true,
         versions,
         interpretedByVersions: route?.kind === 'other' ? [] : articleVersions,
       }),
@@ -793,6 +840,11 @@ SELECT ?sourceCelex WHERE {
         `CELLAR did not return the provisions of ${provisionsUnavailable.join(', ')}; those rows are listed without them. Call again to retry.`,
       );
     }
+    if (countriesUnavailable) {
+      notices.push(
+        'CELLAR did not return the originating countries of case-law rows; those rows are listed without countries. Call again to retry.',
+      );
+    }
     if (transposition?.status === 'unavailable') {
       notices.push(
         'CELLAR did not return the per-member-state count of national_transposition measures, so this page carries no transposition_summary. Call again to retry.',
@@ -806,7 +858,11 @@ SELECT ?sourceCelex WHERE {
       ...(r.relatedCelexNumber ? { related_celex_number: r.relatedCelexNumber } : {}),
       ...(r.relatedMemberState ? { related_member_state: r.relatedMemberState } : {}),
       ...(r.relatedDate ? { related_date: r.relatedDate } : {}),
+      ...(r.notificationDate ? { notification_date: r.notificationDate } : {}),
       ...(r.relatedTitle ? { related_title: r.relatedTitle } : {}),
+      ...(r.countries ? { countries: r.countries } : {}),
+      ...(r.referringCourt ? { referring_court: r.referringCourt } : {}),
+      ...(r.caseReference ? { case_reference: r.caseReference } : {}),
       ...(r.provisions ? { provisions: r.provisions } : {}),
       ...(r.recordedAgainst ? { recorded_against: r.recordedAgainst } : {}),
     }));
@@ -858,6 +914,8 @@ SELECT ?sourceCelex WHERE {
                 member_state: entry.memberState,
                 measures: entry.measures,
                 ...(entry.latestDate ? { latest_date: entry.latestDate } : {}),
+                ...(entry.firstNotification ? { first_notification: entry.firstNotification } : {}),
+                ...(entry.lastNotification ? { last_notification: entry.lastNotification } : {}),
               })),
               member_states_without_measures: transposition.withoutMeasures,
             },
@@ -869,6 +927,20 @@ SELECT ?sourceCelex WHERE {
 
   format: formatRelationsPage,
 });
+
+/** Notification date range suffix for a transposition summary bullet, or empty when absent. */
+function formatNotificationRange(
+  first: string | undefined,
+  last: string | undefined,
+  md: (text: string) => string,
+): string {
+  if (first && last) {
+    return first === last ? `, notified ${md(first)}` : `, notified ${md(first)} to ${md(last)}`;
+  }
+  if (first) return `, first notified ${md(first)}`;
+  if (last) return `, last notified ${md(last)}`;
+  return '';
+}
 
 /**
  * Render every retained row without shortening titles. Upstream values (CELEX
@@ -905,8 +977,13 @@ function formatRelationsPage(result: RelationsPage): { type: 'text'; text: strin
     lines.push('### National transposition by member state');
     for (const entry of summary.by_member_state) {
       const latest = entry.latest_date ? `, latest ${md(entry.latest_date)}` : '';
+      const notified = formatNotificationRange(
+        entry.first_notification,
+        entry.last_notification,
+        md,
+      );
       lines.push(
-        `- ${entry.member_state}: ${entry.measures} ${entry.measures === 1 ? 'measure' : 'measures'}${latest}`,
+        `- ${entry.member_state}: ${entry.measures} ${entry.measures === 1 ? 'measure' : 'measures'}${latest}${notified}`,
       );
     }
     const without = summary.member_states_without_measures;
@@ -938,8 +1015,14 @@ function formatRelationsPage(result: RelationsPage): { type: 'text'; text: strin
         ? ` — member state ${item.related_member_state}`
         : '';
       const date = item.related_date ? ` · ${md(item.related_date)}` : '';
+      const notification = item.notification_date
+        ? ` · notified ${md(item.notification_date)}`
+        : '';
       const title = item.related_title ? ` · ${md(item.related_title)}` : '';
-      lines.push(`- ${label}${memberState}${date}${title}`);
+      lines.push(`- ${label}${memberState}${date}${notification}${title}`);
+      if (item.countries) lines.push(`  - countries: ${item.countries.map(md).join(', ')}`);
+      if (item.referring_court) lines.push(`  - referring court: ${md(item.referring_court)}`);
+      if (item.case_reference) lines.push(`  - case reference: ${md(item.case_reference)}`);
       if (item.provisions) lines.push(`  - provisions: ${item.provisions.map(md).join(', ')}`);
       if (item.recorded_against) {
         lines.push(`  - recorded against: ${item.recorded_against.map(md).join(', ')}`);

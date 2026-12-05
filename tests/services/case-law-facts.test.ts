@@ -6,7 +6,10 @@
 
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fetchCaseLawFacts } from '@/services/cellar-sparql/case-law-facts.js';
+import {
+  fetchCaseLawCountries,
+  fetchCaseLawFacts,
+} from '@/services/cellar-sparql/case-law-facts.js';
 import { CellarSparqlService } from '@/services/cellar-sparql/cellar-sparql-service.js';
 
 type Row = Record<string, { type: string; value: string }>;
@@ -31,6 +34,43 @@ function row(work: string, fact: string, code: string, label?: string): Row {
 function serviceAnswering(rows: Row[]) {
   const query = vi.fn(async (_sparql: string) => rows);
   return { svc: { query }, query };
+}
+
+/** CELLAR refuses a SPARQL POST body over 8,192 bytes with HTTP 403. */
+const BODY_LIMIT_BYTES = 8_192;
+/** A work URI as CELLAR mints it: its namespace and a UUID. */
+const indexedWork = (i: number) =>
+  `${CELLAR}${String(i).padStart(8, '0')}-8b3f-11e3-8c37-01aa75ed71a1`;
+
+function realService(): CellarSparqlService {
+  return new CellarSparqlService({} as never, {} as never, {
+    cellarSparqlEndpoint: 'http://cellar.test/sparql',
+    eurLexContentBaseUrl: 'http://content.test',
+    sparqlQueryTimeoutMs: 5_000,
+    maxSparqlResults: 100,
+  });
+}
+
+/**
+ * CELLAR answering each batched request with one row per work its `VALUES` list names,
+ * recording each request's body size and works, and when it was sent and answered:
+ * each answer waits a macrotask, so requests sent together overlap.
+ */
+function stubCellar(rowFor: (uri: string) => Row) {
+  const requests: { bytes: number; works: string[] }[] = [];
+  const events: string[] = [];
+  vi.stubGlobal('fetch', async (_url: string, init: { body: string }) => {
+    const query = init.body;
+    const named = /VALUES \?work \{([^}]*)\}/.exec(query)?.[1] ?? '';
+    const works = [...named.matchAll(/<([^>]+)>/g)].map(([, uri]) => uri ?? '');
+    requests.push({ bytes: Buffer.byteLength(query, 'utf8'), works });
+    events.push('sent');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    events.push('answered');
+    const bindings = works.map(rowFor);
+    return new Response(JSON.stringify({ head: { vars: [] }, results: { bindings } }));
+  });
+  return { requests, events };
 }
 
 /** The facts of 62021CJ0340 (C-340/21) as CELLAR records them on its canonical work. */
@@ -195,45 +235,12 @@ describe('fetchCaseLawFacts', () => {
       vi.unstubAllGlobals();
     });
 
-    const BODY_LIMIT_BYTES = 8_192;
-    /** A work URI as CELLAR mints it: its namespace and a UUID. */
-    const work = (i: number) =>
-      `${CELLAR}${String(i).padStart(8, '0')}-8b3f-11e3-8c37-01aa75ed71a1`;
-
-    function realService(): CellarSparqlService {
-      return new CellarSparqlService({} as never, {} as never, {
-        cellarSparqlEndpoint: 'http://cellar.test/sparql',
-        eurLexContentBaseUrl: 'http://content.test',
-        sparqlQueryTimeoutMs: 5_000,
-        maxSparqlResults: 100,
-      });
-    }
-
-    /**
-     * CELLAR answering each facts request with a country for every work its `VALUES`
-     * list names, recording each request's body size and works, and when it was sent
-     * and answered: each answer waits a macrotask, so requests sent together overlap.
-     */
-    function stubCellar() {
-      const requests: { bytes: number; works: string[] }[] = [];
-      const events: string[] = [];
-      vi.stubGlobal('fetch', async (_url: string, init: { body: string }) => {
-        const query = new URLSearchParams(init.body).get('query') ?? '';
-        const named = /VALUES \?work \{([^}]*)\}/.exec(query)?.[1] ?? '';
-        const works = [...named.matchAll(/<([^>]+)>/g)].map(([, uri]) => uri ?? '');
-        requests.push({ bytes: Buffer.byteLength(init.body), works });
-        events.push('sent');
-        await new Promise((resolve) => setTimeout(resolve, 0));
-        events.push('answered');
-        const bindings = works.map((uri) => row(uri, 'countries', `${AUTHORITY}country/AUT`));
-        return new Response(JSON.stringify({ head: { vars: [] }, results: { bindings } }));
-      });
-      return { requests, events };
-    }
+    const stubFactsCellar = () =>
+      stubCellar((uri) => row(uri, 'countries', `${AUTHORITY}country/AUT`));
 
     it('reads the facts of a full 100-row page in concurrent queries under the limit, every work once', async () => {
-      const { requests, events } = stubCellar();
-      const works = Array.from({ length: 100 }, (_, i) => work(i));
+      const { requests, events } = stubFactsCellar();
+      const works = Array.from({ length: 100 }, (_, i) => indexedWork(i));
 
       const facts = await fetchCaseLawFacts(realService(), works, createMockContext());
 
@@ -247,12 +254,97 @@ describe('fetchCaseLawFacts', () => {
     });
 
     it('reads one work, as eurlex_get_document does, in one query', async () => {
-      const { requests } = stubCellar();
+      const { requests } = stubFactsCellar();
 
-      const facts = await fetchCaseLawFacts(realService(), [work(7)], createMockContext());
+      const facts = await fetchCaseLawFacts(realService(), [indexedWork(7)], createMockContext());
 
-      expect(requests).toEqual([{ bytes: expect.any(Number), works: [work(7)] }]);
-      expect(facts.get(work(7))).toEqual({ countries: ['AUT'] });
+      expect(requests).toEqual([{ bytes: expect.any(Number), works: [indexedWork(7)] }]);
+      expect(facts.get(indexedWork(7))).toEqual({ countries: ['AUT'] });
+    });
+  });
+});
+
+describe('fetchCaseLawCountries (#220)', () => {
+  function countryRow(work: string, country: string): Row {
+    return {
+      work: { type: 'uri', value: work },
+      country: { type: 'uri', value: country },
+    };
+  }
+
+  it('sends no query for an empty list or only unsafe IRIs', async () => {
+    const { svc, query } = serviceAnswering([]);
+
+    expect(await fetchCaseLawCountries(svc, [], createMockContext())).toEqual(new Map());
+    expect(
+      await fetchCaseLawCountries(
+        svc,
+        ['http://example.test/bad uri', 'http://example.test/bad<uri>'],
+        createMockContext(),
+      ),
+    ).toEqual(new Map());
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it('queries only cdm:case-law_originates_in_country over deduplicated safe work URIs, with no joins or UNION', async () => {
+    const { svc, query } = serviceAnswering([
+      countryRow(C_340_21, `${AUTHORITY}country/POL`),
+      countryRow(OTHER, `${AUTHORITY}country/DEU`),
+      countryRow(OTHER, `${AUTHORITY}country/AUT`),
+      countryRow(OTHER, `${AUTHORITY}country/DEU`),
+    ]);
+
+    const countries = await fetchCaseLawCountries(
+      svc,
+      [C_340_21, OTHER, C_340_21, 'http://bad uri'],
+      createMockContext(),
+    );
+
+    expect(query).toHaveBeenCalledTimes(1);
+    const sparql = query.mock.calls[0]?.[0] ?? '';
+    expect(sparql).toContain(`VALUES ?work { <${C_340_21}> <${OTHER}> }`);
+    expect(sparql).toContain('cdm:case-law_originates_in_country');
+    expect(sparql).not.toMatch(/UNION|prefLabel|procedure|subject|GROUP BY|LIMIT|GROUP_CONCAT/);
+    expect(countries).toEqual(
+      new Map([
+        [C_340_21, ['POL']],
+        [OTHER, ['AUT', 'DEU']],
+      ]),
+    );
+  });
+
+  it('drops OP_DATPRO placeholders and omits works with no real country', async () => {
+    const { svc } = serviceAnswering([
+      countryRow(C_340_21, `${AUTHORITY}country/OP_DATPRO`),
+      countryRow(OTHER, `${AUTHORITY}country/OP_DATPRO`),
+      countryRow(OTHER, `${AUTHORITY}country/FRA`),
+    ]);
+
+    const countries = await fetchCaseLawCountries(svc, [C_340_21, OTHER], createMockContext());
+
+    expect(countries.has(C_340_21)).toBe(false);
+    expect(countries.get(OTHER)).toEqual(['FRA']);
+  });
+
+  describe('request-size chunking under CELLAR 8,192-byte limit', () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it('chunks 150 canonical work URIs under 8,192 raw UTF-8 bytes via queryRequestChunks and runs them concurrently', async () => {
+      const { requests, events } = stubCellar((uri) => countryRow(uri, `${AUTHORITY}country/POL`));
+
+      const works = Array.from({ length: 150 }, (_, i) => indexedWork(i));
+      const countries = await fetchCaseLawCountries(realService(), works, createMockContext());
+
+      expect(requests.length).toBeGreaterThan(1);
+      // Packs more works per request than full fetchCaseLawFacts (50 works/query).
+      expect(requests[0]?.works.length).toBeGreaterThan(50);
+      for (const { bytes } of requests) expect(bytes).toBeLessThanOrEqual(BODY_LIMIT_BYTES);
+      expect(requests.flatMap((r) => r.works).sort()).toEqual([...works].sort());
+      expect(events).toEqual([...requests.map(() => 'sent'), ...requests.map(() => 'answered')]);
+      expect(countries.size).toBe(150);
+      for (const uri of works) expect(countries.get(uri)).toEqual(['POL']);
     });
   });
 });

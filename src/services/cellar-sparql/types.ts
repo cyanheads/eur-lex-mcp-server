@@ -27,7 +27,21 @@ export interface SparqlResultsJson {
 
 /** A single CDM relation between works. */
 export interface WorkRelation {
+  /** Case reference parsed from a sector-6 related work's English title (e.g. "Case C-521/21."). */
+  caseReference?: string;
+  /**
+   * Sorted ISO 3166-1 alpha-3 country codes from `cdm:case-law_originates_in_country`.
+   * Set on sector-6 case-law relations only, when the traversal reads case-law facts
+   * and CELLAR records at least one non-provisional country.
+   */
+  countries?: string[];
   direction: 'outgoing' | 'incoming';
+  /**
+   * Lowest recorded notification date of a national implementing measure (`YYYY-MM-DD`),
+   * work-level rather than directive-scoped. Set on `national_transposition` relations
+   * only, and absent when CELLAR holds none or only an undated placeholder.
+   */
+  notificationDate?: string;
   /**
    * The distinct, compacted designators of the provisions the edge's location axioms
    * record, sorted; they name provisions of the edge's object. Set only when the
@@ -39,6 +53,8 @@ export interface WorkRelation {
    * Set on the incoming rows of a traversal that reads every version (#199).
    */
   recordedAgainst?: string[];
+  /** National court that referred a preliminary ruling, parsed from a sector-6 English title. */
+  referringCourt?: string;
   relatedCelexNumber?: string;
   /**
    * The related work's document date (`YYYY-MM-DD`), the value its page is ordered by.

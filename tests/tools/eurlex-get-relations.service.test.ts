@@ -50,7 +50,7 @@ it('walks actual-service multi-direction pages to exhaustion and preserves omitt
   vi.stubGlobal(
     'fetch',
     vi.fn(async (_url: string, init: RequestInit) => {
-      const query = new URLSearchParams(String(init.body)).get('query') ?? '';
+      const query = String(init.body);
       queries.push(query);
       const match = /LIMIT (\d+) OFFSET (\d+)/.exec(query);
       const rows =
@@ -134,7 +134,7 @@ it('sends related_sectors through the actual service inside each arm and pages m
   vi.stubGlobal(
     'fetch',
     vi.fn(async (_url: string, init: RequestInit) => {
-      const query = new URLSearchParams(String(init.body)).get('query') ?? '';
+      const query = String(init.body);
       // An incoming arm reads the work's CELEX identity first (#199); it names none here.
       if (query.includes('SELECT ?sourceCelex WHERE')) identityLookups++;
       else queries.push(query);
@@ -212,7 +212,7 @@ it('reads all of an edge’s provisions through the actual service, past its row
     'fetch',
     vi.fn(async (url: string, init: RequestInit) => {
       if (new URL(url).hostname !== 'cellar.test') throw new Error(`Unexpected host: ${url}`);
-      const query = new URLSearchParams(String(init.body)).get('query') ?? '';
+      const query = String(init.body);
       sent.push(query);
       const bindings = query.includes('?location')
         ? [...locations, ...locations].map((location) => ({
@@ -263,7 +263,7 @@ async function relationQueriesFor(input: Record<string, unknown>): Promise<strin
   vi.stubGlobal(
     'fetch',
     vi.fn(async (_url: string, init: RequestInit) => {
-      const query = new URLSearchParams(String(init.body)).get('query') ?? '';
+      const query = String(init.body);
       if (isResolutionQuery(query)) {
         const bindings = requestedCelex(query).map((value) => ({
           celexNumber: { type: 'literal', value },
@@ -317,6 +317,20 @@ function withoutCopyExclusion(query: string): string {
   );
 }
 
+/** `query` with the notification-date clauses (#221) cut from national_transposition and its summary. */
+function withoutNotificationDate(query: string): string {
+  return query
+    .replace(' (MIN(STR(?notificationDate)) AS ?notificationDateMin)', '')
+    .replace(
+      ' (MIN(STR(?notificationDate)) AS ?firstNotification) (MAX(STR(?notificationDate)) AS ?lastNotification)',
+      '',
+    )
+    .replace(
+      /\n {2}OPTIONAL \{\n {4}\?(?:relatedWork|measure) cdm:measure_national_implementing_date_notification \?notificationDate \.\n {4}FILTER\(STR\(\?notificationDate\) NOT IN \("1001-01-01", "1002-02-02"\)\)\n {2}\}/g,
+      '',
+    );
+}
+
 const OUTGOING_TYPES = RELATION_TYPES.filter((type) =>
   ['amends', 'repeals', 'implicitly_repeals', 'legal_basis', 'interprets', 'adopts'].includes(type),
 );
@@ -355,8 +369,10 @@ it('sends the same relation queries as before the treaty version set outside its
   };
   const now: Record<string, { count: number; sha256: string }> = {};
   for (const [label, input] of Object.entries(cases)) {
-    // The exclusion of copies every relation arm has carried since (#209) is taken out.
-    const queries = (await relationQueriesFor(input)).map(withoutCopyExclusion);
+    // The copy exclusion (#209) and notification-date join (#221) are taken out.
+    const queries = (await relationQueriesFor(input))
+      .map((q) => withoutNotificationDate(withoutCopyExclusion(q)))
+      .toSorted();
     now[label] = { count: queries.length, sha256: digest(queries) };
   }
   expect(now).toEqual(before);
@@ -381,11 +397,13 @@ const work = (celex: string) => TREATY_WORKS[celex] ?? '';
 /** One edge `related predicate target` CELLAR records, with the related work's facts and the edge's designators. */
 interface Edge {
   celex?: string;
+  countries?: string[];
   date?: string;
   locations?: string[];
   predicate: string;
   related: string;
   target: string;
+  title?: string;
 }
 
 /** The IRIs of a `VALUES ?var { … }` block, or of the one `<iri>` a pattern names. */
@@ -400,15 +418,24 @@ const valuesOf = (text: string, variable: string) =>
  * CELLAR over a fixed graph of incoming edges: resolves CELEX and work identities,
  * answers a relation page from the edges whose target the arm names — one work in
  * `<…>`, or the version works of its `VALUES` block — grouped per related work,
- * newest first, then paged; and answers the provisions follow-up from the designators
- * of the edges between its keyed works and the targets it names. Records every
- * request body as sent and the largest number in flight at once.
+ * newest first, then paged; and answers the provisions and case-law countries
+ * follow-ups from the keyed works. Records every request body as sent and the
+ * largest number in flight at once.
  */
-function treatyCellar(edges: Edge[], options: { failFollowUp?: number } = {}) {
+function treatyCellar(
+  edges: Edge[],
+  options: { failCountries?: number; failFollowUp?: number } = {},
+) {
   initService();
   const bodies: string[] = [];
   const queries: string[] = [];
-  const stats = { inFlight: 0, maxInFlight: 0, followUps: 0 };
+  const stats = {
+    inFlight: 0,
+    maxInFlight: 0,
+    followUps: 0,
+    provisionsFollowUps: 0,
+    countriesFollowUps: 0,
+  };
   const respond = (bindings: object[]) =>
     new Response(JSON.stringify({ head: { vars: [] }, results: { bindings } }));
   vi.stubGlobal(
@@ -416,7 +443,7 @@ function treatyCellar(edges: Edge[], options: { failFollowUp?: number } = {}) {
     vi.fn(async (_url: string, init: RequestInit) => {
       const body = String(init.body);
       bodies.push(body);
-      const query = new URLSearchParams(body).get('query') ?? '';
+      const query = body;
       queries.push(query);
       stats.inFlight++;
       stats.maxInFlight = Math.max(stats.maxInFlight, stats.inFlight);
@@ -442,9 +469,34 @@ function treatyCellar(edges: Edge[], options: { failFollowUp?: number } = {}) {
         const celex = Object.entries(TREATY_WORKS).find(([, uri]) => uri === source)?.[0];
         return respond(celex ? [{ sourceCelex: { type: 'literal', value: celex } }] : []);
       }
+      if (query.includes('cdm:case-law_originates_in_country')) {
+        stats.followUps++;
+        stats.countriesFollowUps++;
+        if (options.failCountries === stats.countriesFollowUps) {
+          return new Response('Virtuoso 37000 Error SP030: rejected', { status: 400 });
+        }
+        const keys = new Set(valuesOf(query, 'work'));
+        const seen = new Set<string>();
+        const rows: object[] = [];
+        for (const e of edges) {
+          if (!keys.has(e.related) || !e.countries?.length || seen.has(e.related)) continue;
+          seen.add(e.related);
+          for (const code of e.countries) {
+            rows.push({
+              work: { type: 'uri', value: e.related },
+              country: {
+                type: 'uri',
+                value: `http://publications.europa.eu/resource/authority/country/${code}`,
+              },
+            });
+          }
+        }
+        return respond(rows);
+      }
       if (query.includes('?location')) {
         stats.followUps++;
-        if (options.failFollowUp === stats.followUps) {
+        stats.provisionsFollowUps++;
+        if (options.failFollowUp === stats.provisionsFollowUps) {
           return new Response('Virtuoso 37000 Error SP030: rejected', { status: 400 });
         }
         const keys = valuesOf(query, 'relatedWork');
@@ -496,6 +548,9 @@ function treatyCellar(edges: Edge[], options: { failFollowUp?: number } = {}) {
                 ? { relatedCelexSample: { type: 'literal', value: group[0].celex } }
                 : {}),
               ...(date ? { relatedDateMax: { type: 'literal', value: date } } : {}),
+              ...(group[0]?.title
+                ? { relatedTitleMax: { type: 'literal', value: group[0].title } }
+                : {}),
               // CELLAR concatenates the group's targets in no set order.
               ...(arm.includes('AS ?recordedAgainst')
                 ? {
@@ -824,7 +879,9 @@ it('keeps every provisions follow-up within CELLAR’s 8,192-byte body limit at 
     expect(page.relations).toHaveLength(100);
     expect(page.relations.every((r) => r.provisions?.length === 3)).toBe(true);
     expect(page.notice).toBeUndefined();
-    expect(Math.max(...cellar.bodies.map((b) => b.length))).toBeLessThanOrEqual(8192);
+    expect(Math.max(...cellar.bodies.map((b) => Buffer.byteLength(b, 'utf8')))).toBeLessThanOrEqual(
+      8192,
+    );
     expect(cellar.stats.followUps).toBeGreaterThan(1);
     // The page's follow-ups go out together, not one after another.
     expect(cellar.stats.maxInFlight).toBe(cellar.stats.followUps);
@@ -873,7 +930,7 @@ function copyCellar(related: RelatedWork[], { appliesExclusion = true } = {}) {
   vi.stubGlobal(
     'fetch',
     vi.fn(async (_url: string, init: RequestInit) => {
-      const query = new URLSearchParams(String(init.body)).get('query') ?? '';
+      const query = String(init.body);
       if (isResolutionQuery(query)) {
         return respond(
           requestedCelex(query).map((celex) => ({
@@ -1171,4 +1228,105 @@ it('keeps every relation page and continuation query within CELLAR’s 8,192-byt
   expect(Math.max(...continuations.map(sparqlRequestBytes))).toBeLessThanOrEqual(
     CELLAR_REQUEST_LIMIT_BYTES,
   );
+});
+
+// --- #220: sector-6 case-law countries follow-up through the actual service ---
+
+it('chunks case-law countries under 8,192 bytes alongside provisions, enriches every row, and degrades cleanly on partial failure (#220)', async () => {
+  const titleFor = (i: number) =>
+    `Judgment of the Court of 24 March 2026.#Party ${i} v Respondent.#Request for a preliminary ruling from the Court ${i}.#Rule of law.#Case C-${i}/21.`;
+  const edges: Edge[] = Array.from({ length: 100 }, (_, i) => ({
+    related: `${CELLAR}${String(i).padStart(8, '0')}-2761-11f1-a7dd-01aa75ed71a1`,
+    celex: `62021CJ${String(i).padStart(4, '0')}`,
+    date: '2026-03-24',
+    title: titleFor(i),
+    predicate: INTERPRETS,
+    target: work('32016R0679'),
+    locations: [`A${i}P1`],
+    countries: i % 2 === 0 ? ['POL'] : ['DEU', 'OP_DATPRO'],
+  }));
+
+  // 1. Happy path: 100 sector-6 rows chunked under 8,192 bytes, running concurrently with provisions.
+  const okCellar = treatyCellar(edges);
+  const okResult = await runToolContract(eurlex_get_relations, {
+    celex_number: '32016R0679',
+    relation_types: ['interpreted_by'],
+    limit: 100,
+  });
+  expect(okResult.isError).not.toBe(true);
+  const okPage = eurlex_get_relations.output.parse(okResult.structuredContent);
+  expect(okPage.relations).toHaveLength(100);
+  expect(okCellar.stats.countriesFollowUps).toBeGreaterThan(1);
+  expect(okCellar.stats.provisionsFollowUps).toBeGreaterThan(1);
+  expect(okCellar.stats.maxInFlight).toBe(
+    okCellar.stats.provisionsFollowUps + okCellar.stats.countriesFollowUps,
+  );
+  for (const body of okCellar.bodies) {
+    expect(Buffer.byteLength(body, 'utf8')).toBeLessThanOrEqual(CELLAR_REQUEST_LIMIT_BYTES);
+  }
+  expect(okPage.relations[0]).toMatchObject({
+    countries: ['POL'],
+    referring_court: 'Court 0',
+    case_reference: 'Case C-0/21.',
+  });
+  expect(okPage.relations[1]).toMatchObject({
+    countries: ['DEU'],
+    referring_court: 'Court 1',
+    case_reference: 'Case C-1/21.',
+  });
+  // OP_DATPRO never leaks.
+  expect(okPage.relations.some((r) => r.countries?.includes('OP_DATPRO'))).toBe(false);
+  const rendered = readCommonMark(
+    okResult.content.map((b) => (b as { text?: string }).text ?? '').join('\n'),
+  );
+  expect(rendered).toContain('countries: POL');
+  expect(rendered).toContain('referring court: Court 0');
+  expect(rendered).toContain('case reference: Case C-0/21.');
+
+  // 2. Partial chunk failure on countries: all 100 rows keep provisions + parsed title fields, omit countries, emit notice.
+  treatyCellar(edges, { failCountries: 2 });
+  const degraded = await runToolContract(eurlex_get_relations, {
+    celex_number: '32016R0679',
+    relation_types: ['interpreted_by'],
+    limit: 100,
+  });
+  expect(degraded.isError).not.toBe(true);
+  const degradedPage = degraded.structuredContent as {
+    relations: {
+      countries?: string[];
+      provisions?: string[];
+      referring_court?: string;
+      case_reference?: string;
+    }[];
+    notice?: string;
+  };
+  expect(degradedPage.relations).toHaveLength(100);
+  expect(degradedPage.relations.every((r) => r.countries === undefined)).toBe(true);
+  expect(degradedPage.relations.every((r) => r.provisions?.length === 1)).toBe(true);
+  expect(degradedPage.relations[0]?.referring_court).toBe('Court 0');
+  expect(degradedPage.relations[0]?.case_reference).toBe('Case C-0/21.');
+  expect(degradedPage.notice).toContain(
+    'CELLAR did not return the originating countries of case-law rows',
+  );
+
+  // 3. Non-sector-6 page sends zero countries queries through the actual service.
+  const nonCaseCellar = treatyCellar([
+    {
+      related: `${CELLAR}act-32024R1689`,
+      celex: '32024R1689',
+      date: '2024-06-13',
+      predicate: CITES,
+      target: work('32016R0679'),
+      countries: ['DEU'],
+    },
+  ]);
+  const nonCase = await runToolContract(eurlex_get_relations, {
+    celex_number: '32016R0679',
+    relation_types: ['cites'],
+    limit: 10,
+  });
+  expect(nonCase.isError).not.toBe(true);
+  expect(nonCaseCellar.stats.countriesFollowUps).toBe(0);
+  const nonCasePage = eurlex_get_relations.output.parse(nonCase.structuredContent);
+  expect(nonCasePage.relations[0]).not.toHaveProperty('countries');
 });

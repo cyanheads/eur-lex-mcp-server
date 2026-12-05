@@ -11,6 +11,8 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import { LANGUAGE_TO_ISO_639_2 } from '@/services/eurlex-content/eurlex-content-service.js';
 import { isProvisionalData } from './cdm-labels.js';
 import { CellarSparqlService } from './cellar-sparql-service.js';
+import { isSafeSparqlIri } from './eli-resolution.js';
+import { queryRequestChunks } from './request-chunks.js';
 
 /** The case-law facts of one work: each a sorted list, absent when CELLAR records none. */
 export interface CaseLawFacts {
@@ -73,10 +75,10 @@ function factValue(fact: CaseLawFact, code: string, label: string | undefined): 
 }
 
 /**
- * Works one facts query names. CELLAR refuses a SPARQL POST body over 8,192 bytes
- * with HTTP 403. Form-encoded, a work URI (`…/resource/cellar/{uuid}`) takes 101
- * bytes of the body and the rest of the query about 1,100, so 50 works send about
- * 6.2 KB, and a 100-row eurlex_get_cases page reads its facts in two queries.
+ * Works one facts query names. CELLAR refuses a SPARQL POST body over 8,192 raw UTF-8
+ * bytes with HTTP 403. A work URI (`<…/resource/cellar/{uuid}>` plus space) takes 85
+ * bytes and the rest of the query (with prefixes) about 800, so 50 works send about
+ * 5.1 KB, and a 100-row eurlex_get_cases page reads its facts in two queries.
  */
 const WORKS_PER_QUERY = 50;
 
@@ -149,4 +151,50 @@ export async function fetchCaseLawFacts(
     facts.set(work, entry);
   }
   return facts;
+}
+
+/** The countries-only query for `works`: one predicate, no label joins or UNION arms (#220). */
+function countriesQuery(works: readonly string[]): string {
+  return `SELECT DISTINCT ?work ?country WHERE {
+  VALUES ?work { ${works.map((uri) => `<${uri}>`).join(' ')} }
+  ?work cdm:case-law_originates_in_country ?country .
+}`;
+}
+
+/**
+ * Read only the originating countries (`cdm:case-law_originates_in_country`) of
+ * resolved case-law `workUris` (#220). Avoids the three unused `UNION` arms and
+ * `skos:prefLabel` joins of {@link fetchCaseLawFacts} and splits dynamically under
+ * CELLAR's 8,192-byte raw UTF-8 request limit via {@link queryRequestChunks}.
+ *
+ * Returns sorted, de-duplicated authority codes (ISO 3166-1 alpha-3 for member
+ * states and third countries) keyed by work URI. Drops the `OP_DATPRO` placeholder
+ * and omits works with no remaining country. Empty or unsafe-only input sends no query.
+ */
+export async function fetchCaseLawCountries(
+  svc: Pick<CellarSparqlService, 'query'>,
+  workUris: readonly string[],
+  ctx: Context,
+): Promise<Map<string, string[]>> {
+  const distinct = [...new Set(workUris)].filter(isSafeSparqlIri);
+  if (distinct.length === 0) return new Map();
+
+  const rows = await queryRequestChunks(svc, distinct, countriesQuery, ctx);
+  const sets = new Map<string, Set<string>>();
+  for (const b of rows) {
+    const work = CellarSparqlService.bindingValue(b, 'work');
+    const country = CellarSparqlService.bindingValue(b, 'country');
+    if (!work || !country || isProvisionalData(country)) continue;
+    const code = authorityCode(country);
+    if (!code) continue;
+    const set = sets.get(work) ?? new Set<string>();
+    set.add(code);
+    sets.set(work, set);
+  }
+
+  const countries = new Map<string, string[]>();
+  for (const [work, set] of sets) {
+    countries.set(work, [...set].sort());
+  }
+  return countries;
 }
