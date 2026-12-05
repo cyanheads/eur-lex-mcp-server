@@ -183,6 +183,13 @@ function celexSubstringMatch(value: string): string {
     : `FILTER(CONTAINS(LCASE(STR(?celexNumber)), LCASE("${escapeSparqlLiteral(value)}")))`;
 }
 
+type ParsedCase = Extract<ParsedCaseNumber, { kind: 'case' }>;
+
+function caseNumberDocumentLetters(court: CaseCourtLetter, admitsNotices: boolean): string {
+  const { primary, notices } = CASE_NUMBER_DOCUMENT_LETTERS[court];
+  return admitsNotices ? primary + notices : primary;
+}
+
 /**
  * The match for a parsed case number: `{year}{court}[{document letters}]{number}` as
  * an unanchored `REGEX` behind one CELEX full-text prefix term per
@@ -195,14 +202,104 @@ function celexSubstringMatch(value: string): string {
  * with fewer than four digits (`C-131/012`, read as 12) keeps the `REGEX` alone,
  * which reaches that year's digits at the end of a four-digit year.
  */
-function caseNumberMatch(
-  { court, year, number }: { court: CaseCourtLetter; year: number; number: string },
-  documentLetters: string,
-): string {
+function caseNumberMatch({ court, year, number }: ParsedCase, documentLetters: string): string {
   const regex = `FILTER(REGEX(STR(?celexNumber), "${year}${court}[${documentLetters}]${number}"))`;
   if (year < 1000) return regex;
   const terms = [...documentLetters].map((letter) => `6${year}${court}${letter}${number}`);
   return `${celexPrefixTerms('?celexNumber', terms)}\n    ${regex}`;
+}
+
+/** Namespace of CELLAR case-number resource IRIs referenced by `cdm:case-law_joins_case_court`. */
+const CASE_RESOURCE_NAMESPACE = 'http://publications.europa.eu/resource/case/';
+
+/** OWL namespace, declared as `owl:` when a parsed case number follows `owl:sameAs` on joined `case_court` nodes. */
+const OWL_NAMESPACE = 'http://www.w3.org/2002/07/owl#';
+
+/**
+ * Procedural suffixes observed on `/resource/case/{court}-{num}%2F{yy}…` targets of
+ * `cdm:case-law_joins_case_court` across CELLAR (live survey, 2026-12-05: 381 suffixed
+ * triples out of 9,318, led by `%20P` at 323). Enumerating them in `VALUES ?joinedCase`
+ * lets an unsuffixed lookup such as `C-735/23` reach joined appeals filed under `C-735/23 P`.
+ */
+const JOINED_CASE_SUFFIXES = [
+  '',
+  '%20P',
+  '%20PPU',
+  '%20RENV',
+  '%20DEP',
+  '%20RX-II',
+  '%20RENV-REC',
+  '%20RENV%20II',
+  '%20REC',
+  '%20',
+] as const;
+
+/**
+ * Prefixed `case:` IRIs that `cdm:case-law_joins_case_court` (directly or through
+ * `owl:sameAs` on a `cdm:case_court` node) uses to name a secondary joined case (#219):
+ * `celex%3A{CELEX}` and bare `{CELEX}` across the court's primary document letters, plus
+ * `{court}-{num}%2F{yy}` (and single-digit `{y}` for 2000–2009) with the observed
+ * procedural suffixes. Built strictly from parsed digits and static tables — never caller text.
+ */
+function joinedCaseTerms({ court, year, number }: ParsedCase): string[] {
+  const letters = [...CASE_NUMBER_DOCUMENT_LETTERS[court].primary];
+  const rawNum = String(Number(number));
+  const yearMod = year % 100;
+  const yy = String(yearMod).padStart(2, '0');
+  return [
+    ...letters.map((letter) => `case:celex%3A6${year}${court}${letter}${number}`),
+    ...letters.map((letter) => `case:6${year}${court}${letter}${number}`),
+    ...JOINED_CASE_SUFFIXES.map((suffix) => `case:${court}-${rawNum}%2F${yy}${suffix}`),
+    ...(yearMod < 10 ? [`case:${court}-${rawNum}%2F${yearMod}`] : []),
+  ];
+}
+
+/**
+ * Primary graph pattern for a parsed four-digit-year case number (#219): UNION of the
+ * direct CELEX index match ({@link caseNumberMatch}), works that join this case via
+ * `cdm:case-law_joins_case_court` (directly or through `owl:sameAs` on a `cdm:case_court`
+ * CELLAR entity), and the joined rulings' AG opinions one hop away via
+ * `cdm:case-law_has_conclusions_opinion_advocate-general`.
+ */
+function joinedCaseUnionPattern(parsed: ParsedCase, documentLetters: string): string {
+  const values = joinedCaseTerms(parsed).join(' ');
+  return `{
+    ?work cdm:resource_legal_id_celex ?celexNumber .
+    ${caseNumberMatch(parsed, documentLetters)}
+  } UNION {
+    VALUES ?joinedCase { ${values} }
+    {
+      ?work cdm:case-law_joins_case_court/owl:sameAs? ?joinedCase .
+    } UNION {
+      ?joinedRuling cdm:case-law_joins_case_court/owl:sameAs? ?joinedCase .
+      ?joinedRuling cdm:case-law_has_conclusions_opinion_advocate-general ?work .
+    }
+    ?work cdm:resource_legal_id_celex ?celexNumber .
+  }`;
+}
+
+/**
+ * Guarded English-title match for older joined cases lacking `cdm:case-law_joins_case_court`
+ * (#219): Virtuoso full-text intersection of `'joined'` with the parsed case designation
+ * phrase (via {@link keywordTitlePhrase}), a `"joined case"` substring guard, and a
+ * boundary regex using literal UTF-8 hyphen characters (Virtuoso PCRE rejects `\uXXXX`).
+ * Pre-1989 Court of Justice titles omit the `C-` prefix (e.g. `Joined cases 2 and 3-60`),
+ * so their phrase and regex match `{num}[/-]{yy}`.
+ */
+function joinedTitleFallbackPattern({ court, year, number }: ParsedCase): string {
+  const rawNum = String(Number(number));
+  const yy = String(year % 100).padStart(2, '0');
+  const pre1989 = court === 'C' && year >= 1953 && year <= 1988;
+  const phrase = keywordTitlePhrase(pre1989 ? `${rawNum}/${yy}` : `${court}-${rawNum}/${yy}`);
+  const confirmRegex = pre1989
+    ? `(^|[^0-9])${rawNum}[-/‐‑‒–—―−]${yy}([^0-9]|$)`
+    : `(^|[^0-9A-Za-z])${court}[-‐‑‒–—―−]${rawNum}/${yy}([^0-9]|$)`;
+  return `?joinedExpr cdm:expression_belongs_to_work ?work .
+  ?joinedExpr cdm:expression_uses_language <${ENG_LANGUAGE_URI}> .
+  ?joinedExpr cdm:expression_title ?joinedTitle .
+  ?joinedTitle bif:contains "'joined' AND '${phrase}'" .
+  FILTER(CONTAINS(LCASE(STR(?joinedTitle)), "joined case"))
+  FILTER(REGEX(STR(?joinedTitle), "${confirmRegex}", "i"))`;
 }
 
 /**
@@ -215,30 +312,31 @@ function caseNumberMatch(
  */
 const DERIVATIVE_EXCLUSION = `FILTER NOT EXISTS { ?work cdm:work_has_resource-type ?derivativeType . VALUES ?derivativeType { ${DERIVATIVE_RESOURCE_TYPES.map((uri) => `<${uri}>`).join(' ')} } }`;
 
-/** What re-running a case number's first page with derivative records admitted found (#200). */
-type DerivativeRecheck = { kind: 'rows'; rows: SparqlBinding[] } | { kind: 'unchecked' };
+/** What an optional fallback query (joined-case title check #219 or derivative recheck #200) found. */
+type FallbackRecheck = { kind: 'rows'; rows: SparqlBinding[] } | { kind: 'unchecked' };
 
 /** The notice of a first page answered with the derivative records of a case number (#200). */
 const DERIVATIVE_PAGE_NOTICE =
   'CELLAR holds no judgment, order, or AG opinion under the case number, so the derivative records filed under it are returned instead: the case may be pending, or closed by an order published only as a notice.';
 
 /**
- * The page query `sparql`, which admits derivative records, sent after the same query
- * without them found no record under a case number (#200). That empty page is already
- * an answer, so a CELLAR that does not answer this one — the call's time budget spent,
- * an outage — leaves the derivative records unchecked rather than failing the call. A
- * caller's cancellation and a query CELLAR rejects propagate.
+ * Run an optional fallback page query (`sparql`) after the primary page found no record
+ * under a case number (#200, #219). That empty page is already an answer, so a CELLAR
+ * that does not answer this one — the call's time budget spent, an outage — leaves the
+ * fallback unchecked rather than failing the call. A caller's cancellation and a query
+ * CELLAR rejects propagate.
  */
-async function recheckDerivative(
+async function runOptionalFallback(
   svc: Pick<CellarSparqlService, 'queryWithContinuation'>,
   sparql: string,
   ctx: Context,
-): Promise<DerivativeRecheck> {
+): Promise<FallbackRecheck> {
   try {
     return { kind: 'rows', rows: await svc.queryWithContinuation(sparql, ctx) };
   } catch (error) {
     if (
       ctx.signal.aborted ||
+      (error instanceof Error && error.name === 'AbortError') ||
       !(error instanceof McpError) ||
       error.code !== JsonRpcErrorCode.ServiceUnavailable
     ) {
@@ -318,10 +416,10 @@ const SUBJECT_NAMESPACE = `${CASE_LAW_SUBJECT_MATTER_SCHEME}/`;
 
 /**
  * A subject concept as the page query's `VALUES` list names it: `subject:{code}`, its
- * code under {@link SUBJECT_NAMESPACE}, else its full IRI. CELLAR refuses a SPARQL
- * POST body over 8,192 bytes with HTTP 403; form-encoded, a full concept IRI takes
- * about 100 bytes, so a phrase matching most of the 186 subjects ("e" matches 159)
- * sent 17 KB, while the prefixed name takes about 15. Every code CELLAR holds is a
+ * code under {@link SUBJECT_NAMESPACE}, else its full IRI. CELLAR refuses a raw UTF-8
+ * `application/sparql-query` POST body over 8,192 bytes with HTTP 403; a full concept
+ * IRI takes about 82 bytes, so a phrase matching most of the 186 subjects ("e" matches
+ * 159) sent ~13 KB, while the prefixed name takes about 14. Every code CELLAR holds is a
  * letter followed by letters, digits, and underscores (2026-11-14), which a prefixed
  * name carries as written.
  */
@@ -353,14 +451,14 @@ const NARROWING_FILTERS = [
 export const eurlex_get_cases = tool('eurlex_get_cases', {
   title: 'Search CJEU/GC Case Law',
   description:
-    'Search CJEU and General Court case law — judgments, orders, and Advocate General opinions and views — by case number, court, case type, member state, procedure type and outcome, subject, keyword, and date range. A case number reaches every judgment, order, AG opinion, and AG view filed under it. By default only these primary records are returned; derivative judicial information notices, case abstracts, summaries, and corrigenda are excluded so distinct cases fill the page (set include_derivative to include them). A case number searched alone, or beside its own court, that CELLAR files no primary record under — a case still pending, or one closed by an order published only as a notice — returns the derivative records filed under it instead, with a notice saying so. Keyword matches English case titles (which carry party names) and CELEX strings; there is no full-text body search. member_state, procedure_type, outcome, and subject match the facts CELLAR records on each case, so a case it records none of a filtered fact for never matches. Returns each case with its CELEX number (whose sixth character names the court: C, T, or F), work URI, ECLI, date, and type; where CELLAR records them, its countries, procedure types with outcome, subjects, and procedure languages; and — parsed from the title where present — the formation, Advocate General, parties, referring court, subject matter, and case reference. The raw CELLAR title is returned only when those fields do not capture all of it.',
+    'Search CJEU and General Court case law — judgments, orders, and Advocate General opinions and views — by case number, court, case type, member state, procedure type and outcome, subject, keyword, and date range. A case number reaches every judgment, order, AG opinion, and AG view filed under it, as well as joined-case rulings and AG opinions that joined it under another lead case number. By default only these primary records are returned; derivative judicial information notices, case abstracts, summaries, and corrigenda are excluded so distinct cases fill the page (set include_derivative to include them). A case number searched alone, or beside its own court, that CELLAR files no primary record under — a case still pending, or one closed by an order published only as a notice — returns the derivative records filed under it instead, with a notice saying so. Keyword matches English case titles (which carry party names) and CELEX strings; there is no full-text body search. member_state, procedure_type, outcome, and subject match the facts CELLAR records on each case, so a case it records none of a filtered fact for never matches. Returns each case with its CELEX number (whose sixth character names the court: C, T, or F), work URI, ECLI, date, and type; where CELLAR records them, its countries, procedure types with outcome, subjects, and procedure languages; and — parsed from the title where present — the formation, Advocate General, parties, referring court, subject matter, and case reference. The raw CELLAR title is returned only when those fields do not capture all of it.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     case_number: z
       .string()
       .optional()
       .describe(
-        'Number of a single case: C-{num}/{year} (Court of Justice), T-{num}/{year} (General Court), or F-{num}/{year} (Civil Service Tribunal), e.g. C-131/12. Also accepts the case_reference form ("Case C-97/23 P."), any procedural suffix after the year (P, R, PPU, …), and a pre-1989 Court of Justice number with no prefix (26/62). A value naming more than one case ("C-131/12 and C-132/12") is rejected; search each separately. Matches the judgments, orders, AG opinions, and other primary records filed under that number; derivative records (notices, abstracts, summaries, corrigenda) join only under include_derivative, or take their place when CELLAR files no primary record under the number (a case still pending, or closed by an order published only as a notice): a first page searched by case number alone, or beside a court naming its own court, then returns them with a notice and query_echo.include_derivative true. Numbered Opinions and Rulings of the Court of Justice ("Opinion 2/13", "Ruling 1/78") are not reached by a case number; look one up by its CELEX (e.g. 62013CV0002). A value made only of CELEX characters is matched as a CELEX substring instead, case-insensitively: one opening with the sector and year (62014CJ0362), the year and both letters (2013CJ0131), or both letters and the number (CJ0131) is answered from the CELEX index; any other (12CJ0131, 0131) tests every CELEX and can take tens of seconds.',
+        'Number of a single case: C-{num}/{year} (Court of Justice), T-{num}/{year} (General Court), or F-{num}/{year} (Civil Service Tribunal), e.g. C-131/12. Also accepts the case_reference form ("Case C-97/23 P."), any procedural suffix after the year (P, R, PPU, …), and a pre-1989 Court of Justice number with no prefix (26/62). A value naming more than one case ("C-131/12 and C-132/12") is rejected; search each separately. Matches the judgments, orders, AG opinions, and other primary records filed under that number, plus joined-case judgments, orders, and AG opinions that joined it under another lead case number (resolved via cdm:case-law_joins_case_court and, on a first page with no other narrowing filters when older joined rulings lack that link, a guarded English-title fallback); derivative records (notices, abstracts, summaries, corrigenda) join only under include_derivative, or take their place when CELLAR files no primary record under the number (a case still pending, or closed by an order published only as a notice): a first page searched by case number alone, or beside a court naming its own court, then returns them with a notice and query_echo.include_derivative true. Numbered Opinions and Rulings of the Court of Justice ("Opinion 2/13", "Ruling 1/78") are not reached by a case number; look one up by its CELEX (e.g. 62013CV0002). A value made only of CELEX characters is matched as a CELEX substring instead, case-insensitively: one opening with the sector and year (62014CJ0362), the year and both letters (2013CJ0131), or both letters and the number (CJ0131) is answered from the CELEX index; any other (12CJ0131, 0131) tests every CELEX and can take tens of seconds.',
       ),
     keyword: z
       .string()
@@ -794,18 +892,17 @@ export const eurlex_get_cases = tool('eurlex_get_cases', {
      * allows ({@link celexSubstringMatch}); anything else could never match and is
      * rejected.
      */
-    let caseNumber: Extract<ParsedCaseNumber, { kind: 'case' }> | undefined;
+    let caseNumber: ParsedCase | undefined;
     let caseNumberFilter: ((admitsNotices: boolean) => string) | undefined;
     let celexFragment: string | undefined;
     const caseNumberInput = input.case_number?.trim();
     if (caseNumberInput) {
       const parsed = parseCaseNumber(caseNumberInput);
       if (parsed.kind === 'case') {
-        const { primary, notices } = CASE_NUMBER_DOCUMENT_LETTERS[parsed.court];
         caseNumber = parsed;
         celexFragment = `${parsed.year}${parsed.court}*${parsed.number}`;
         caseNumberFilter = (admitsNotices) =>
-          caseNumberMatch(parsed, primary + (admitsNotices ? notices : ''));
+          caseNumberMatch(parsed, caseNumberDocumentLetters(parsed.court, admitsNotices));
       } else if (parsed.kind === 'unparsed' && CELEX_CHARACTERS.test(caseNumberInput)) {
         const match = celexSubstringMatch(caseNumberInput);
         caseNumberFilter = () => match;
@@ -965,27 +1062,58 @@ export const eurlex_get_cases = tool('eurlex_get_cases', {
      * Built for derivative records admitted or not, so the case-number re-query below
      * is the page an include_derivative call sends.
      */
-    const pageSparql = (derivative: boolean) => {
-      const filters = [
-        // All case law is in CELEX sector 6
-        'FILTER(STRSTARTS(STR(?celexNumber), "6"))',
-        ...(caseNumberFilter ? [caseNumberFilter(!input.case_type && derivative)] : []),
-        ...(courtLetter ? [`FILTER(SUBSTR(STR(?celexNumber), 6, 1) = "${courtLetter}")`] : []),
-        ...(input.case_type || derivative ? [] : [DERIVATIVE_EXCLUSION]),
-        ...dateRangeFilters(dateFrom, dateTo),
-      ];
-      return `${subjects?.concepts.length ? `PREFIX subject: <${SUBJECT_NAMESPACE}>` : ''}
+    const joinedCaseNumber = caseNumber && caseNumber.year >= 1000 ? caseNumber : undefined;
+    const buildPageQuery = (
+      prefixes: readonly string[],
+      workPattern: string,
+      filters: readonly string[],
+    ): string => `${prefixes.join('\n')}
 SELECT
   (SAMPLE(?celexNumber) AS ?celex)
   (SAMPLE(?date) AS ?docDate)
   (SAMPLE(?work) AS ?pageWork) WHERE {
-  ?work cdm:resource_legal_id_celex ?celexNumber .
+  ${workPattern}
   ${typeConstraint}
   OPTIONAL { ?work cdm:work_date_document ?date . }
   ${keywordClause}${factPatterns.map((pattern) => `\n  ${pattern}`).join('')}
   ${filters.join('\n  ')}
 } GROUP BY ?celexNumber ORDER BY DESC(?docDate) ?celexNumber LIMIT ${windowedLimit(input.offset, pageLimit)} OFFSET ${input.offset}`;
+
+    const pageSparql = (derivative: boolean) => {
+      const prefixes = [
+        ...(subjects?.concepts.length ? [`PREFIX subject: <${SUBJECT_NAMESPACE}>`] : []),
+        ...(joinedCaseNumber
+          ? [`PREFIX case: <${CASE_RESOURCE_NAMESPACE}>`, `PREFIX owl: <${OWL_NAMESPACE}>`]
+          : []),
+      ];
+      const admitsNotices = !input.case_type && derivative;
+      const workCelexPattern = joinedCaseNumber
+        ? joinedCaseUnionPattern(
+            joinedCaseNumber,
+            caseNumberDocumentLetters(joinedCaseNumber.court, admitsNotices),
+          )
+        : '?work cdm:resource_legal_id_celex ?celexNumber .';
+      const filters = [
+        // All case law is in CELEX sector 6
+        'FILTER(STRSTARTS(STR(?celexNumber), "6"))',
+        ...(!joinedCaseNumber && caseNumberFilter ? [caseNumberFilter(admitsNotices)] : []),
+        ...(courtLetter ? [`FILTER(SUBSTR(STR(?celexNumber), 6, 1) = "${courtLetter}")`] : []),
+        ...(input.case_type || derivative ? [] : [DERIVATIVE_EXCLUSION]),
+        ...dateRangeFilters(dateFrom, dateTo),
+      ];
+      return buildPageQuery(prefixes, workCelexPattern, filters);
     };
+
+    const joinedTitleFallbackSparql = (parsed: ParsedCase): string =>
+      buildPageQuery(
+        [],
+        `?work cdm:resource_legal_id_celex ?celexNumber .\n  ${joinedTitleFallbackPattern(parsed)}`,
+        [
+          'FILTER(STRSTARTS(STR(?celexNumber), "6"))',
+          `FILTER(SUBSTR(STR(?celexNumber), 6, 1) = "${parsed.court}")`,
+          DERIVATIVE_EXCLUSION,
+        ],
+      );
 
     const bindings = await withTimeoutAlternative(
       ctx,
@@ -994,16 +1122,15 @@ SELECT
     );
 
     /**
-     * A case number CELLAR files only notices under — a case lodged and not yet
-     * decided (a lodging notice, CELEX letter N), or closed by an order published only
-     * as a notice (letter B) — empties a first page of primary records though the
-     * number is right (#200). When only the number can have emptied it, the page is
-     * sent again with derivative records admitted, inside the call's SPARQL budget:
-     * no keyword, case_type, fact filter, or date bound is set, since each can hide a
-     * decided case's rulings while its lodging notice still matches, and court is
-     * unset or names the number's own court. The re-query is the page an
-     * include_derivative call sends, so its page is that call's first one, and its
-     * continuation names include_derivative.
+     * When a first page searched by case number alone (or beside its own court) returns
+     * no primary record, run two bounded checks inside the call's shared SPARQL budget:
+     * 1. Guarded English-title fallback (#219) for older joined cases lacking
+     *    `cdm:case-law_joins_case_court` (e.g. `T-320/01` → `62001TJ0124`).
+     * 2. Derivative re-query (#200) for a case CELLAR files only notices under — a case
+     *    lodged and not yet decided (CELEX letter N) or closed by an order published
+     *    only as a notice (letter B). When only the number can have emptied the page
+     *    (no keyword, case_type, fact filter, or date bound, and court unset or own
+     *    court), the re-query is the page an include_derivative call sends.
      */
     const fallsBack =
       caseNumber !== undefined &&
@@ -1018,13 +1145,19 @@ SELECT
       !subjectInput &&
       !dateFrom &&
       !dateTo;
+    const titleRecheck =
+      bindings.length === 0 && fallsBack && joinedCaseNumber
+        ? await runOptionalFallback(svc, joinedTitleFallbackSparql(joinedCaseNumber), ctx)
+        : undefined;
+    const joinedTitleRows =
+      titleRecheck?.kind === 'rows' && titleRecheck.rows.length > 0 ? titleRecheck.rows : undefined;
     const recheck =
-      bindings.length === 0 && fallsBack
-        ? await recheckDerivative(svc, pageSparql(true), ctx)
+      bindings.length === 0 && !joinedTitleRows && fallsBack
+        ? await runOptionalFallback(svc, pageSparql(true), ctx)
         : undefined;
     const derivativeRows =
       recheck?.kind === 'rows' && recheck.rows.length > 0 ? recheck.rows : undefined;
-    const rows = derivativeRows ?? bindings;
+    const rows = joinedTitleRows ?? derivativeRows ?? bindings;
     const echo = derivativeRows ? { ...queryEcho, include_derivative: true } : queryEcho;
     ctx.log.info('Case law search', {
       caseNumber: input.case_number,
@@ -1037,6 +1170,9 @@ SELECT
       outcome: input.outcome,
       subjectConcepts: subjects?.concepts.length,
       resultCount: bindings.length,
+      joinedTitleRecheck:
+        titleRecheck &&
+        (titleRecheck.kind === 'rows' ? titleRecheck.rows.length : titleRecheck.kind),
       derivativeRecheck: recheck && (recheck.kind === 'rows' ? recheck.rows.length : recheck.kind),
     });
 
@@ -1053,6 +1189,10 @@ SELECT
       const filterSummary = Object.entries(queryEcho)
         .map(([k, v]) => `${k}=${echoValue(String(v))}`)
         .join(', ');
+      const joinedTitleCheck =
+        titleRecheck?.kind === 'unchecked'
+          ? ' CELLAR did not answer the joined-case title check for older joined rulings; retry to check.'
+          : '';
       const derivativeCheck = !recheck
         ? ''
         : recheck.kind === 'unchecked'
@@ -1081,11 +1221,19 @@ SELECT
             ? `${drop} ${onlyFactFilter}: it matches only the cases CELLAR records that fact for.`
             : '';
       ctx.enrich.notice(
-        `No case law records matched the search criteria (${filterSummary}).${derivativeCheck}${broaden}${factHint}`,
+        `No case law records matched the search criteria (${filterSummary}).${joinedTitleCheck}${derivativeCheck}${broaden}${factHint}`,
       );
     }
 
-    const { hasMore, atWindowEnd } = readWindowedPage(rows.length, input.offset, pageLimit);
+    const { hasMore: rawHasMore, atWindowEnd } = readWindowedPage(
+      rows.length,
+      input.offset,
+      pageLimit,
+    );
+    // Guarded English-title fallback (#219) runs at offset 0 only, so never emit a
+    // dead-end next_offset when it overflows limit; advise raising limit instead.
+    const joinedTitleOverflow = Boolean(joinedTitleRows) && rawHasMore;
+    const hasMore = joinedTitleOverflow ? false : rawHasMore;
     const page = rows.slice(0, pageLimit);
     // A CELEX held by several works resolves to its canonical work (#97), in one
     // follow-up query for the page that also reads each work's types, ECLI, and
@@ -1179,7 +1327,11 @@ SELECT
     });
 
     // Derivative records served for a case number say why, and page on under include_derivative.
-    if (hasMore) {
+    if (joinedTitleOverflow) {
+      ctx.enrich.notice(
+        `More joined-case records matched the English-title fallback beyond limit=${pageLimit}; call again with a higher limit (the English-title fallback runs at offset 0 only).`,
+      );
+    } else if (hasMore) {
       const next = `offset=${input.offset + pageLimit}`;
       ctx.enrich.truncated({
         shown: cases.length,

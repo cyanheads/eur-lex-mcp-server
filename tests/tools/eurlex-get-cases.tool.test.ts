@@ -13,7 +13,11 @@ import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mc
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { eurlex_get_cases } from '@/mcp-server/tools/definitions/eurlex-get-cases.tool.js';
 import { PROCEDURE_TYPES } from '@/services/cellar-sparql/cdm-labels.js';
-import { escapeSparqlLiteral } from '@/services/cellar-sparql/eli-resolution.js';
+import { escapeSparqlLiteral, isSafeSparqlIri } from '@/services/cellar-sparql/eli-resolution.js';
+import {
+  CELLAR_REQUEST_LIMIT_BYTES,
+  sparqlRequestBytes,
+} from '@/services/cellar-sparql/sparql-request-body.js';
 import {
   CASE_LAW_WORKS,
   CELLAR,
@@ -3799,7 +3803,7 @@ describe('eurlex_get_cases case-law facts (#178)', () => {
       );
     });
 
-    it('sends the v0.20.0 page query with every earlier filter but keyword', async () => {
+    it('sends the page query without fact filters with every earlier filter but keyword', async () => {
       const sparql = await pageQueryFor({
         case_number: 'T-97/23',
         court: 'GC',
@@ -3812,18 +3816,30 @@ describe('eurlex_get_cases case-law facts (#178)', () => {
 
       expect(sparql).toBe(
         [
-          '',
+          'PREFIX case: <http://publications.europa.eu/resource/case/>',
+          'PREFIX owl: <http://www.w3.org/2002/07/owl#>',
           'SELECT',
           '  (SAMPLE(?celexNumber) AS ?celex)',
           '  (SAMPLE(?date) AS ?docDate)',
           '  (SAMPLE(?work) AS ?pageWork) WHERE {',
-          '  ?work cdm:resource_legal_id_celex ?celexNumber .',
+          '  {',
+          '    ?work cdm:resource_legal_id_celex ?celexNumber .',
+          `    ?celexNumber bif:contains "'62023TJ0097*' OR '62023TO0097*' OR '62023TC0097*' OR '62023TT0097*'" .`,
+          '    FILTER(REGEX(STR(?celexNumber), "2023T[JOCT]0097"))',
+          '  } UNION {',
+          '    VALUES ?joinedCase { case:celex%3A62023TJ0097 case:celex%3A62023TO0097 case:celex%3A62023TC0097 case:celex%3A62023TT0097 case:62023TJ0097 case:62023TO0097 case:62023TC0097 case:62023TT0097 case:T-97%2F23 case:T-97%2F23%20P case:T-97%2F23%20PPU case:T-97%2F23%20RENV case:T-97%2F23%20DEP case:T-97%2F23%20RX-II case:T-97%2F23%20RENV-REC case:T-97%2F23%20RENV%20II case:T-97%2F23%20REC case:T-97%2F23%20 }',
+          '    {',
+          '      ?work cdm:case-law_joins_case_court/owl:sameAs? ?joinedCase .',
+          '    } UNION {',
+          '      ?joinedRuling cdm:case-law_joins_case_court/owl:sameAs? ?joinedCase .',
+          '      ?joinedRuling cdm:case-law_has_conclusions_opinion_advocate-general ?work .',
+          '    }',
+          '    ?work cdm:resource_legal_id_celex ?celexNumber .',
+          '  }',
           `  ?work cdm:work_has_resource-type <${RESOURCE_TYPE}JUDG> .`,
           '  OPTIONAL { ?work cdm:work_date_document ?date . }',
           '  ',
           '  FILTER(STRSTARTS(STR(?celexNumber), "6"))',
-          `  ?celexNumber bif:contains "'62023TJ0097*' OR '62023TO0097*' OR '62023TC0097*' OR '62023TT0097*'" .`,
-          '    FILTER(REGEX(STR(?celexNumber), "2023T[JOCT]0097"))',
           '  FILTER(SUBSTR(STR(?celexNumber), 6, 1) = "T")',
           '  FILTER(?date >= "2024-01-01"^^xsd:date)',
           '  FILTER(?date <= "2024-12-31"^^xsd:date)',
@@ -4851,11 +4867,17 @@ describe('eurlex_get_cases derivative records of a case number with no primary r
    * The records a page query reaches, as CELLAR answers it: its CELEX index terms and
    * filters, its required resource type, the derivative exclusion, and its date bounds,
    * newest first and then by CELEX, cut to its LIMIT and OFFSET. These records carry no
-   * case-law fact and no title a keyword matches, so a fact pattern or a keyword's title
-   * arm admits none of them.
+   * case-law fact, no joined-case title, and no title a keyword matches, so a fact
+   * pattern, a keyword's title arm, or the joined-case title fallback admits none of them.
    */
   function pageRows(sparql: string): Binding[] {
-    if (/cdm:case-law_|\?kwTitle/.test(sparql)) return [];
+    if (
+      /cdm:case-law_(?:originates_in_country|has_type_procedure|is-about_case-law-subject-matter)|\?kwTitle|\?joinedTitle/.test(
+        sparql,
+      )
+    ) {
+      return [];
+    }
     const typeTriple = /\?work cdm:work_has_resource-type <[^>]*\/([A-Z_]+)> \./.exec(sparql)?.[1];
     const typeValues = /VALUES \?selectedCaseType \{([^}]*)\}/.exec(sparql)?.[1];
     const required = typeTriple
@@ -5058,7 +5080,7 @@ describe('eurlex_get_cases derivative records of a case number with no primary r
         expect(read).toContain('include_derivative=true');
         expect(read).not.toContain('include_derivative=false');
         expect(read).toContain(`⟨blockquote_open⟩\n\n${notice}\n\n⟨blockquote_close⟩`);
-        expect(pageQueries()).toHaveLength(2);
+        expect(pageQueries()).toHaveLength(3);
       },
     );
 
@@ -5077,12 +5099,13 @@ describe('eurlex_get_cases derivative records of a case number with no primary r
         ctx,
       );
 
-      const [first, requery] = pageQueries();
+      const [first, titleFallback, requery] = pageQueries();
       expect(first).toContain('FILTER NOT EXISTS');
+      expect(titleFallback).toContain('?joinedTitle bif:contains');
       expect(requery).toBe(included);
       // The service keys the call's shared SPARQL deadline by its context.
       const pageCalls = mockQuery.mock.calls.filter((call) => isPageQuery(call[0] as string));
-      expect(pageCalls.map((call) => call[1])).toEqual([ctx, ctx]);
+      expect(pageCalls.map((call) => call[1])).toEqual([ctx, ctx, ctx]);
     });
 
     it.each([
@@ -5172,7 +5195,7 @@ describe('eurlex_get_cases derivative records of a case number with no primary r
         `No case law records matched the search criteria (case_number=C-990/12, celex_fragment=2012C*0990, include_derivative=false). ${NONE_FILED} Broaden the search by trying a different case_number.`,
       );
       expect(read).toContain(`⟨blockquote_open⟩\n\n${notice}\n\n⟨blockquote_close⟩`);
-      expect(pageQueries()).toHaveLength(2);
+      expect(pageQueries()).toHaveLength(3);
     });
 
     it('does not offer removing court when it names the case number’s own court', async () => {
@@ -5185,7 +5208,7 @@ describe('eurlex_get_cases derivative records of a case number with no primary r
       expect(notice).toBe(
         `No case law records matched the search criteria (case_number=C-990/12, celex_fragment=2012C*0990, court=CJEU, include_derivative=false). ${NONE_FILED} Broaden the search by trying a different case_number.`,
       );
-      expect(pageQueries()).toHaveLength(2);
+      expect(pageQueries()).toHaveLength(3);
     });
 
     it('does not offer removing the own court beside a filter that disables the fallback', async () => {
@@ -5234,7 +5257,7 @@ describe('eurlex_get_cases derivative records of a case number with no primary r
           `No case law records matched the search criteria (case_number=C-866/25, celex_fragment=2025C*0866, include_derivative=false). ${UNCHECKED} Broaden the search by trying a different case_number.`,
         );
         expect(read).toContain(`⟨blockquote_open⟩\n\n${notice}\n\n⟨blockquote_close⟩`);
-        expect(pageQueries()).toHaveLength(2);
+        expect(pageQueries()).toHaveLength(3);
       },
     );
 
@@ -5251,7 +5274,7 @@ describe('eurlex_get_cases derivative records of a case number with no primary r
           createMockContext({ errors: eurlex_get_cases.errors, signal: controller.signal }),
         ),
       ).rejects.toThrow('aborted');
-      expect(pageQueries()).toHaveLength(2);
+      expect(pageQueries()).toHaveLength(3);
     });
 
     it('fails with sparql_error when CELLAR rejects the re-query', async () => {
@@ -5275,6 +5298,544 @@ describe('eurlex_get_cases derivative records of a case number with no primary r
   });
 });
 
+// --- #219: joined-case resolution via cdm:case-law_joins_case_court + guarded title fallback ---
+
+describe('eurlex_get_cases joined-case resolution (#219)', () => {
+  beforeEach(() => {
+    mockQuery.mockReset();
+    mockMaxResults = 100;
+  });
+
+  const TYPE = 'http://publications.europa.eu/resource/authority/resource-type/';
+  const DERIVATIVE_TYPES = new Set(['INFO_JUDICIAL', 'ABSTRACT_JUR', 'SUM_JUR', 'CORRIGENDUM']);
+
+  interface JoinedStubRecord {
+    /** CELEX of the AG opinion linked via `cdm:case-law_has_conclusions_opinion_advocate-general`. */
+    agOpinionCelex?: string;
+    celex: string;
+    date: string;
+    ecli?: string;
+    /** Direct `cdm:case-law_joins_case_court` target IRIs (expanded). */
+    joinsCaseUris?: string[];
+    /** Target IRIs reachable via `cdm:case-law_joins_case_court` → `owl:sameAs` (CELLAR `case_court` nodes). */
+    joinsSameAsUris?: string[];
+    title?: string;
+    type: string;
+  }
+
+  const JOINED_RECORDS: readonly JoinedStubRecord[] = [
+    // Primary joined judgment + AG opinion for C-182/22 & C-189/22
+    {
+      celex: '62022CJ0182',
+      type: 'JUDG',
+      date: '2024-06-20',
+      ecli: 'ECLI:EU:C:2024:531',
+      title:
+        'Judgment of the Court (Third Chamber) of 20 June 2024. # JU and SO v Scalable Capital GmbH. # Request for a preliminary ruling from the Amtsgericht München. # Protection of personal data. # Joined Cases C-182/22 and C-189/22.',
+      joinsCaseUris: [
+        'http://publications.europa.eu/resource/case/celex%3A62022CJ0189',
+        'http://publications.europa.eu/resource/case/C-189%2F22',
+      ],
+      agOpinionCelex: '62022CC0182',
+    },
+    {
+      celex: '62022CC0182',
+      type: 'OPIN_AG',
+      date: '2023-10-26',
+      ecli: 'ECLI:EU:C:2023:820',
+      title:
+        'Opinion of Advocate General Collins delivered on 26 October 2023. # Joined Cases C-182/22 and C-189/22.',
+    },
+    {
+      celex: '62022CN0189',
+      type: 'INFO_JUDICIAL',
+      date: '2022-06-07',
+      title: 'Case C-189/22: Request for a preliminary ruling from the Amtsgericht München',
+    },
+    // Range-titled CJEU joined case (C-501/12 to C-506/12) where AG opinion lacks direct joins_case_court
+    {
+      celex: '62012CJ0501',
+      type: 'JUDG',
+      date: '2014-06-19',
+      ecli: 'ECLI:EU:C:2014:2005',
+      title:
+        'Judgment of the Court (Second Chamber) of 19 June 2014. # Thomas Specht and Others. # Joined Cases C-501/12 to C-506/12.',
+      joinsCaseUris: ['http://publications.europa.eu/resource/case/celex%3A62012CJ0503'],
+      agOpinionCelex: '62012CC0501',
+    },
+    {
+      celex: '62012CC0501',
+      type: 'OPIN_AG',
+      date: '2013-11-28',
+      ecli: 'ECLI:EU:C:2013:779',
+      title:
+        'Opinion of Advocate General Bot delivered on 28 November 2013. # Joined Cases C-501/12 to C-506/12.',
+    },
+    // Range-titled GC joined case (T-387/06 to T-390/06)
+    {
+      celex: '62006TJ0387',
+      type: 'JUDG',
+      date: '2010-09-09',
+      ecli: 'ECLI:EU:T:2010:377',
+      joinsCaseUris: ['http://publications.europa.eu/resource/case/celex%3A62006TJ0388'],
+    },
+    // CELLAR case_court node reached only via owl:sameAs (62024CO0072 for C-73/24)
+    {
+      celex: '62024CO0072',
+      type: 'ORDER',
+      date: '2024-05-15',
+      joinsSameAsUris: ['http://publications.europa.eu/resource/case/C-73%2F24'],
+    },
+    // Suffixed appeal URI shape (%20P) without an unsuffixed URI (62023CC0734 for C-735/23)
+    {
+      celex: '62023CC0734',
+      type: 'OPIN_AG',
+      date: '2025-02-01',
+      joinsCaseUris: ['http://publications.europa.eu/resource/case/C-735%2F23%20P'],
+    },
+    // Bare /resource/case/{CELEX} shape (62023CJ0696 for C-704/23)
+    {
+      celex: '62023CJ0696',
+      type: 'JUDG',
+      date: '2025-03-10',
+      joinsCaseUris: ['http://publications.europa.eu/resource/case/62023CJ0704'],
+    },
+    // Civil Service Tribunal joined case (F-45/08 -> 62007FJ0099)
+    {
+      celex: '62007FJ0099',
+      type: 'JUDG',
+      date: '2009-09-29',
+      joinsCaseUris: ['http://publications.europa.eu/resource/case/celex%3A62008FJ0045'],
+    },
+    // Pre-1989 joined case (12/60 -> 61960CJ0009)
+    {
+      celex: '61960CJ0009',
+      type: 'JUDG',
+      date: '1961-07-14',
+      joinsCaseUris: ['http://publications.europa.eu/resource/case/celex%3A61960CJ0012'],
+    },
+    // Older joined case lacking cdm:case-law_joins_case_court (T-320/01 -> 62001TJ0124)
+    {
+      celex: '62001TJ0124',
+      type: 'JUDG',
+      date: '2003-06-04',
+      ecli: 'ECLI:EU:T:2003:155',
+      title:
+        'Judgment of the Court of First Instance (single Judge) of 4 June 2003. # Pietro Del Vaglio v Commission of the European Communities. # Officials - Weighting - Pension. # Joined cases T-124/01 and T-320/01.',
+    },
+    // Cross-court appeal mentioning Joined Cases T-124/01 and T-320/01 in its title (must NOT match T-320/01!)
+    {
+      celex: '62003CO0352',
+      type: 'ORDER',
+      date: '2004-06-10',
+      title:
+        'Order of the Court of 10 June 2004 in Case C-352/03 P: Appeal against the judgment in Joined Cases T-124/01 and T-320/01.',
+    },
+    // Truly pending case with only a lodging notice (C-866/25)
+    {
+      celex: '62025CN0866',
+      type: 'INFO_JUDICIAL',
+      date: '2025-12-31',
+      title:
+        'Case C-866/25, Einlagensicherung: Request for a preliminary ruling from the Oberster Gerichtshof (Austria) lodged on 31 December 2025',
+    },
+  ];
+  const RECORD_BY_CELEX = new Map(JOINED_RECORDS.map((r) => [r.celex, r]));
+
+  const isPageQuery = (sparql: string) => sparql.includes('GROUP BY ?celexNumber');
+  const isTitleFallbackQuery = (sparql: string) =>
+    isPageQuery(sparql) && sparql.includes('?joinedTitle bif:contains');
+  const admitsNotices = (sparql: string) => /\[[A-Z]*ABN\]/.test(sparql);
+  const pageQueries = () =>
+    mockQuery.mock.calls.map((call) => call[0] as string).filter(isPageQuery);
+
+  /** Expand `VALUES ?joinedCase { ... }` IRIs using declared PREFIXes. */
+  function joinedCaseIris(sparql: string): string[] {
+    const prefixes = new Map(
+      [...sparql.matchAll(/PREFIX (\w+): <([^>]*)>/g)].map(([, name, iri]) => [name, iri]),
+    );
+    const block = /VALUES \?joinedCase \{([^}]*)\}/.exec(sparql)?.[1];
+    if (!block) return [];
+    return block
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((term) => {
+        if (term.startsWith('<') && term.endsWith('>')) return term.slice(1, -1);
+        const colon = term.indexOf(':');
+        const prefix = term.slice(0, colon);
+        const local = term.slice(colon + 1);
+        const base = prefixes.get(prefix);
+        if (!base) throw new Error(`Undeclared prefix "${prefix}" in ${term}`);
+        return `${base}${local}`;
+      });
+  }
+
+  /**
+   * Simulate CELLAR evaluation over {@link JOINED_RECORDS}: direct CELEX arm,
+   * `cdm:case-law_joins_case_court` (+ optional `owl:sameAs`), 1-hop AG opinion,
+   * guarded English-title fallback, plus outer `court`, `case_type`, derivative
+   * exclusion, date bounds, and LIMIT/OFFSET.
+   */
+  function evaluateJoinedPage(sparql: string): Binding[] {
+    const typeTriple = /\?work cdm:work_has_resource-type <[^>]*\/([A-Z_]+)> \./.exec(sparql)?.[1];
+    const typeValues = /VALUES \?selectedCaseType \{([^}]*)\}/.exec(sparql)?.[1];
+    const requiredTypes = typeTriple
+      ? [typeTriple]
+      : typeValues
+        ? [...typeValues.matchAll(/\/([A-Z_]+)>/g)].map((m) => m[1])
+        : undefined;
+    const excludesDerivative = sparql.includes('FILTER NOT EXISTS');
+    const courtLetter = /FILTER\(SUBSTR\(STR\(\?celexNumber\), 6, 1\) = "([CTF])"\)/.exec(
+      sparql,
+    )?.[1];
+    const from = /FILTER\(\?date >= "([^"]+)"/.exec(sparql)?.[1];
+    const to = /FILTER\(\?date <= "([^"]+)"/.exec(sparql)?.[1];
+    const [, limit = '0', offset = '0'] = /LIMIT (\d+) OFFSET (\d+)/.exec(sparql) ?? [];
+
+    let matched: JoinedStubRecord[];
+    if (isTitleFallbackQuery(sparql)) {
+      const fts = /\?joinedTitle bif:contains "([^"]+)"/.exec(sparql)?.[1] ?? '';
+      const phrases = [...fts.matchAll(/'([^']+)'/g)].map((m) => m[1] ?? '');
+      const hasJoinedGuard = sparql.includes('CONTAINS(LCASE(STR(?joinedTitle)), "joined case")');
+      const regexMatch = /FILTER\(REGEX\(STR\(\?joinedTitle\), "([^"]+)", "i"\)\)/.exec(
+        sparql,
+      )?.[1];
+      const confirmRe = regexMatch ? new RegExp(regexMatch.replace(/\\\\/g, '\\'), 'i') : undefined;
+      matched = JOINED_RECORDS.filter((r) => {
+        if (!r.title) return false;
+        const normalizedTokens = r.title
+          .toLowerCase()
+          .replace(/[^\p{L}\p{N}]+/gu, ' ')
+          .trim();
+        const ftsHit = phrases.every((phrase) =>
+          normalizedTokens.includes(phrase.toLowerCase().trim()),
+        );
+        if (!ftsHit) return false;
+        if (hasJoinedGuard && !r.title.toLowerCase().includes('joined case')) return false;
+        if (confirmRe && !confirmRe.test(r.title)) return false;
+        return true;
+      });
+    } else {
+      const joinedIris = new Set(joinedCaseIris(sparql));
+      const followsSameAs = sparql.includes('owl:sameAs');
+      const followsAg = sparql.includes('cdm:case-law_has_conclusions_opinion_advocate-general');
+      const directMatches = new Set<string>();
+      const joinedRulings = new Set<string>();
+      for (const r of JOINED_RECORDS) {
+        if (reaches(sparql, r.celex)) directMatches.add(r.celex);
+        const directHit = r.joinsCaseUris?.some((u) => joinedIris.has(u)) ?? false;
+        const sameAsHit =
+          followsSameAs && (r.joinsSameAsUris?.some((u) => joinedIris.has(u)) ?? false);
+        if (directHit || sameAsHit) joinedRulings.add(r.celex);
+      }
+      const agMatches = new Set<string>();
+      if (followsAg) {
+        for (const rulingCelex of joinedRulings) {
+          const ag = RECORD_BY_CELEX.get(rulingCelex)?.agOpinionCelex;
+          if (ag) agMatches.add(ag);
+        }
+      }
+      matched = JOINED_RECORDS.filter(
+        (r) => directMatches.has(r.celex) || joinedRulings.has(r.celex) || agMatches.has(r.celex),
+      );
+    }
+
+    return matched
+      .filter(
+        (r) =>
+          (!courtLetter || r.celex[5] === courtLetter) &&
+          (!requiredTypes || requiredTypes.includes(r.type)) &&
+          !(excludesDerivative && DERIVATIVE_TYPES.has(r.type)) &&
+          (!from || r.date >= from) &&
+          (!to || r.date <= to),
+      )
+      .sort((a, b) => (a.date === b.date ? (a.celex < b.celex ? -1 : 1) : a.date < b.date ? 1 : -1))
+      .slice(Number(offset), Number(offset) + Number(limit))
+      .map((r) => makeCaseBinding(r.celex, { date: r.date }));
+  }
+
+  function serveJoined(overrides?: {
+    titleFallback?: () => Promise<Binding[]>;
+    derivative?: () => Promise<Binding[]>;
+  }) {
+    mockQuery.mockImplementation(async (sparql: string) => {
+      if (isResolutionQuery(sparql)) {
+        return requestedCelex(sparql).flatMap((celex) => {
+          const record = RECORD_BY_CELEX.get(celex);
+          return record
+            ? [
+                makeCaseBinding(celex, {
+                  date: record.date,
+                  types: `${TYPE}${record.type}`,
+                  ...(record.ecli ? { ecli: record.ecli } : {}),
+                  ...(record.title ? { title: record.title } : {}),
+                }),
+              ]
+            : [];
+        });
+      }
+      if (isCaseLawFactsQuery(sparql)) return [];
+      if (isTitleFallbackQuery(sparql)) {
+        return overrides?.titleFallback ? overrides.titleFallback() : evaluateJoinedPage(sparql);
+      }
+      if (isPageQuery(sparql)) {
+        return overrides?.derivative && admitsNotices(sparql)
+          ? overrides.derivative()
+          : evaluateJoinedPage(sparql);
+      }
+      return [];
+    });
+  }
+
+  it('characterization: pending case C-866/25 falls back to its derivative notice with DERIVATIVE_PAGE_NOTICE', async () => {
+    serveJoined();
+
+    const result = await runToolContract(eurlex_get_cases, { case_number: 'C-866/25' });
+    expect(result.isError).toBeFalsy();
+    const structured = eurlex_get_cases.output.parse(result.structuredContent);
+    expect(structured.cases.map((c) => c.celex_number)).toEqual(['62025CN0866']);
+    expect(structured.query_echo.include_derivative).toBe(true);
+    expect((result.structuredContent as { notice?: string }).notice).toContain(
+      'CELLAR holds no judgment, order, or AG opinion under the case number',
+    );
+  });
+
+  it('resolves secondary joined case C-189/22 to both 62022CJ0182 and 62022CC0182 without derivative fallback, on both surfaces', async () => {
+    serveJoined();
+
+    const result = await runToolContract(eurlex_get_cases, { case_number: 'C-189/22' });
+    expect(result.isError).toBeFalsy();
+    const structured = eurlex_get_cases.output.parse(result.structuredContent);
+    expect(structured.cases.map((c) => [c.celex_number, c.resource_type])).toEqual([
+      ['62022CJ0182', 'Judgment'],
+      ['62022CC0182', 'AG Opinion'],
+    ]);
+    expect(structured.query_echo.include_derivative).toBe(false);
+    expect((result.structuredContent as { notice?: string }).notice).toBeUndefined();
+    expect(pageQueries()).toHaveLength(1);
+    const md = readCommonMark(contentText(result));
+    expect(md).toContain('62022CJ0182');
+    expect(md).toContain('62022CC0182');
+    expect(md).not.toContain('62022CN0189');
+  });
+
+  it.each([
+    ['range-titled CJEU case C-503/12', 'C-503/12', ['62012CJ0501', '62012CC0501']],
+    ['range-titled GC case T-388/06', 'T-388/06', ['62006TJ0387']],
+    ['owl:sameAs CELLAR case_court node C-73/24', 'C-73/24', ['62024CO0072']],
+    ['suffixed %20P case C-735/23', 'C-735/23', ['62023CC0734']],
+    ['bare /resource/case/{CELEX} C-704/23', 'C-704/23', ['62023CJ0696']],
+    ['Civil Service Tribunal joined case F-45/08', 'F-45/08', ['62007FJ0099']],
+    ['pre-1989 joined case 12/60', '12/60', ['61960CJ0009']],
+  ])('resolves %s in one primary query', async (_label, caseNumber, expectedCelex) => {
+    serveJoined();
+
+    const result = await runToolContract(eurlex_get_cases, { case_number: caseNumber });
+    expect(result.isError).toBeFalsy();
+    const structured = eurlex_get_cases.output.parse(result.structuredContent);
+    expect(structured.cases.map((c) => c.celex_number)).toEqual(expectedCelex);
+    expect(structured.query_echo.include_derivative).toBe(false);
+    expect(pageQueries()).toHaveLength(1);
+  });
+
+  it('respects case_type, court, date bounds, and include_derivative on joined cases', async () => {
+    serveJoined();
+
+    const judgmentOnly = eurlex_get_cases.output.parse(
+      (await runToolContract(eurlex_get_cases, { case_number: 'C-189/22', case_type: 'judgment' }))
+        .structuredContent,
+    );
+    expect(judgmentOnly.cases.map((c) => c.celex_number)).toEqual(['62022CJ0182']);
+
+    const agOnly = eurlex_get_cases.output.parse(
+      (
+        await runToolContract(eurlex_get_cases, {
+          case_number: 'C-189/22',
+          case_type: 'ag_opinion',
+        })
+      ).structuredContent,
+    );
+    expect(agOnly.cases.map((c) => c.celex_number)).toEqual(['62022CC0182']);
+
+    const wrongCourt = eurlex_get_cases.output.parse(
+      (await runToolContract(eurlex_get_cases, { case_number: 'C-189/22', court: 'GC' }))
+        .structuredContent,
+    );
+    expect(wrongCourt.cases).toEqual([]);
+
+    const dateBounded = eurlex_get_cases.output.parse(
+      (
+        await runToolContract(eurlex_get_cases, {
+          case_number: 'C-189/22',
+          date_from: '2024-01-01',
+        })
+      ).structuredContent,
+    );
+    expect(dateBounded.cases.map((c) => c.celex_number)).toEqual(['62022CJ0182']);
+
+    const withDerivative = eurlex_get_cases.output.parse(
+      (
+        await runToolContract(eurlex_get_cases, {
+          case_number: 'C-189/22',
+          include_derivative: true,
+        })
+      ).structuredContent,
+    );
+    expect(withDerivative.cases.map((c) => c.celex_number)).toEqual([
+      '62022CJ0182',
+      '62022CC0182',
+      '62022CN0189',
+    ]);
+  });
+
+  it('resolves older joined case T-320/01 lacking joins_case_court via guarded English-title fallback and excludes cross-court appeals', async () => {
+    serveJoined();
+
+    const result = await runToolContract(eurlex_get_cases, { case_number: 'T-320/01' });
+    expect(result.isError).toBeFalsy();
+    const structured = eurlex_get_cases.output.parse(result.structuredContent);
+    expect(structured.cases.map((c) => c.celex_number)).toEqual(['62001TJ0124']);
+    expect(structured.query_echo.include_derivative).toBe(false);
+    expect((result.structuredContent as { notice?: string }).notice).toBeUndefined();
+    // Primary page query missed, guarded title fallback hit, derivative recheck skipped.
+    const queries = pageQueries();
+    expect(queries).toHaveLength(2);
+    expect(isTitleFallbackQuery(queries[1] ?? '')).toBe(true);
+    expect(queries.some(admitsNotices)).toBe(false);
+    const md = readCommonMark(contentText(result));
+    expect(md).toContain('62001TJ0124');
+    expect(md).not.toContain('62003CO0352');
+  });
+
+  it('degrades gracefully to derivative fallback if guarded title fallback hits ServiceUnavailable, and rethrows AbortError or sparql_error', async () => {
+    serveJoined({
+      titleFallback: async () => {
+        throw serviceUnavailable('CELLAR SPARQL query timed out', {
+          reason: 'sparql_timeout',
+          retryable: true,
+        });
+      },
+    });
+    const degraded = await runToolContract(eurlex_get_cases, { case_number: 'C-866/25' });
+    expect(degraded.isError).toBeFalsy();
+    expect(
+      eurlex_get_cases.output.parse(degraded.structuredContent).cases.map((c) => c.celex_number),
+    ).toEqual(['62025CN0866']);
+
+    // Caller cancellation must propagate immediately without running derivative fallback.
+    mockQuery.mockReset();
+    const controller = new AbortController();
+    serveJoined({
+      titleFallback: async () => {
+        controller.abort();
+        throw serviceUnavailable('CELLAR SPARQL request aborted', { reason: 'sparql_timeout' });
+      },
+    });
+    await expect(
+      eurlex_get_cases.handler(
+        eurlex_get_cases.input.parse({ case_number: 'C-866/25' }),
+        createMockContext({ errors: eurlex_get_cases.errors, signal: controller.signal }),
+      ),
+    ).rejects.toThrow('aborted');
+    expect(pageQueries()).toHaveLength(2);
+
+    // Non-transient sparql_error must propagate immediately.
+    mockQuery.mockReset();
+    serveJoined({
+      titleFallback: async () => {
+        throw validationError('CELLAR SPARQL error: Virtuoso 37000 Error SQ156', {
+          reason: 'sparql_error',
+          retryable: false,
+        });
+      },
+    });
+    const failed = await runToolContract(eurlex_get_cases, { case_number: 'C-866/25' });
+    expect(failed.isError).toBe(true);
+    expect(
+      (failed.structuredContent as { error?: { data?: { reason?: string } } }).error?.data?.reason,
+    ).toBe('sparql_error');
+    expect(pageQueries()).toHaveLength(2);
+  });
+
+  it('emits only SPARQL-safe IRIs and stays within CELLAR’s 8,192-byte limit even combined with all 185 subjects and all filters', async () => {
+    const SUBJECT_MATTER =
+      'http://publications.europa.eu/resource/authority/case-law-subject-matter/';
+    const concepts = Array.from(
+      { length: 185 },
+      (_, i) => `${SUBJECT_MATTER}S${String(i).padStart(8, '0')}`,
+    );
+    mockQuery.mockImplementation(async (sparql: string) => {
+      if (sparql.includes('skos:inScheme')) {
+        return concepts.map((concept, i) => ({
+          concept: { type: 'uri', value: concept },
+          label: { type: 'literal', value: `Subject ${i}` },
+        }));
+      }
+      return [];
+    });
+
+    await runToolContract(eurlex_get_cases, {
+      case_number: 'C-189/22',
+      court: 'CJEU',
+      case_type: 'ag_opinion',
+      member_state: 'DEU',
+      procedure_type: 'preliminary_ruling',
+      outcome: 'successful',
+      subject: 'e',
+      date_from: '2022-01-01',
+      date_to: '2025-12-31',
+      limit: 100,
+    });
+
+    const page = pageQueries()[0] ?? '';
+    const iris = joinedCaseIris(page);
+    expect(iris.length).toBeGreaterThan(0);
+    for (const iri of iris) expect(isSafeSparqlIri(iri), iri).toBe(true);
+    expect(sparqlRequestBytes(page)).toBeLessThanOrEqual(CELLAR_REQUEST_LIMIT_BYTES);
+  });
+
+  it('does not emit a dead-end next_offset when guarded title fallback overflows limit, advising a higher limit instead', async () => {
+    serveJoined({
+      titleFallback: async () => [
+        makeCaseBinding('62001TJ0124', { date: '2003-06-04' }),
+        makeCaseBinding('62001TJ0124', { date: '2003-06-04' }),
+      ],
+    });
+
+    const result = await runToolContract(eurlex_get_cases, {
+      case_number: 'T-320/01',
+      limit: 1,
+    });
+    expect(result.isError).toBeFalsy();
+    const structured = eurlex_get_cases.output.parse(result.structuredContent);
+    expect(structured.cases).toHaveLength(1);
+    expect(structured.has_more).toBe(false);
+    expect(structured).not.toHaveProperty('next_offset');
+    const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+    expect(notice).toContain('limit');
+    expect(notice).not.toContain('offset=1');
+  });
+
+  it('discloses an unchecked guarded title fallback on an otherwise empty page', async () => {
+    serveJoined({
+      titleFallback: async () => {
+        throw serviceUnavailable('CELLAR SPARQL query timed out', {
+          reason: 'sparql_timeout',
+          retryable: true,
+        });
+      },
+      derivative: async () => [],
+    });
+
+    const result = await runToolContract(eurlex_get_cases, { case_number: 'T-320/01' });
+    expect(result.isError).toBeFalsy();
+    const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+    expect(notice).toContain('CELLAR did not answer the joined-case title check');
+    expect(notice).toContain('No derivative record');
+  });
+});
+
 // --- CELLAR refuses a SPARQL POST body over 8,192 bytes with HTTP 403 ---
 
 describe('eurlex_get_cases request size', () => {
@@ -5287,7 +5848,7 @@ describe('eurlex_get_cases request size', () => {
   const SUBJECT_MATTER =
     'http://publications.europa.eu/resource/authority/case-law-subject-matter/';
 
-  /** The form-encoded POST body the real CELLAR service sends for `sparql`, in bytes. */
+  /** The raw UTF-8 `application/sparql-query` POST body the real CELLAR service sends for `sparql`, in bytes. */
   async function wireBytes(sparql: string): Promise<number> {
     const actual = await vi.importActual<
       typeof import('@/services/cellar-sparql/cellar-sparql-service.js')
@@ -5417,8 +5978,8 @@ describe('keyword requests within CELLAR’s 8,192-byte request limit (#208)', (
       resolutionRows: cellar.rows.flatMap(caseRowAsWorkRows),
     });
 
-  it('splits a 27-character whole-CELEX family lookup in two and matches a sibling only the second carried', async () => {
-    const keyword = '62023CO0097R(01)(02)';
+  it('splits a 42-character whole-CELEX family lookup in two and matches a sibling only the second carried (#208, #214)', async () => {
+    const keyword = `62023CO0097${'0'.repeat(31)}`;
     const sibling = `${keyword}(20)_EXT`;
     const { result, bodies, queries } = await onTheWire(
       { keyword },
@@ -5426,7 +5987,9 @@ describe('keyword requests within CELLAR’s 8,192-byte request limit (#208)', (
     );
 
     expect(result.isError).toBeFalsy();
-    for (const body of bodies) expect(body.length).toBeLessThanOrEqual(8192);
+    for (const body of bodies) {
+      expect(Buffer.byteLength(body, 'utf8')).toBeLessThanOrEqual(8192);
+    }
     const family = queries.filter((q) => q.includes('VALUES ?kwCelex') && !q.includes('GROUP BY'));
     expect(family).toHaveLength(2);
     expect(family[1]).toContain(`"${sibling}"^^xsd:string`);
@@ -5451,7 +6014,9 @@ describe('keyword requests within CELLAR’s 8,192-byte request limit (#208)', (
     );
 
     expect(result.isError).toBeFalsy();
-    for (const body of bodies) expect(body.length).toBeLessThanOrEqual(8192);
+    for (const body of bodies) {
+      expect(Buffer.byteLength(body, 'utf8')).toBeLessThanOrEqual(8192);
+    }
     const headLookup = 'SELECT DISTINCT (STRBEFORE(STR(?kwCelex), "J0131") AS ?kwHead)';
     expect(queries.filter((q) => q.includes(headLookup)).length).toBeGreaterThan(1);
     expect(queries.filter((q) => q.includes('SELECT DISTINCT ?kwCelex'))).toEqual([]);
