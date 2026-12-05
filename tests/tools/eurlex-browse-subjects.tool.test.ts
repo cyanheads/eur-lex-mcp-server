@@ -1201,7 +1201,7 @@ describe('eurlex_browse_subjects input aliases (#194)', () => {
 
   it('serves query as keyword: the same query, page, and content[]', async () => {
     const viaKeyword = await callTool({ keyword: 'data protection', language: 'fr' });
-    const keywordQuery = sentQuery();
+    const keywordQueries = mockQuery.mock.calls.map(([q]) => q as string);
     mockQuery.mockClear();
 
     const viaQuery = await callTool({ query: 'data protection', language: 'fr' });
@@ -1213,9 +1213,9 @@ describe('eurlex_browse_subjects input aliases (#194)', () => {
     });
     expect(viaQuery.structuredContent).toStrictEqual(viaKeyword.structuredContent);
     expect(viaQuery.content).toStrictEqual(viaKeyword.content);
-    expect(mockQuery).toHaveBeenCalledTimes(1);
-    expect(sentQuery()).toBe(keywordQuery);
-    expect(keywordQuery).toContain('"data protection"');
+    expect(mockQuery).toHaveBeenCalledTimes(2);
+    expect(mockQuery.mock.calls.map(([q]) => q as string)).toStrictEqual(keywordQueries);
+    expect(keywordQueries[0]).toContain('"data protection"');
   });
 
   it('rejects query sent beside keyword with the alias hint, before any CELLAR request', async () => {
@@ -1276,5 +1276,385 @@ describe('eurlex_browse_subjects CELLAR failures', () => {
     expect(hint).toBe(eurlex_browse_subjects.errors?.find((e) => e.reason === reason)?.recovery);
     const text = result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
     expect(text).toContain(hint);
+  });
+
+  it('does not advise lengthening an exact label on sparql_timeout (#218)', () => {
+    const recovery = eurlex_browse_subjects.errors?.find(
+      (e) => e.reason === 'sparql_timeout',
+    )?.recovery;
+    expect(recovery).toBeDefined();
+    expect(recovery).not.toMatch(/longer|more specific/i);
+    expect(recovery).toContain('keyword');
+    expect(recovery).toContain('eurlex_query_sparql');
+  });
+
+  it('states the raw UTF-8 byte ceiling (~615 ASCII chars) in request_too_large when (#214)', () => {
+    const when = eurlex_browse_subjects.errors?.find((e) => e.reason === 'request_too_large')?.when;
+    expect(when).toBeDefined();
+    expect(when).toContain('8,192 bytes');
+    expect(when).toContain('UTF-8');
+    expect(when).toContain('615');
+    expect(when).toContain('2–4');
+    expect(when).not.toContain('550');
+  });
+});
+
+// --- #218: concurrent bif:contains fast-path fallback on substring sparql_timeout ---
+
+describe('eurlex_browse_subjects bif:contains fallback (#218)', () => {
+  const isBifQuery = (sparql: string) => sparql.includes('bif:contains');
+
+  beforeEach(() => {
+    mockQuery.mockReset();
+    mockMaxResults = 100;
+  });
+
+  it('characterizes single-query behavior at non-zero offset (never launches bif:contains)', async () => {
+    mockQuery.mockResolvedValue([
+      makeConceptBinding({
+        uri: 'http://eurovoc.europa.eu/3030',
+        label: 'artificial intelligence',
+      }),
+    ]);
+
+    const result = await runToolContract(eurlex_browse_subjects, {
+      keyword: 'artificial intelligence',
+      offset: 20,
+      limit: 5,
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockQuery).toHaveBeenCalledTimes(1);
+    expect(isBifQuery(sentQuery())).toBe(false);
+  });
+
+  it('characterizes single-query behavior for punctuation-only keywords with empty keywordTitlePhrase', async () => {
+    mockQuery.mockResolvedValue([]);
+
+    const result = await runToolContract(eurlex_browse_subjects, { keyword: '---' });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockQuery).toHaveBeenCalledTimes(1);
+    expect(isBifQuery(sentQuery())).toBe(false);
+  });
+
+  it('runs a tiered bif:contains query concurrently beside the substring query at offset 0', async () => {
+    mockQuery.mockResolvedValue([
+      makeConceptBinding({
+        uri: 'http://eurovoc.europa.eu/3030',
+        label: 'artificial intelligence',
+      }),
+    ]);
+
+    await runToolContract(eurlex_browse_subjects, {
+      keyword: 'Artificial Intelligence',
+      language: 'de',
+      limit: 3,
+    });
+
+    expect(mockQuery).toHaveBeenCalledTimes(2);
+    const [substringSparql, bifSparql] = mockQuery.mock.calls.map(([q]) => q as string);
+    expect(isBifQuery(substringSparql ?? '')).toBe(false);
+    expect(isBifQuery(bifSparql ?? '')).toBe(true);
+    expect(bifSparql).toContain('VALUES ?labelProp { skos:prefLabel skos:altLabel }');
+    expect(bifSparql).toContain(`?hit bif:contains "'artificial intelligence'" .`);
+    expect(bifSparql).toContain('STRSTARTS(STR(?concept), "http://eurovoc.europa.eu/")');
+    expect(bifSparql).toContain('FILTER(LANG(?hit) = "de")');
+    expect(bifSparql).toContain('FILTER(CONTAINS(LCASE(STR(?hit)), "artificial intelligence"))');
+    expect(bifSparql).toContain('OPTIONAL { ?concept skos:notation ?codeValue . }');
+    expect(bifSparql).toContain('?concept skos:broader ?broader .');
+    expect(bifSparql).toContain('?concept skos:altLabel ?altValue .');
+    expect(bifSparql).toContain('GROUP BY ?concept ?label ORDER BY ?tier ?label ?concept LIMIT 3');
+    expect(bifSparql).not.toContain('OFFSET');
+  });
+
+  it('sanitizes hostile characters through keywordTitlePhrase and escapeSparqlLiteral in bif:contains', async () => {
+    mockQuery.mockResolvedValue([]);
+    const keyword = `a"b\\'c\n*d`;
+
+    await runToolContract(eurlex_browse_subjects, { keyword });
+
+    expect(mockQuery).toHaveBeenCalledTimes(2);
+    const bifSparql = mockQuery.mock.calls[1]?.[0] as string;
+    expect(bifSparql).toContain(`?hit bif:contains "'a b c d'" .`);
+    expect(bifSparql).toContain(
+      `FILTER(CONTAINS(LCASE(STR(?hit)), "${escapeSparqlLiteral(keyword.toLowerCase())}"))`,
+    );
+  });
+
+  it('returns substring rows when substring succeeds, ignoring bif:contains failure and aborting its signal', async () => {
+    let bifSignal: AbortSignal | undefined;
+    mockQuery.mockImplementation((sparql: string, ctx: { signal: AbortSignal }) => {
+      if (isBifQuery(sparql)) {
+        bifSignal = ctx.signal;
+        return new Promise((_resolve, reject) => {
+          ctx.signal.addEventListener('abort', () =>
+            reject(new DOMException('Aborted', 'AbortError')),
+          );
+        });
+      }
+      return Promise.resolve([
+        makeConceptBinding({
+          uri: 'http://eurovoc.europa.eu/2830',
+          label: 'data protection',
+          code: '2830',
+        }),
+      ]);
+    });
+
+    const result = await runToolContract(eurlex_browse_subjects, { keyword: 'data', limit: 5 });
+
+    expect(result.isError).toBeFalsy();
+    expect(bifSignal?.aborted).toBe(true);
+    const structured = result.structuredContent as Record<string, unknown>;
+    expect(structured).toMatchObject({
+      total: 1,
+      has_more: false,
+      concepts: [{ concept_uri: 'http://eurovoc.europa.eu/2830', pref_label: 'data protection' }],
+    });
+    expect(structured).not.toHaveProperty('notice');
+  });
+
+  it('falls back to non-empty bif:contains rows on substring sparql_timeout at offset 0 with a notice on both surfaces', async () => {
+    mockQuery.mockImplementation(async (sparql: string) => {
+      if (isBifQuery(sparql)) {
+        return [
+          makeConceptBinding({
+            uri: 'http://eurovoc.europa.eu/3635',
+            label: "producer's liability",
+            code: '3635',
+            broaderLabel: 'liability',
+            matchedLabel: 'product liability',
+            matchedTier: 1,
+            tier: 1,
+          }),
+        ];
+      }
+      throw serviceUnavailable('CELLAR SPARQL request exceeded the 55000 ms client timeout', {
+        reason: 'sparql_timeout',
+        retryable: true,
+      });
+    });
+
+    const result = await runToolContract(eurlex_browse_subjects, {
+      keyword: 'product liability',
+      limit: 3,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as Record<string, unknown>;
+    expect(structured).toMatchObject({
+      total: 1,
+      offset: 0,
+      has_more: false,
+      concepts: [
+        {
+          concept_uri: 'http://eurovoc.europa.eu/3635',
+          pref_label: "producer's liability",
+          concept_code: '3635',
+          broader_label: 'liability',
+          matched_label: 'product liability',
+        },
+      ],
+    });
+    expect(structured).not.toHaveProperty('next_offset');
+    expect(structured).not.toHaveProperty('truncated');
+    const notice = structured.notice as string;
+    expect(notice).toMatch(/timed out/i);
+    expect(notice).toMatch(/full-word|exact-phrase|partial/i);
+    const text = contentText(result);
+    expect(text).toContain("producer's liability");
+    expect(text).toContain('**Matched via:** product liability');
+    expect(text).toContain(`> ${notice}`);
+    expect(text).not.toContain('**Next offset:**');
+    expect(readCommonMark(text)).toContain(`⟨blockquote_open⟩\n\n${notice}\n\n⟨blockquote_close⟩`);
+  });
+
+  it('keeps bif:contains alive when substring fails fast with SP031 sparql_timeout', async () => {
+    let bifSignal: AbortSignal | undefined;
+    const bifDeferred = Promise.withResolvers<ReturnType<typeof makeConceptBinding>[]>();
+    mockQuery.mockImplementation((sparql: string, ctx: { signal: AbortSignal }) => {
+      if (isBifQuery(sparql)) {
+        bifSignal = ctx.signal;
+        return bifDeferred.promise;
+      }
+      return Promise.reject(
+        serviceUnavailable('CELLAR SPARQL query timed out on Virtuoso', {
+          reason: 'sparql_timeout',
+          retryable: false,
+        }),
+      );
+    });
+
+    const pending = runToolContract(eurlex_browse_subjects, {
+      keyword: 'artificial intelligence',
+      limit: 3,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(bifSignal?.aborted).toBe(false);
+    bifDeferred.resolve([
+      makeConceptBinding({
+        uri: 'http://eurovoc.europa.eu/3030',
+        label: 'artificial intelligence',
+        code: '3030',
+        tier: 1,
+      }),
+    ]);
+
+    const result = await pending;
+    expect(result.isError).toBeFalsy();
+    expect(bifSignal?.aborted).toBe(false);
+    expect(result.structuredContent).toMatchObject({
+      total: 1,
+      concepts: [{ concept_uri: 'http://eurovoc.europa.eu/3030' }],
+    });
+  });
+
+  it('discloses both limit_clamp and the fallback notice when limit exceeds 50', async () => {
+    mockQuery.mockImplementation(async (sparql: string) => {
+      if (isBifQuery(sparql)) {
+        return [
+          makeConceptBinding({
+            uri: 'http://eurovoc.europa.eu/3030',
+            label: 'artificial intelligence',
+            tier: 1,
+          }),
+        ];
+      }
+      throw serviceUnavailable('CELLAR SPARQL request exceeded the 55000 ms client timeout', {
+        reason: 'sparql_timeout',
+        retryable: true,
+      });
+    });
+
+    const result = await runToolContract(eurlex_browse_subjects, {
+      keyword: 'artificial intelligence',
+      limit: 80,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as Record<string, unknown>;
+    expect(structured).toMatchObject({
+      total: 1,
+      has_more: false,
+      limit_clamp: { requested: 80, applied: 50 },
+    });
+    expect(typeof structured.notice).toBe('string');
+    const text = contentText(result);
+    expect(text).toContain('**Limit clamped:** 80 → 50 (per-call maximum)');
+    expect(text).toContain(`> ${structured.notice as string}`);
+  });
+
+  it('re-throws substring sparql_timeout when bif:contains returns zero rows (never returns empty success)', async () => {
+    mockQuery.mockImplementation(async (sparql: string) => {
+      if (isBifQuery(sparql)) return [];
+      throw serviceUnavailable('CELLAR SPARQL request exceeded the 55000 ms client timeout', {
+        reason: 'sparql_timeout',
+        retryable: true,
+      });
+    });
+
+    const result = await runToolContract(eurlex_browse_subjects, {
+      keyword: 'nonexistent',
+      limit: 5,
+    });
+
+    expect(result.isError).toBe(true);
+    expect(
+      (result.structuredContent as { error: { data: { reason: string } } }).error.data.reason,
+    ).toBe('sparql_timeout');
+  });
+
+  it('re-throws substring sparql_timeout when bif:contains also rejects', async () => {
+    mockQuery.mockImplementation(async (sparql: string) => {
+      if (isBifQuery(sparql)) {
+        throw validationError('CELLAR accepts a SPARQL request of at most 8,192 bytes', {
+          reason: 'request_too_large',
+          retryable: false,
+        });
+      }
+      throw serviceUnavailable('CELLAR SPARQL request exceeded the 55000 ms client timeout', {
+        reason: 'sparql_timeout',
+        retryable: true,
+      });
+    });
+
+    const result = await runToolContract(eurlex_browse_subjects, { keyword: 'privacy' });
+
+    expect(result.isError).toBe(true);
+    expect(
+      (result.structuredContent as { error: { data: { reason: string } } }).error.data.reason,
+    ).toBe('sparql_timeout');
+  });
+
+  it.each([
+    [
+      'sparql_error',
+      () =>
+        validationError('CELLAR SPARQL error: Virtuoso 37000 Error SQ156', {
+          reason: 'sparql_error',
+          retryable: false,
+        }),
+    ],
+    [
+      'request_too_large',
+      () =>
+        validationError('CELLAR accepts a SPARQL request of at most 8,192 bytes', {
+          reason: 'request_too_large',
+          retryable: false,
+        }),
+    ],
+    ['http_503', () => serviceUnavailable('CELLAR SPARQL HTTP 503', { status: 503 })],
+  ])(
+    'propagates non-timeout substring failure (%s) even when bif:contains succeeds, and aborts bif signal',
+    async (_label, makeError) => {
+      let bifSignal: AbortSignal | undefined;
+      mockQuery.mockImplementation(async (sparql: string, ctx: { signal: AbortSignal }) => {
+        if (isBifQuery(sparql)) {
+          bifSignal = ctx.signal;
+          return [
+            makeConceptBinding({
+              uri: 'http://eurovoc.europa.eu/3030',
+              label: 'artificial intelligence',
+            }),
+          ];
+        }
+        throw makeError();
+      });
+
+      const result = await runToolContract(eurlex_browse_subjects, {
+        keyword: 'artificial intelligence',
+      });
+
+      expect(result.isError).toBe(true);
+      expect(bifSignal?.aborted).toBe(true);
+    },
+  );
+
+  it('propagates caller cancellation (ctx.signal aborted) even if bif:contains already resolved', async () => {
+    const controller = new AbortController();
+    const ctx = createMockContext({
+      errors: eurlex_browse_subjects.errors,
+      signal: controller.signal,
+    });
+    let bifSignal: AbortSignal | undefined;
+    mockQuery.mockImplementation(async (sparql: string, callCtx: { signal: AbortSignal }) => {
+      if (isBifQuery(sparql)) {
+        bifSignal = callCtx.signal;
+        return [
+          makeConceptBinding({
+            uri: 'http://eurovoc.europa.eu/3030',
+            label: 'artificial intelligence',
+          }),
+        ];
+      }
+      controller.abort();
+      throw new DOMException('The operation was aborted', 'AbortError');
+    });
+
+    const input = eurlex_browse_subjects.input.parse({ keyword: 'artificial intelligence' });
+    await expect(eurlex_browse_subjects.handler(input, ctx)).rejects.toThrow(/aborted/i);
+    expect(bifSignal?.aborted).toBe(true);
   });
 });

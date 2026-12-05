@@ -4,7 +4,7 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { echoValue } from '@/mcp-server/tools/echo-value.js';
 import {
@@ -23,15 +23,22 @@ import {
   getCellarSparqlService,
 } from '@/services/cellar-sparql/cellar-sparql-service.js';
 import { escapeSparqlLiteral } from '@/services/cellar-sparql/eli-resolution.js';
+import { keywordTitlePhrase } from '@/services/cellar-sparql/keyword-match.js';
 import {
   isPastSortWindow,
   readWindowedPage,
   windowedLimit,
 } from '@/services/cellar-sparql/sort-window.js';
+import type { SparqlBinding } from '@/services/cellar-sparql/types.js';
 import { normalizeLanguageCode } from '@/services/eurlex-content/eurlex-content-service.js';
 
 /** Concepts served per call; a larger `limit` is clamped to it. */
 const MAX_PAGE_SIZE = 50;
+
+/** True when `error` is a CELLAR `sparql_timeout` and the caller has not cancelled. */
+function isSparqlTimeout(error: unknown, signal: AbortSignal): boolean {
+  return !signal.aborted && error instanceof McpError && error.data?.reason === 'sparql_timeout';
+}
 
 export const eurlex_browse_subjects = tool('eurlex_browse_subjects', {
   title: 'Browse EuroVoc Subjects',
@@ -125,7 +132,7 @@ export const eurlex_browse_subjects = tool('eurlex_browse_subjects', {
       .string()
       .optional()
       .describe(
-        'Guidance for the next call: on an empty first page, the keyword and language that matched nothing and how to broaden them; on a page with more rows, the offset to continue from; on a page ending at row 10,000, that no later page can be read and how to narrow the keyword.',
+        'Guidance for the next call: on an empty first page, the keyword and language that matched nothing and how to broaden them; on a page with more rows, the offset to continue from; on a page ending at row 10,000, that no later page can be read and how to narrow the keyword; when the full substring scan times out and the text-index fallback answers instead, that only full-word/exact-phrase matches are returned.',
       ),
     limit_clamp: limitClampEnrichment,
   },
@@ -157,13 +164,13 @@ export const eurlex_browse_subjects = tool('eurlex_browse_subjects', {
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: "The thesaurus search ran past its time budget (retryable: CELLAR's response time varies, so a later search can finish), or CELLAR refused it as too costly to run (not retryable: the same search is refused again). Neither is retried within the call.",
       recovery:
-        'Use a longer, more specific keyword so fewer labels match, or a smaller limit, then search again.',
+        'Retry the search (CELLAR latency varies), try a simpler word or phrase for keyword, or query EuroVoc directly with eurlex_query_sparql.',
       thrownBy: 'service',
     },
     {
       reason: 'request_too_large',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The thesaurus query, which repeats keyword about a dozen times, is over the 8,192 bytes CELLAR accepts in one request: about 550 characters of words in keyword reach it, and fewer of punctuation or non-ASCII, which take three bytes or more each. It is refused before it is sent.',
+      when: 'The thesaurus query, which repeats keyword about a dozen times, is over the 8,192 bytes CELLAR accepts in one request (measured in raw UTF-8): about 615 ASCII characters in keyword reach it, and fewer non-ASCII characters (2–4 bytes each). It is refused before it is sent.',
       recovery:
         'Shorten keyword to the term itself: the thesaurus query repeats it about a dozen times, and CELLAR refuses a request over 8,192 bytes.',
       thrownBy: 'service',
@@ -229,18 +236,16 @@ export const eurlex_browse_subjects = tool('eurlex_browse_subjects', {
     const alt = 'LCASE(STR(?altValue))';
     const startsOrWordStarts = (label: string) =>
       `STRSTARTS(${label}, "${kw}") || CONTAINS(${label}, " ${kw}")`;
-    const sparql = `
-SELECT ?concept ?label
+    const selectProjection = `SELECT ?concept ?label
   (MIN(IF(${pref} = "${kw}" || (BOUND(?altValue) && ${alt} = "${kw}"), 1,
        IF(${startsOrWordStarts(pref)} || (BOUND(?altValue) && (${startsOrWordStarts(alt)})), 2, 3))) AS ?tier)
   (SAMPLE(?codeValue) AS ?code)
   (SAMPLE(?broaderLabelValue) AS ?broaderLabel)
   (MIN(IF(BOUND(?altValue),
        CONCAT(IF(${alt} = "${kw}", "1", IF(${startsOrWordStarts(alt)}, "2", "3")), STR(?altValue)),
-       "")) AS ?matchedKey) WHERE {
-  ?concept a skos:Concept .
-  ?concept skos:prefLabel ?label .
-  OPTIONAL { ?concept skos:notation ?codeValue . }
+       "")) AS ?matchedKey)`;
+
+    const conceptOptionals = `  OPTIONAL { ?concept skos:notation ?codeValue . }
   OPTIONAL {
     ?concept skos:broader ?broader .
     ?broader skos:prefLabel ?broaderLabelValue .
@@ -250,18 +255,92 @@ SELECT ?concept ?label
     ?concept skos:altLabel ?altValue .
     FILTER(LANG(?altValue) = "${lang}")
     FILTER(CONTAINS(${alt}, "${kw}"))
-  }
+  }`;
+
+    const substringSparql = `
+${selectProjection} WHERE {
+  ?concept a skos:Concept .
+  ?concept skos:prefLabel ?label .
+${conceptOptionals}
   FILTER(STRSTARTS(STR(?concept), "${EUROVOC_CONCEPT_NAMESPACE}"))
   FILTER(LANG(?label) = "${lang}")
   FILTER(CONTAINS(${pref}, "${kw}") || BOUND(?altValue))
 } GROUP BY ?concept ?label ORDER BY ?tier ?label ?concept LIMIT ${windowedLimit(input.offset, pageLimit)} OFFSET ${input.offset}`;
 
-    const bindings = await svc.queryWithContinuation(sparql, ctx);
+    const phrase = keywordTitlePhrase(keyword);
+    let bindings: SparqlBinding[];
+    let usedFallback = false;
+
+    if (input.offset === 0 && phrase.length > 0) {
+      /**
+       * Concurrent full-text fallback (#218): the unindexed `CONTAINS` scan over every
+       * `skos:Concept` in CELLAR can hit `sparql_timeout` under load even on exact
+       * EuroVoc labels, while Virtuoso's `bif:contains` text index answers in under a
+       * second. `VALUES ?labelProp { skos:prefLabel skos:altLabel }` matches both
+       * label paths with one index probe and avoids a Virtuoso `UNION` + `OPTIONAL`
+       * bug where `IF(BOUND(?altValue), ..., "")` emitted `"3"` for prefLabel-only
+       * hits. Both queries run concurrently under the same timeout budget; substring
+       * wins whenever it succeeds (keeping mid-word substrings and `<4`-char prefixes)
+       * and aborts the in-flight `bif:contains` fetch immediately so a slow stopword
+       * lookup never delays a completed substring page. Fallback fires only on
+       * substring `sparql_timeout` at `offset === 0` with non-empty index hits.
+       */
+      const bifSparql = `
+${selectProjection} WHERE {
+  VALUES ?labelProp { skos:prefLabel skos:altLabel }
+  ?concept ?labelProp ?hit .
+  ?hit bif:contains "'${phrase}'" .
+  FILTER(STRSTARTS(STR(?concept), "${EUROVOC_CONCEPT_NAMESPACE}"))
+  FILTER(LANG(?hit) = "${lang}")
+  FILTER(CONTAINS(LCASE(STR(?hit)), "${kw}"))
+  ?concept a skos:Concept .
+  ?concept skos:prefLabel ?label .
+  FILTER(LANG(?label) = "${lang}")
+${conceptOptionals}
+} GROUP BY ?concept ?label ORDER BY ?tier ?label ?concept LIMIT ${pageLimit}`;
+
+      const bifController = new AbortController();
+      const bifCtx = {
+        ...ctx,
+        signal: AbortSignal.any([ctx.signal, bifController.signal]),
+      };
+      const substringPromise = svc.queryWithContinuation(substringSparql, ctx).then(
+        (rows) => {
+          bifController.abort();
+          return rows;
+        },
+        (error: unknown) => {
+          if (!isSparqlTimeout(error, ctx.signal)) bifController.abort();
+          throw error;
+        },
+      );
+      const [substringResult, bifResult] = await Promise.allSettled([
+        substringPromise,
+        svc.queryWithContinuation(bifSparql, bifCtx),
+      ]);
+
+      if (substringResult.status === 'fulfilled') {
+        bindings = substringResult.value;
+      } else if (
+        isSparqlTimeout(substringResult.reason, ctx.signal) &&
+        bifResult.status === 'fulfilled' &&
+        bifResult.value.length > 0
+      ) {
+        bindings = bifResult.value;
+        usedFallback = true;
+      } else {
+        throw substringResult.reason;
+      }
+    } else {
+      bindings = await svc.queryWithContinuation(substringSparql, ctx);
+    }
+
     ctx.log.info('EuroVoc subject browse', {
       keyword,
       language: lang,
       offset: input.offset,
       resultCount: bindings.length,
+      ...(usedFallback ? { fallback: 'bif_contains' } : {}),
     });
 
     /**
@@ -270,7 +349,11 @@ SELECT ?concept ?label
      * broaden it, and a retry in English only when the search was in another language.
      * A page past the end stays silent — the caller already has rows.
      */
-    if (bindings.length === 0 && input.offset === 0) {
+    if (usedFallback) {
+      ctx.enrich.notice(
+        'The full substring scan timed out on CELLAR, so this partial list returns only full-word and exact-phrase matches from the text index (mid-word substrings and short prefixes may be omitted). Retry the search to fetch the full substring list.',
+      );
+    } else if (bindings.length === 0 && input.offset === 0) {
       const broaden =
         lang === 'en'
           ? 'Try a broader or simpler term.'
@@ -280,7 +363,9 @@ SELECT ?concept ?label
       );
     }
 
-    const { hasMore, atWindowEnd } = readWindowedPage(bindings.length, input.offset, pageLimit);
+    const { hasMore, atWindowEnd } = usedFallback
+      ? { hasMore: false, atWindowEnd: false }
+      : readWindowedPage(bindings.length, input.offset, pageLimit);
     const concepts = bindings.slice(0, pageLimit).map((b) => {
       const entry: {
         concept_uri: string;
