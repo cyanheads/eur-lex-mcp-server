@@ -5799,7 +5799,7 @@ describe('eurlex_get_cases joined-case resolution (#219)', () => {
     serveJoined({
       titleFallback: async () => [
         makeCaseBinding('62001TJ0124', { date: '2003-06-04' }),
-        makeCaseBinding('62001TJ0124', { date: '2003-06-04' }),
+        makeCaseBinding('62001TC0124', { date: '2003-03-06' }),
       ],
     });
 
@@ -5813,7 +5813,8 @@ describe('eurlex_get_cases joined-case resolution (#219)', () => {
     expect(structured.has_more).toBe(false);
     expect(structured).not.toHaveProperty('next_offset');
     const notice = (result.structuredContent as { notice?: string }).notice ?? '';
-    expect(notice).toContain('limit');
+    expect(notice).toContain('limit=1');
+    expect(notice).toContain('higher limit');
     expect(notice).not.toContain('offset=1');
   });
 
@@ -5833,6 +5834,29 @@ describe('eurlex_get_cases joined-case resolution (#219)', () => {
     const notice = (result.structuredContent as { notice?: string }).notice ?? '';
     expect(notice).toContain('CELLAR did not answer the joined-case title check');
     expect(notice).toContain('No derivative record');
+  });
+
+  it('discloses an unchecked guarded title fallback when derivative records are returned instead', async () => {
+    serveJoined({
+      titleFallback: async () => {
+        throw serviceUnavailable('CELLAR SPARQL query timed out on Virtuoso', {
+          reason: 'sparql_timeout',
+          retryable: false,
+        });
+      },
+      derivative: async () => [makeCaseBinding('62001TN0320', { date: '2002-01-19' })],
+    });
+
+    const result = await runToolContract(eurlex_get_cases, { case_number: 'T-320/01' });
+    expect(result.isError).toBeFalsy();
+    const structured = eurlex_get_cases.output.parse(result.structuredContent);
+    expect(structured.cases.map((c) => c.celex_number)).toEqual(['62001TN0320']);
+    expect(structured.query_echo.include_derivative).toBe(true);
+    const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+    expect(notice).toContain('derivative records filed under it are returned instead');
+    expect(notice).toContain('CELLAR did not answer the joined-case title check');
+    const text = result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+    expect(text).toContain('CELLAR did not answer the joined-case title check');
   });
 });
 

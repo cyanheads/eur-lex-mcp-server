@@ -1185,14 +1185,15 @@ SELECT
      * it narrows nothing. A page past the end stays silent — the caller already has
      * rows. Each echoed value is bounded; query_echo keeps it whole.
      */
+    const joinedTitleCheck =
+      titleRecheck?.kind === 'unchecked'
+        ? ' CELLAR did not answer the joined-case title check for older joined rulings; retry to check.'
+        : '';
+
     if (rows.length === 0 && input.offset === 0) {
       const filterSummary = Object.entries(queryEcho)
         .map(([k, v]) => `${k}=${echoValue(String(v))}`)
         .join(', ');
-      const joinedTitleCheck =
-        titleRecheck?.kind === 'unchecked'
-          ? ' CELLAR did not answer the joined-case title check for older joined rulings; retry to check.'
-          : '';
       const derivativeCheck = !recheck
         ? ''
         : recheck.kind === 'unchecked'
@@ -1327,6 +1328,7 @@ SELECT
     });
 
     // Derivative records served for a case number say why, and page on under include_derivative.
+    const derivativeNotice = `${DERIVATIVE_PAGE_NOTICE}${joinedTitleCheck}`;
     if (joinedTitleOverflow) {
       ctx.enrich.notice(
         `More joined-case records matched the English-title fallback beyond limit=${pageLimit}; call again with a higher limit (the English-title fallback runs at offset 0 only).`,
@@ -1337,11 +1339,11 @@ SELECT
         shown: cases.length,
         cap: pageLimit,
         guidance: derivativeRows
-          ? `${DERIVATIVE_PAGE_NOTICE} More records match beyond this page; call again with include_derivative=true and ${next}.`
+          ? `${derivativeNotice} More records match beyond this page; call again with include_derivative=true and ${next}.`
           : `More cases match beyond this page; call again with ${next}.`,
       });
     } else if (derivativeRows) {
-      ctx.enrich.notice(DERIVATIVE_PAGE_NOTICE);
+      ctx.enrich.notice(derivativeNotice);
     } else if (atWindowEnd) {
       // Rows run newest first, so the last row's date continues the search past the
       // window; cases of that date are read again.
