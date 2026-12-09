@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.21.2](changelog/0.21.x/0.21.2.md) — 2026-12-09
+
+eurlex_lookup_celex resolves OJ citations naming several domains such as Regulation (EU, Euratom) 2024/2509, eurlex_get_document serves item URIs and finds PDF/A links, and cut select pages and fallback pages report what they left out. Blank and invisible-only required inputs are rejected at parse.
+
 ## [0.21.1](changelog/0.21.x/0.21.1.md) — 2026-12-05
 
 Raw UTF-8 CELLAR SPARQL bodies and Virtuoso error classification, joined-case resolution in eurlex_get_cases, unmerged-amendment notices in eurlex_get_document, bif:contains timeout fallback in eurlex_browse_subjects, and case-law and notification-date enrichments in eurlex_get_relations.
