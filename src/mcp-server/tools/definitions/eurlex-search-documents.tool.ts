@@ -909,7 +909,7 @@ ${projection('?date')} WHERE {
       ...(input.date_from ? { date_from: input.date_from } : {}),
       ...(input.date_to ? { date_to: input.date_to } : {}),
       ...(eurovocConcept ? { eurovoc_concept: eurovocConcept } : {}),
-      ...(input.author_institution ? { author_institution: input.author_institution } : {}),
+      ...(authorInput ? { author_institution: authorInput } : {}),
       ...(input.in_force !== undefined ? { in_force: input.in_force } : {}),
     };
 

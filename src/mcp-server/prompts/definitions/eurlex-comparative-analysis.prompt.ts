@@ -4,6 +4,7 @@
  */
 
 import { prompt, z } from '@cyanheads/mcp-ts-core';
+import { nonBlankText } from '@/mcp-server/tools/non-blank-text.js';
 
 /** Identifier for each fixed axis of the analysis framework. */
 type AxisKey =
@@ -79,12 +80,11 @@ export const eurlex_comparative_analysis = prompt('eurlex_comparative_analysis',
   description:
     'Frame a comparative legal analysis of a policy domain across EU and US law, driving eurlex_search_documents, eurlex_get_document, eurlex_get_cases, and eurlex_get_relations for the EU side and courtlistener_search_opinions for the US counterpart.',
   args: z.object({
-    domain: z
-      .string()
-      .min(1)
-      .describe(
-        'Policy domain for the comparison (e.g. "data privacy", "antitrust", "AI regulation", "food safety").',
-      ),
+    domain: nonBlankText(
+      'domain must name a policy domain, not empty or whitespace only.',
+    ).describe(
+      'Policy domain for the comparison (e.g. "data privacy", "antitrust", "AI regulation", "food safety").',
+    ),
     focus: z
       .string()
       .optional()

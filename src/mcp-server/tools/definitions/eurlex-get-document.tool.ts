@@ -27,7 +27,9 @@ import {
 } from '@/services/cellar-sparql/act-citation.js';
 import { type CaseLawFacts, fetchCaseLawFacts } from '@/services/cellar-sparql/case-law-facts.js';
 import {
+  canonicalEurovocConceptUri,
   ENG_LANGUAGE_URI,
+  EUROVOC_CONCEPT_NAMESPACE,
   LANGUAGE_AUTHORITY_URI,
   parseCaseLawTitle,
   resolveResourceTypeLabels,
@@ -295,6 +297,36 @@ const NationalMeasureSchema = z.object({
 });
 
 /**
+ * How many of `sections` (document order, nested entries included) have text in
+ * the first `chars` characters of their selection join. It places each section
+ * in the join `extractSections` builds: every outermost span trimmed and joined
+ * by a blank line, a nested section inside its enclosing span. Places rise with
+ * offsets, so the sections content holds are always a leading run of `sections`.
+ */
+function sectionsInJoinPrefix(
+  body: string,
+  sections: readonly SelectedSection[],
+  chars: number,
+): number {
+  let joinedStart = 0;
+  let held = 0;
+  for (const outer of outermostSections(sections)) {
+    if (joinedStart >= chars) break;
+    const span = body.slice(outer.offset, outer.offset + outer.chars);
+    const leading = span.length - span.trimStart().length;
+    const end = outer.offset + outer.chars;
+    held += sections.filter(
+      (s) =>
+        s.offset >= outer.offset &&
+        s.offset + s.chars <= end &&
+        joinedStart + Math.max(0, s.offset - outer.offset - leading) < chars,
+    ).length;
+    joinedStart += span.trim().length + 2;
+  }
+  return held;
+}
+
+/**
  * The text channel's closing line for a body that did not resolve, keyed on why
  * (#108): only an absent representation is a matter of language, and the
  * English fallback was tried whenever another language was asked for.
@@ -324,6 +356,17 @@ function unavailableBodyNote(
 const ELI_LOOKUP_ALTERNATIVE = 'Passing celex_number in place of eli_uri skips the ELI lookup.';
 const WORK_LOOKUP_ALTERNATIVE =
   'Passing celex_number in place of work_uri skips the work URI lookup.';
+
+/**
+ * The `not_found` recovery for a work_uri naming a resource CELLAR holds that is no
+ * work (#228), in place of the contract's, which fits a CELEX, ELI, or work miss: a
+ * EuroVoc concept is a subject to search by, and any other resource needs a work
+ * URI, or one below a work, in its place.
+ */
+const EUROVOC_CONCEPT_RECOVERY =
+  'This URI names a EuroVoc concept, not a work. Pass it as eurovoc_concept to eurlex_search_documents to find the works on that subject; eurlex_browse_subjects finds the concept for a subject term.';
+const NON_WORK_RECOVERY =
+  'This URI names a CELLAR resource that is not a work. Pass a work, expression, manifestation, or item URI as work_uri, or a celex_number.';
 
 export const eurlex_get_document = tool('eurlex_get_document', {
   title: 'Get EU Document',
@@ -359,13 +402,15 @@ export const eurlex_get_document = tool('eurlex_get_document', {
     work_uri: z
       .string()
       .overwrite(normalizeWorkUri)
+      // CELLAR holds a EuroVoc concept only in its http form, the one the miss path's probe needs (#228).
+      .overwrite((v) => canonicalEurovocConceptUri(v) ?? v)
       .refine((v) => !v || isSafeSparqlIri(v), {
         message:
           'work_uri must be an http URI with no whitespace, control characters, or any of < > " { } | ^ ` \\.',
       })
       .optional()
       .describe(
-        'CELLAR work resource URI to fetch (e.g. http://publications.europa.eu/resource/cellar/3e485e15-11bd-11e6-ba9a-01aa75ed71a1) — the form returned by eurlex_lookup_celex, eurlex_get_relations, and eurlex_search_documents. A work carrying several CELEX numbers (a national implementing measure, one per directive it was notified against) is served under its lowest, with a notice giving the count; each names the same document, so pass celex_number to serve a specific one. An expression or manifestation URI (…/cellar/{id}.0006, ….0006.03) is served as the work it belongs to, with a notice. Provide exactly one of celex_number, eli_uri, or work_uri.',
+        'CELLAR work resource URI to fetch (e.g. http://publications.europa.eu/resource/cellar/3e485e15-11bd-11e6-ba9a-01aa75ed71a1) — the form returned by eurlex_lookup_celex, eurlex_get_relations, and eurlex_search_documents. A work carrying several CELEX numbers (a national implementing measure, one per directive it was notified against) is served under its lowest, with a notice giving the count; each names the same document, so pass celex_number to serve a specific one. An expression, manifestation, or item URI (…/cellar/{id}.0006, ….0006.03, ….0006.03/DOC_1) is served as the work it belongs to, with a notice. Provide exactly one of celex_number, eli_uri, or work_uri.',
       ),
     resolve: enumInput(
       RESOLVE_MODES,
@@ -892,10 +937,17 @@ export const eurlex_get_document = tool('eurlex_get_document', {
         missed: z
           .array(z.string())
           .describe('Requested section descriptors that could not be located.'),
+        sections_in_content: z
+          .number()
+          .int()
+          .optional()
+          .describe(
+            `Present only when the ${MAX_CONTENT_LIMIT}-character cap cut the joined sections: how many selected_sections entries, counted in order, content holds text of. The last of them may be cut short; every later entry is absent from content and is read through its own address.`,
+          ),
       })
       .optional()
       .describe(
-        `Outcome of a structural selection. Present only when select was used; content holds the matched sections joined in document order, a nested section's text once inside its enclosing section, capped at ${MAX_CONTENT_LIMIT} characters. When the cap cuts the join, a trailing matched section may be partly or wholly absent from content — read selected_sections for each one's own address.`,
+        `Outcome of a structural selection. Present only when select was used; content holds the matched sections joined in document order, a nested section's text once inside its enclosing section, capped at ${MAX_CONTENT_LIMIT} characters. When the cap cuts the join, a trailing matched section may be partly or wholly absent from content — sections_in_content counts the selected_sections content holds, and selected_sections gives each one's own address.`,
       ),
     selected_sections: z
       .array(
@@ -941,7 +993,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       .string()
       .optional()
       .describe(
-        'How to retrieve the remaining document content; when select.annexes asked for "ANNEX" on an act whose annexes are numbered, which numbers select one; when work_uri names an expression or manifestation, the work served in its place; when a work_uri carries several CELEX numbers, how many it carries and which one was served; when no consolidated version is in effect yet, that the consolidated text served does not apply yet, or that resolve "current_consolidated" served the base act; when resolve "current_consolidated" served a consolidated version in place of a consolidated CELEX that names no work, which version, of which act; when serving current_consolidated_celex and CELLAR records later amending acts after consolidated_as_of (or fails to answer that check), each unmerged amending act\'s CELEX, effective date, and in-force or pending status; and, when an amending act changed an article setting a date listed in dates_of_effect, that act\'s CELEX and the article, since CELLAR may not have updated the date, with where to confirm it.',
+        'How to retrieve the remaining document content; when select.annexes asked for "ANNEX" on an act whose annexes are numbered, which numbers select one; when work_uri names an expression, manifestation, or item, the work served in its place; when a work_uri carries several CELEX numbers, how many it carries and which one was served; when no consolidated version is in effect yet, that the consolidated text served does not apply yet, or that resolve "current_consolidated" served the base act; when resolve "current_consolidated" served a consolidated version in place of a consolidated CELEX that names no work, which version, of which act; when serving current_consolidated_celex and CELLAR records later amending acts after consolidated_as_of (or fails to answer that check), each unmerged amending act\'s CELEX, effective date, and in-force or pending status; and, when an amending act changed an article setting a date listed in dates_of_effect, that act\'s CELEX and the article, since CELLAR may not have updated the date, with where to confirm it.',
       ),
     limit_clamp: limitClampEnrichment,
   },
@@ -964,7 +1016,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
     {
       reason: 'not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The CELEX, ELI, or work URI resolves to no fetchable work — the work is absent from the corpus, or the CELLAR work (for an expression or manifestation URI, the work it belongs to) carries no CELEX number. A celex_number one numbering convention away from a CELEX CELLAR holds — a consolidated CELEX with no date or a date no version carries, a (nn) suffix missing or extra, a number not zero-padded to four digits, or to three for a Lisbon treaty article — fails with each held CELEX named in the message and in data.held_celex, unless resolve "current_consolidated" serves one.',
+      when: 'The CELEX, ELI, or work URI resolves to no fetchable work — the work is absent from the corpus, the work URI names a CELLAR resource that is no work (a EuroVoc concept or an authority-table entry, whose error names what to pass in its place), or the CELLAR work (for an expression, manifestation, or item URI, the work it belongs to) carries no CELEX number. A celex_number one numbering convention away from a CELEX CELLAR holds — a consolidated CELEX with no date or a date no version carries, a (nn) suffix missing or extra, a number not zero-padded to four digits, or to three for a Lisbon treaty article — fails with each held CELEX named in the message and in data.held_celex, unless resolve "current_consolidated" serves one.',
       recovery:
         'Verify the identifier with eurlex_lookup_celex; a CELLAR work with no CELEX cannot be fetched as a document.',
     },
@@ -1073,21 +1125,29 @@ export const eurlex_get_document = tool('eurlex_get_document', {
         let ownerNotice: string | undefined;
         if (!CellarSparqlService.bindingValue(deref, 'celex')) {
           /**
-           * The dereference returns nothing for a URI CELLAR doesn't hold, a work
-           * without a CELEX, and an expression or manifestation (`….0006`,
-           * `….0006.03`), which carries its work's CELEX only through the work. On the
-           * miss path only, one query finds the work an expression or manifestation
-           * belongs to, which is then served as an alias URI is; failing that, one
-           * more tells an unknown URI from a work without a CELEX (#158).
+           * The dereference returns nothing for a URI CELLAR doesn't hold, a resource
+           * that is no work (a EuroVoc concept), a work without a CELEX, and an
+           * expression, manifestation, or item (`….0006`, `….0006.03`,
+           * `….0006.03/DOC_1`), which carries its work's CELEX only through the work.
+           * On the miss path only, one query finds the work an expression,
+           * manifestation, or item belongs to, which is then served as an alias URI
+           * is; failing that, one more tells a work without a CELEX — a resource whose
+           * type is cdm:work or a subclass of it — from every other URI (#158, #228).
+           * The arms sit in a sub-SELECT: beside the OPTIONAL in one group, CELLAR
+           * counts one CELEX of a work that carries several.
            */
-          const [owner] = await sparqlSvc.query(
-            `SELECT ?work ?kind (MIN(STR(?celexValue)) AS ?celex) (COUNT(DISTINCT ?celexValue) AS ?celexCount) WHERE {\n  { <${safeWorkUri}> cdm:expression_belongs_to_work ?work . BIND("expression" AS ?kind) }\n  UNION\n  { <${safeWorkUri}> cdm:manifestation_manifests_expression ?expression . ?expression cdm:expression_belongs_to_work ?work . BIND("manifestation" AS ?kind) }\n  OPTIONAL { ?work cdm:resource_legal_id_celex ?celexValue . }\n} GROUP BY ?work ?kind LIMIT 1`,
+          const [owner] = await withTimeoutAlternative(
             ctx,
+            WORK_LOOKUP_ALTERNATIVE,
+            sparqlSvc.query(
+              `SELECT ?work ?kind (MIN(STR(?celexValue)) AS ?celex) (COUNT(DISTINCT ?celexValue) AS ?celexCount) WHERE {\n  {\n    SELECT ?work ?kind WHERE {\n      { <${safeWorkUri}> cdm:expression_belongs_to_work ?work . BIND("expression" AS ?kind) }\n      UNION\n      { <${safeWorkUri}> cdm:manifestation_manifests_expression ?expression . ?expression cdm:expression_belongs_to_work ?work . BIND("manifestation" AS ?kind) }\n      UNION\n      { <${safeWorkUri}> cdm:item_belongs_to_manifestation ?manifestation . ?manifestation cdm:manifestation_manifests_expression ?expression . ?expression cdm:expression_belongs_to_work ?work . BIND("item" AS ?kind) }\n    }\n  }\n  OPTIONAL { ?work cdm:resource_legal_id_celex ?celexValue . }\n} GROUP BY ?work ?kind LIMIT 1`,
+              ctx,
+            ),
           );
           const ownerWork = CellarSparqlService.bindingValue(owner, 'work');
           if (ownerWork) {
             const kind = CellarSparqlService.bindingValue(owner, 'kind');
-            const named = `work_uri names ${kind === 'expression' ? 'an' : 'a'} ${kind} of the CELLAR work ${ownerWork}`;
+            const named = `work_uri names ${kind === 'manifestation' ? 'a' : 'an'} ${kind} of the CELLAR work ${ownerWork}`;
             const ownerCelex = CellarSparqlService.bindingValue(owner, 'celex');
             if (!ownerCelex) {
               throw ctx.fail(
@@ -1098,14 +1158,35 @@ export const eurlex_get_document = tool('eurlex_get_document', {
             ownerNotice = `${named}, not a work; served that work, CELEX ${ownerCelex}. Pass the work URI or celex_number to address it directly.`;
             deref = owner;
           } else {
-            const exists =
-              (await sparqlSvc.query(`SELECT ?p WHERE { <${safeWorkUri}> ?p ?o } LIMIT 1`, ctx))
-                .length > 0;
+            // One row for a URI CELLAR holds triples for, binding ?type when its type is
+            // cdm:work or a subclass: no row is an unknown URI, a row without ?type a
+            // resource that is no work (a EuroVoc concept, an authority-table entry).
+            const [probe] = await withTimeoutAlternative(
+              ctx,
+              WORK_LOOKUP_ALTERNATIVE,
+              sparqlSvc.query(
+                `SELECT ?p ?type WHERE {\n  { SELECT ?p WHERE { <${safeWorkUri}> ?p ?o } LIMIT 1 }\n  OPTIONAL { <${safeWorkUri}> a ?type . ?type <http://www.w3.org/2000/01/rdf-schema#subClassOf>* cdm:work }\n} LIMIT 1`,
+                ctx,
+              ),
+            );
+            if (CellarSparqlService.bindingValue(probe, 'type')) {
+              throw ctx.fail(
+                'not_found',
+                `This CELLAR work carries no CELEX number and cannot be fetched as a document: ${safeWorkUri}`,
+              );
+            }
             throw ctx.fail(
               'not_found',
-              exists
-                ? `This CELLAR work carries no CELEX number and cannot be fetched as a document: ${safeWorkUri}`
-                : `No CELLAR work found for work URI: ${safeWorkUri}`,
+              `No CELLAR work found for work URI: ${safeWorkUri}`,
+              probe
+                ? {
+                    recovery: {
+                      hint: safeWorkUri.startsWith(EUROVOC_CONCEPT_NAMESPACE)
+                        ? EUROVOC_CONCEPT_RECOVERY
+                        : NON_WORK_RECOVERY,
+                    },
+                  }
+                : undefined,
             );
           }
         }
@@ -1494,7 +1575,12 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
       language_fallback?: string;
       content_format: string;
       outline?: ActHeading[];
-      selection?: { requested: string[]; matched: string[]; missed: string[] };
+      selection?: {
+        requested: string[];
+        matched: string[];
+        missed: string[];
+        sections_in_content?: number;
+      };
       selected_sections?: SelectedSection[];
       structure_detected?: boolean;
     } & CaseLawFacts = {
@@ -1710,6 +1796,11 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
           const windowText = selection.text.slice(0, MAX_CONTENT_LIMIT);
           if (windowText.length < selection.text.length) {
             selectedCharsBeforeCap = selection.text.length;
+            result.selection.sections_in_content = sectionsInJoinPrefix(
+              full,
+              selection.sections,
+              windowText.length,
+            );
           }
           result.content_chars_returned = windowText.length;
           if (windowText.length > 0) result.content = windowText;
@@ -1818,7 +1909,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
     }
     if (result.content_omissions)
       lines.push(
-        `**Source omissions:** ${result.content_omissions.tables} table(s) are missing from the full source body; pagination cannot recover them.`,
+        `**Source omissions:** ${result.content_omissions.tables} table(s) are missing from the full source body.`,
       );
     if (result.alternative_representations) {
       for (const representation of result.alternative_representations)
@@ -1937,6 +2028,10 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
 
     // Body rendering honors the same window as structuredContent.content — the
     // shaped content is emitted verbatim with a navigation line; no second cut.
+    // Guidance the handler writes to `notice` (continuation, a cut selection,
+    // source omissions, gazette retrieval) reaches content[] through the
+    // enrichment trailer, so the lines here render the fields and never repeat
+    // it (#230).
     if (result.content_mode === 'metadata_only') {
       lines.push('');
       lines.push(
@@ -1956,33 +2051,34 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
       // a character range would report a window that does not exist (#80).
       if (result.outline) {
         lines.push(
-          `**Body** (${result.content_mode}, outline): structure only — ${result.outline.length} heading${result.outline.length === 1 ? '' : 's'} indexed over a ${total}-character body, ${returned} body characters returned. Read a section by paging with its offset.`,
+          `**Body** (${result.content_mode}, outline): structure only — ${result.outline.length} heading${result.outline.length === 1 ? '' : 's'} indexed over a ${total}-character body, ${returned} body characters returned.`,
         );
       }
       if (result.selection) {
         // Count the slices content carries: a section nested inside another
-        // selected one rides in the enclosing slice (#88).
+        // selected one rides in the enclosing slice (#88), and after a cap cut
+        // only the leading sections_in_content entries are in content at all.
         const sections = result.selected_sections ?? [];
-        const slices = outermostSections(sections).length;
-        const nested = sections.length - slices;
+        const held = result.selection.sections_in_content;
+        const carried = held === undefined ? sections : sections.slice(0, held);
+        const slices = outermostSections(carried).length;
+        const nested = carried.length - slices;
         const nestedNote =
           nested > 0
             ? ` (${nested} nested section${nested === 1 ? '' : 's'} carried inside ${slices === 1 ? 'it' : 'them'})`
             : '';
+        const heldNote =
+          held === undefined
+            ? ''
+            : ` (content holds text of the first ${held} of the ${sections.length} selected_sections)`;
         lines.push(
-          `**Body** (${result.content_mode}, selection): ${returned} characters from ${slices} disjoint section${slices === 1 ? '' : 's'}${nestedNote} of a ${total}-character body — not a contiguous window, so there is no continuation offset (has_more ${result.has_more}).`,
+          `**Body** (${result.content_mode}, selection): ${returned} characters from ${slices} disjoint section${slices === 1 ? '' : 's'}${nestedNote} of a ${total}-character body${heldNote} — not a contiguous window, so there is no continuation offset (has_more ${result.has_more}).`,
         );
-        if (returned >= MAX_CONTENT_LIMIT) {
-          lines.push(
-            `Capped at ${MAX_CONTENT_LIMIT} characters — a trailing section may be cut. Read one on its own with content_mode="paged" at its offset and chars below.`,
-          );
-        }
       }
       if (result.content_offset !== undefined) {
         if (result.content_mode === 'full' && result.has_more) {
           lines.push(
-            `**Body** (full request, capped): characters ${start}–${end} of ${total} (${returned} returned). ` +
-              `Continue with content_mode="paged" and offset=${end}.`,
+            `**Body** (full request, capped): characters ${start}–${end} of ${total} (${returned} returned, has_more true).`,
           );
         } else if (result.content_mode === 'full') {
           lines.push(
@@ -1990,10 +2086,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
           );
         } else {
           lines.push(
-            `**Body** (${result.content_mode}): characters ${start}–${end} of ${total} (${returned} returned).` +
-              (result.has_more
-                ? ` More available — continue with content_mode="paged" and offset=${end}.`
-                : ''),
+            `**Body** (${result.content_mode}): characters ${start}–${end} of ${total} (${returned} returned, has_more ${result.has_more}).`,
           );
         }
       }
@@ -2026,8 +2119,26 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
         lines.push(
           `**Selection** — requested: ${escList(result.selection.requested) || '(none)'}.`,
         );
-        if (result.selection.matched.length > 0) {
-          lines.push(`Returned: ${escList(result.selection.matched)}.`);
+        // After a cap cut, selected_sections splits exactly where content stops holding
+        // sections: its first sections_in_content entries are in content, the rest are
+        // not. matched cannot be split by count, since it lists a section requested
+        // twice twice and two sections sharing a heading's text alike, so it gets a
+        // line of its own there.
+        const held = result.selection.sections_in_content;
+        const sections = result.selected_sections ?? [];
+        if (held !== undefined && result.selection.matched.length > 0) {
+          lines.push(`Matched: ${escList(result.selection.matched)}.`);
+        }
+        const returned =
+          held === undefined
+            ? result.selection.matched
+            : sections.slice(0, held).map((s) => s.label);
+        const absent = held === undefined ? [] : sections.slice(held).map((s) => s.label);
+        if (returned.length > 0) lines.push(`Returned: ${escList(returned)}.`);
+        if (absent.length > 0) {
+          lines.push(
+            `Located, not in content: ${escList(absent)} — read ${absent.length === 1 ? 'it' : 'each'} through its own address.`,
+          );
         }
         if (result.selection.missed.length > 0) {
           const work = isCaseLawCelex(result.celex_number) ? 'document' : 'act';
@@ -2065,10 +2176,6 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
       }
     } else {
       lines.push('');
-      if (result.national_measure?.journal)
-        lines.push(
-          `Retrieve this national measure from ${esc(result.national_measure.journal)} using the publication citation above. Notification does not establish complete transposition.`,
-        );
       lines.push(
         unavailableBodyNote(
           result.content_unavailability_reason,

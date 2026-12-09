@@ -74,7 +74,7 @@ describe('eurlex_get_document paging through the body cache (#127, #129)', () =>
     expect(first.result.content).toBe(MARKDOWN.slice(0, 400));
     expect(second.result.content).toBe(MARKDOWN.slice(400, 800));
     expect(first.result.has_more).toBe(true);
-    expect(first.text).toContain('continue with content_mode="paged" and offset=400');
+    expect(first.text).toContain('Continue with content_mode="paged" and offset=400');
     expect(second.text).toContain(MARKDOWN.slice(400, 800));
     expect(again.result.outline).toEqual(outline.result.outline);
     expect(again.text).toBe(outline.text);

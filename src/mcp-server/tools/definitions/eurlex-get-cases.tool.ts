@@ -709,7 +709,7 @@ export const eurlex_get_cases = tool('eurlex_get_cases', {
     has_more: z
       .boolean()
       .describe(
-        'True only when CELLAR returned an additional valid row beyond this page. False on a page that ends at row 10,000, the last one CELLAR sorts; its notice says whether more may match.',
+        'True only when CELLAR returned an additional valid row beyond this page and next_offset continues it. False on a page that ends at row 10,000, the last one CELLAR sorts, and on a case_number page answered by the English-title fallback for joined cases, which no later page continues; the notice of either says whether more may match.',
       ),
     next_offset: z
       .number()
@@ -762,7 +762,7 @@ export const eurlex_get_cases = tool('eurlex_get_cases', {
       .string()
       .optional()
       .describe(
-        'Guidance for the next call: on an empty first page, the filters that matched nothing and how to broaden them, and for a case number searched alone whether a derivative record is filed under it; on a case_number page of derivative records, that CELLAR holds no judgment, order, or AG opinion under the number; when subject matched no subject label, that no case was searched; on a page with more rows, the offset to continue from; on a page ending at row 10,000, that no later page can be read and the closed date_from/date_to window that continues past it.',
+        'Guidance for the next call: on an empty first page, the filters that matched nothing and how to broaden them, and for a case number searched alone whether a derivative record is filed under it; on a case_number page of derivative records, that CELLAR holds no judgment, order, or AG opinion under the number; when subject matched no subject label, that no case was searched; on a page with more rows, the offset to continue from; on a page ending at row 10,000, that no later page can be read and the closed date_from/date_to window that continues past it; on an English-title fallback page for joined cases with more matches than limit, that the list was cut there and whether a higher limit reaches the rest.',
       ),
     limit_clamp: limitClampEnrichment,
   },
@@ -852,7 +852,8 @@ export const eurlex_get_cases = tool('eurlex_get_cases', {
       );
     }
     const svc = getCellarSparqlService();
-    const pageLimit = clampLimit(ctx, input.limit, Math.min(MAX_PAGE_SIZE, svc.maxResults));
+    const maxPageLimit = Math.min(MAX_PAGE_SIZE, svc.maxResults);
+    const pageLimit = clampLimit(ctx, input.limit, maxPageLimit);
 
     /**
      * Date-range validity, checked before any clause is built. The schema pins the
@@ -998,7 +999,7 @@ export const eurlex_get_cases = tool('eurlex_get_cases', {
     }
 
     const queryEcho = {
-      ...(input.case_number ? { case_number: input.case_number } : {}),
+      ...(caseNumberInput ? { case_number: caseNumberInput } : {}),
       ...(celexFragment ? { celex_fragment: celexFragment } : {}),
       ...(keywordInput ? { keyword: keywordInput } : {}),
       ...(input.court ? { court: input.court } : {}),
@@ -1232,7 +1233,7 @@ SELECT
       pageLimit,
     );
     // Guarded English-title fallback (#219) runs at offset 0 only, so never emit a
-    // dead-end next_offset when it overflows limit; advise raising limit instead.
+    // dead-end next_offset when it overflows limit; disclose the cut instead.
     const joinedTitleOverflow = Boolean(joinedTitleRows) && rawHasMore;
     const hasMore = joinedTitleOverflow ? false : rawHasMore;
     const page = rows.slice(0, pageLimit);
@@ -1330,9 +1331,16 @@ SELECT
     // Derivative records served for a case number say why, and page on under include_derivative.
     const derivativeNotice = `${DERIVATIVE_PAGE_NOTICE}${joinedTitleCheck}`;
     if (joinedTitleOverflow) {
-      ctx.enrich.notice(
-        `More joined-case records matched the English-title fallback beyond limit=${pageLimit}; call again with a higher limit (the English-title fallback runs at offset 0 only).`,
-      );
+      // A higher limit is named only while one exists, so the recovery never loops.
+      const higherLimit =
+        pageLimit < maxPageLimit
+          ? `Call again with a higher limit (up to ${maxPageLimit}) to see more of them.`
+          : `No higher limit reaches more of them: ${maxPageLimit} is the per-call maximum.`;
+      ctx.enrich.truncated({
+        shown: cases.length,
+        cap: pageLimit,
+        guidance: `More joined-case records matched the English-title fallback beyond limit=${pageLimit}, and no later page continues this list (the English-title fallback runs at offset 0 only). ${higherLimit}`,
+      });
     } else if (hasMore) {
       const next = `offset=${input.offset + pageLimit}`;
       ctx.enrich.truncated({

@@ -5818,6 +5818,141 @@ describe('eurlex_get_cases joined-case resolution (#219)', () => {
     expect(notice).not.toContain('offset=1');
   });
 
+  // --- An English-title fallback page past limit discloses the cut (#229 sibling) ---
+
+  /** CELEX of the i-th synthetic record the English-title fallback finds. */
+  const titleCelex = (i: number) => `62001TJ${String(200 + i).padStart(4, '0')}`;
+
+  /**
+   * The English-title fallback answers with `titleRows` judgments and the primary page
+   * with `primaryRows`; the resolution follow-up returns each CELEX as its own work.
+   */
+  function serveTitleRows(titleRows: number, primaryRows = 0): void {
+    const rowsOf = (count: number) =>
+      Array.from({ length: count }, (_, i) =>
+        makeCaseBinding(titleCelex(i), { date: '2003-06-04' }),
+      );
+    mockQuery.mockImplementation(async (sparql: string) => {
+      if (isResolutionQuery(sparql)) {
+        return requestedCelex(sparql).map((celex) =>
+          makeCaseBinding(celex, { date: '2003-06-04', types: `${TYPE}JUDG` }),
+        );
+      }
+      if (isCaseLawFactsQuery(sparql)) return [];
+      if (isTitleFallbackQuery(sparql)) return rowsOf(titleRows);
+      return isPageQuery(sparql) ? rowsOf(primaryRows) : [];
+    });
+  }
+
+  it('characterization: an English-title fallback page of exactly limit rows is uncut and silent', async () => {
+    serveTitleRows(3);
+
+    const result = await runToolContract(eurlex_get_cases, { case_number: 'T-320/01', limit: 3 });
+
+    expect(result.isError).toBeFalsy();
+    expect(pageQueries().find(isTitleFallbackQuery)).toContain('LIMIT 4 OFFSET 0');
+    const structured = result.structuredContent as Record<string, unknown>;
+    expect(structured).toMatchObject({ total: 3, offset: 0, has_more: false });
+    for (const key of ['next_offset', 'truncated', 'shown', 'cap', 'notice']) {
+      expect(structured).not.toHaveProperty(key);
+    }
+    expect(contentText(result)).toContain('**Has more:** false');
+  });
+
+  it('characterization: a case_number page with more primary rows pages on by offset', async () => {
+    serveTitleRows(0, 4);
+
+    const result = await runToolContract(eurlex_get_cases, { case_number: 'T-320/01', limit: 3 });
+
+    expect(result.isError).toBeFalsy();
+    expect(pageQueries().some(isTitleFallbackQuery)).toBe(false);
+    const structured = result.structuredContent as Record<string, unknown>;
+    expect(structured).toMatchObject({
+      total: 3,
+      has_more: true,
+      next_offset: 3,
+      truncated: true,
+      shown: 3,
+      cap: 3,
+      notice: 'More cases match beyond this page; call again with offset=3.',
+    });
+    const text = contentText(result);
+    expect(text).toContain('**Next offset:** 3');
+    expect(readCommonMark(text)).toContain(
+      '⟨blockquote_open⟩\n\nMore cases match beyond this page; call again with offset=3.\n\n⟨blockquote_close⟩',
+    );
+  });
+
+  it.each([
+    ['a limit below the per-call maximum', { limit: 3 }, 100, 3, 100, true],
+    ['the per-call maximum of 100', { limit: 100 }, 100, 100, 100, false],
+    ['a service ceiling of 5 below the limit', { limit: 20 }, 5, 5, 5, false],
+    ['a limit below a service ceiling of 10', { limit: 3 }, 10, 3, 10, true],
+  ] as const)(
+    'cuts an English-title fallback page at %s: truncated, no next_offset, one notice',
+    async (_label, limits, ceiling, pageLimit, maxPageLimit, higherLimit) => {
+      mockMaxResults = ceiling;
+      serveTitleRows(pageLimit + 1);
+
+      const result = await runToolContract(eurlex_get_cases, {
+        case_number: 'T-320/01',
+        ...limits,
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(pageQueries().find(isTitleFallbackQuery)).toContain(`LIMIT ${pageLimit + 1} OFFSET 0`);
+      const structured = result.structuredContent as Record<string, unknown>;
+      expect(structured).toMatchObject({
+        total: pageLimit,
+        offset: 0,
+        has_more: false,
+        truncated: true,
+        shown: pageLimit,
+        cap: pageLimit,
+      });
+      expect(structured).not.toHaveProperty('next_offset');
+      const celex = eurlex_get_cases.output
+        .parse(result.structuredContent)
+        .cases.map((c) => c.celex_number);
+      expect(celex).toHaveLength(pageLimit);
+      expect(celex).not.toContain(titleCelex(pageLimit));
+
+      const notice = structured.notice as string;
+      expect(notice).toContain(
+        `More joined-case records matched the English-title fallback beyond limit=${pageLimit}, and no later page continues this list (the English-title fallback runs at offset 0 only).`,
+      );
+      expect(notice).not.toMatch(/offset=\d/);
+      if (higherLimit) {
+        expect(notice).toContain(
+          `Call again with a higher limit (up to ${maxPageLimit}) to see more of them.`,
+        );
+      } else {
+        expect(notice).toContain(
+          `No higher limit reaches more of them: ${maxPageLimit} is the per-call maximum.`,
+        );
+        expect(notice).not.toContain('Call again');
+      }
+
+      const text = contentText(result);
+      expect(text).toContain('**Has more:** false');
+      expect(text).not.toContain('**Next offset:**');
+      expect(text).toContain('**truncated:** true');
+      expect(text).toContain(`**shown:** ${pageLimit}`);
+      expect(text).toContain(`**cap:** ${pageLimit}`);
+      expect(text.split(notice)).toHaveLength(2);
+      expect(readCommonMark(text)).toContain(
+        `⟨blockquote_open⟩\n\n${notice}\n\n⟨blockquote_close⟩`,
+      );
+    },
+  );
+
+  it('lists the English-title fallback page among has_more false cases and its cut in notice', () => {
+    const hasMore = eurlex_get_cases.output.shape.has_more.description ?? '';
+    expect(hasMore).toContain('English-title fallback');
+    const enrichment = eurlex_get_cases.enrichment as Record<string, z.ZodType>;
+    expect(enrichment.notice?.description ?? '').toMatch(/English-title fallback[^;]*cut/);
+  });
+
   it('discloses an unchecked guarded title fallback on an otherwise empty page', async () => {
     serveJoined({
       titleFallback: async () => {
@@ -6052,5 +6187,70 @@ describe('keyword requests within CELLAR’s 8,192-byte request limit (#208)', (
     expect(structured.cases.map((c) => c.celex_number)).toEqual(['62013CJ0131', '62010TJ0131']);
     expect(structured.cases.every((c) => c.celex_number.includes('J0131'))).toBe(true);
     expect(readCommonMark(contentText(result))).toContain('62010TJ0131');
+  });
+});
+
+// --- #223: query_echo and the empty-page notice carry case_number trimmed ---
+
+describe('eurlex_get_cases case_number echo (#223)', () => {
+  const sentQueries = () => mockQuery.mock.calls.map(([q]) => q as string);
+  const search = (case_number: string) =>
+    runToolContract(eurlex_get_cases, { case_number, limit: 1 });
+
+  beforeEach(() => {
+    mockQuery.mockReset();
+    mockMaxResults = 100;
+    mockQuery.mockResolvedValue([]);
+  });
+
+  it.each(['', '   '])(
+    'accepts a blank case_number %j as unset: the same search, no echo, no notice entry',
+    async (blank) => {
+      const result = await search(blank);
+      const blankQueries = sentQueries();
+      mockQuery.mockClear();
+      await runToolContract(eurlex_get_cases, { limit: 1 });
+
+      expect(result.isError).toBeFalsy();
+      expect(blankQueries).toStrictEqual(sentQueries());
+      const structured = result.structuredContent as {
+        query_echo: Record<string, unknown>;
+        notice: string;
+      };
+      expect(structured.query_echo).not.toHaveProperty('case_number');
+      expect(structured.notice).toBe(
+        'No case law records matched the search criteria (include_derivative=false).',
+      );
+      const text = contentText(result);
+      expect(readCommonMark(text)).toContain(
+        `⟨blockquote_open⟩\n\n${structured.notice}\n\n⟨blockquote_close⟩`,
+      );
+      expect(text).not.toContain('case_number');
+    },
+  );
+
+  it('echoes a padded case_number trimmed: the same queries, page, and content[]', async () => {
+    const plain = await search('C-131/12');
+    const plainQueries = sentQueries();
+    mockQuery.mockClear();
+
+    const padded = await search(' C-131/12 ');
+
+    expect(padded.isError).toBeFalsy();
+    expect(sentQueries()).toStrictEqual(plainQueries);
+    const structured = padded.structuredContent as {
+      query_echo: Record<string, unknown>;
+      notice: string;
+    };
+    expect(structured.query_echo).toMatchObject({
+      case_number: 'C-131/12',
+      celex_fragment: '2012C*0131',
+    });
+    expect(structured.notice).toBe(
+      'No case law records matched the search criteria (case_number=C-131/12, celex_fragment=2012C*0131, include_derivative=false). No derivative record (notice, abstract, summary, or corrigendum) is filed under the case number either. Broaden the search by trying a different case_number.',
+    );
+    expect(readCommonMark(contentText(padded))).toContain('case_number="C-131/12"');
+    expect(padded.structuredContent).toStrictEqual(plain.structuredContent);
+    expect(padded.content).toStrictEqual(plain.content);
   });
 });

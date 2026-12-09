@@ -4518,3 +4518,68 @@ describe('keyword requests within CELLAR’s 8,192-byte request limit (#208)', (
     expect(readCommonMark(contentText(result))).toContain('02016R0679-20160504');
   });
 });
+
+// --- #223: query_echo and the empty-page notice carry author_institution trimmed ---
+
+describe('eurlex_search_documents author_institution echo (#223)', () => {
+  const sentQueries = () => mockQuery.mock.calls.map(([q]) => q as string);
+  const search = (author_institution: string) =>
+    runToolContract(eurlex_search_documents, {
+      author_institution,
+      date_from: '2026-11-01',
+      limit: 1,
+    });
+
+  beforeEach(() => {
+    mockQuery.mockReset();
+    mockMaxResults = 100;
+    mockQuery.mockResolvedValue([]);
+  });
+
+  it.each(['', '   '])(
+    'accepts a blank author_institution %j as unset: no clause, no echo, no notice entry',
+    async (blank) => {
+      const result = await search(blank);
+      const blankQueries = sentQueries();
+      mockQuery.mockClear();
+      await runToolContract(eurlex_search_documents, { date_from: '2026-11-01', limit: 1 });
+
+      expect(result.isError).toBeFalsy();
+      expect(blankQueries).toStrictEqual(sentQueries());
+      const structured = result.structuredContent as {
+        query_echo: Record<string, unknown>;
+        notice: string;
+      };
+      expect(structured.query_echo).not.toHaveProperty('author_institution');
+      expect(structured.notice).toBe(
+        'No documents matched the search criteria (include_consolidated=false, include_corrigenda=false, date_from=2026-11-01). Broaden the search by expanding the date range.',
+      );
+      const text = contentText(result);
+      expect(text).toContain(`> ${structured.notice}`);
+      expect(text).not.toContain('author_institution');
+    },
+  );
+
+  it('echoes a padded author_institution trimmed: the same queries, page, and content[]', async () => {
+    const plain = await search('Council');
+    const plainQueries = sentQueries();
+    mockQuery.mockClear();
+
+    const padded = await search(' Council ');
+
+    expect(padded.isError).toBeFalsy();
+    expect(sentQueries()).toStrictEqual(plainQueries);
+    expect(plainQueries[0]).toContain(`bif:contains "'Council'"`);
+    const structured = padded.structuredContent as {
+      query_echo: Record<string, unknown>;
+      notice: string;
+    };
+    expect(structured.query_echo.author_institution).toBe('Council');
+    expect(structured.notice).toBe(
+      'No documents matched the search criteria (include_consolidated=false, include_corrigenda=false, date_from=2026-11-01, author_institution=Council). Broaden the search by expanding the date range or removing author_institution.',
+    );
+    expect(readCommonMark(contentText(padded))).toContain('author_institution="Council"');
+    expect(padded.structuredContent).toStrictEqual(plain.structuredContent);
+    expect(padded.content).toStrictEqual(plain.content);
+  });
+});

@@ -50,13 +50,14 @@ import {
   limitClampTrailer,
   ROW_LIMIT_CEILING,
 } from '@/mcp-server/tools/limit-clamp.js';
+import { nonBlankText } from '@/mcp-server/tools/non-blank-text.js';
 import { getCellarSparqlService } from '@/services/cellar-sparql/cellar-sparql-service.js';
 
 export const eurlex_browse_subjects = tool('eurlex_browse_subjects', {
   description: 'Search the EuroVoc multilingual thesaurus to resolve a human-readable term into EuroVoc concept IDs.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z.object({
-    keyword: z.string().min(1).describe('Search term to match against EuroVoc concept labels.'),
+    keyword: nonBlankText('keyword must be a search term, not empty or whitespace only.').describe('Search term to match against EuroVoc concept labels.'),
     language: z.string().default('en').describe('Language code for concept labels (e.g. "en", "fr", "de").'),
     limit: z.number().int().min(1).max(ROW_LIMIT_CEILING).default(20).describe('Maximum number of concepts to return, served up to 50 per call; a larger value is served at 50 and reported in limit_clamp.'),
   }),
@@ -259,6 +260,7 @@ src/
       enum-input.ts                     # Case/separator-tolerant enum inputs (#143)
       limit-clamp.ts                    # limit_clamp enrichment: over-maximum limits served at the maximum (#151)
       markdown-render.ts                # Heading escaper and escaped-blockquote notice render for content[]
+      non-blank-text.ts                 # Required text inputs: trimmed, refused at parse when empty or with no visible character (#223)
       timeout-alternative.ts            # A sparql_timeout recovery extended with an input-dependent next move at the step it fits (#177)
     tools/definitions/
       eurlex-browse-subjects.tool.ts    # EuroVoc thesaurus search

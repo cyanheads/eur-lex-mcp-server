@@ -1406,8 +1406,11 @@ describe('eurlex_get_document', () => {
     const text = (eurlex_get_document.format!(first)[0] as { text: string }).text;
     expect(text).toContain(first.content!);
     expect(text).not.toContain(body);
-    expect(text).toContain('content_mode="paged"');
-    expect(text).toContain('offset=100000');
+    // The continuation is the notice's, which the enrichment trailer renders (#230).
+    expect(text).toContain(
+      '**Body** (full request, capped): characters 0–100000 of 125000 (100000 returned, has_more true).',
+    );
+    expect(text).not.toContain('offset=100000');
   });
 
   it('returns a full body exactly at the ceiling without continuation', async () => {
@@ -1634,7 +1637,7 @@ describe('eurlex_get_document', () => {
     expect(text).not.toContain('truncated');
     expect(text).toContain('characters 0');
     expect(text).toContain('of 12000');
-    expect(text).toContain('offset=9000');
+    expect(text).toContain('(9000 returned, has_more true)');
   });
 
   // --- Markdown format composes with pagination across both render channels (issue #13) ---
@@ -2535,7 +2538,9 @@ describe('eurlex_get_document', () => {
       expect(long.slice(section!.offset + section!.chars)).toMatch(
         /^<p class="oj-ti-art">Article 3/,
       );
-      expect(text).toContain('Capped at 100000 characters');
+      // The cut is disclosed once, by the notice in the enrichment trailer (#230).
+      expect(text).toContain('were cut at the 100000-character body cap');
+      expect(text).not.toContain('Capped at');
     });
 
     /** A preamble of `n` recitals in CONVEX numbering tables, then one chapter and article. */
@@ -3244,11 +3249,20 @@ describe('eurlex_get_document', () => {
      * dimension (#33), a work_uri deref (#34), and a consolidation lookup (#109), so a
      * single blanket return can't exercise them independently.
      */
+    /** What marks the miss path's probe for a resource of a CDM work class (#158, #228). */
+    const WORK_PROBE = 'subClassOf>* cdm:work';
+    const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
+    /** The probe's row for a URI CELLAR holds and types as a CDM work. */
+    const WORK_PROBE_ROW = {
+      ...row('p', RDF_TYPE),
+      ...row('type', 'http://publications.europa.eu/ontology/cdm#work'),
+    };
     const routeSparql = (routes: {
       eli?: SparqlRows;
+      /** The work probe's answer: a row when the URI is a CDM work. */
       workExists?: SparqlRows;
       workUriDeref?: SparqlRows;
-      /** The miss path's expression/manifestation → owning work lookup (#158). */
+      /** The miss path's expression/manifestation/item → owning work lookup (#158, #228). */
       owner?: SparqlRows;
       core?: SparqlRows;
       citation?: SparqlRows;
@@ -3275,7 +3289,7 @@ describe('eurlex_get_document', () => {
           return Promise.resolve(routes.owner ?? []);
         if (query.includes('cdm:expression_belongs_to_work'))
           return Promise.resolve(routes.core ?? []);
-        if (query.includes('?p ?o')) return Promise.resolve(routes.workExists ?? []);
+        if (query.includes(WORK_PROBE)) return Promise.resolve(routes.workExists ?? []);
         return Promise.resolve(routes.workUriDeref ?? []); // work_uri → CELEX deref
       });
     };
@@ -3445,10 +3459,7 @@ describe('eurlex_get_document', () => {
     it('#34: a CELLAR work with no CELEX throws not_found with an honest message, not a mislabeled ELI', async () => {
       const ctx = createMockContext({ errors: eurlex_get_document.errors });
       // The work exists (it has triples) but the deref resolves no CELEX.
-      routeSparql({
-        workExists: [row('p', 'http://publications.europa.eu/ontology/cdm#work_date_document')],
-        workUriDeref: [],
-      });
+      routeSparql({ workExists: [WORK_PROBE_ROW], workUriDeref: [] });
 
       const input = eurlex_get_document.input.parse({
         work_uri: 'http://publications.europa.eu/resource/cellar/no-celex-uuid',
@@ -3475,21 +3486,24 @@ describe('eurlex_get_document', () => {
       });
       expect(result.isError).toBe(true);
       const error = (
-        result.structuredContent as { error: { data: { reason: string }; message: string } }
+        result.structuredContent as {
+          error: { data: { reason: string; recovery?: { hint?: string } }; message: string };
+        }
       ).error;
       expect(error.data.reason).toBe('not_found');
       expect(error.message).toBe('No CELLAR work found for work URI: http://example.com/x');
+      // An unknown URI keeps the contract recovery (#228).
+      const contract = eurlex_get_document.errors?.find((e) => e.reason === 'not_found')?.recovery;
+      expect(error.data.recovery?.hint).toBe(contract);
       const text = result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
       expect(text).toContain('No CELLAR work found for work URI: http://example.com/x');
+      expect(text).toContain(`Recovery: ${contract}`);
       expect(text).not.toMatch(/carries no CELEX/);
     });
 
     it('#158: a work that exists without a CELEX keeps the "carries no CELEX number" message', async () => {
       const uri = `${CELLAR}celexless-member`;
-      routeSparql({
-        workExists: [row('p', 'http://publications.europa.eu/ontology/cdm#work_date_document')],
-        workUriDeref: [],
-      });
+      routeSparql({ workExists: [WORK_PROBE_ROW], workUriDeref: [] });
 
       const result = await runToolContract(eurlex_get_document, { work_uri: uri });
       const error = (
@@ -3501,8 +3515,8 @@ describe('eurlex_get_document', () => {
       );
       const existence = mockSparqlQuery.mock.calls
         .map((c) => c[0] as string)
-        .find((q) => q.includes('?p ?o'));
-      expect(existence).toContain(`<${uri}> ?p ?o`);
+        .find((q) => q.includes(WORK_PROBE));
+      expect(existence).toContain(`<${uri}> a ?type`);
     });
 
     it('#158: the existence check runs only on the miss path', async () => {
@@ -3517,7 +3531,7 @@ describe('eurlex_get_document', () => {
         content_mode: 'metadata_only',
       });
       expect(result.isError).toBeFalsy();
-      expect(mockSparqlQuery.mock.calls.some((c) => (c[0] as string).includes('?p ?o'))).toBe(
+      expect(mockSparqlQuery.mock.calls.some((c) => (c[0] as string).includes(WORK_PROBE))).toBe(
         false,
       );
       // The owner lookup is the query that tells an expression from a manifestation;
@@ -3572,7 +3586,7 @@ describe('eurlex_get_document', () => {
           .find((q) => q.includes('cdm:manifestation_manifests_expression'));
         expect(lookup).toContain(`<${uri}> cdm:expression_belongs_to_work ?work`);
         // The owning work answered, so the existence check never ran.
-        expect(mockSparqlQuery.mock.calls.some((c) => (c[0] as string).includes('?p ?o'))).toBe(
+        expect(mockSparqlQuery.mock.calls.some((c) => (c[0] as string).includes(WORK_PROBE))).toBe(
           false,
         );
       },
@@ -3610,6 +3624,301 @@ describe('eurlex_get_document', () => {
       const notice = (result.structuredContent as { notice?: string }).notice ?? '';
       expect(notice).toContain('names an expression of the CELLAR work');
       expect(notice).toContain('This work carries 3 CELEX numbers');
+    });
+
+    // --- #228: an item URI is served as its work; the probe tells a work from any other resource ---
+
+    const CDM = 'http://publications.europa.eu/ontology/cdm#';
+    const CRR_WORK = `${CELLAR}ccd31733-df06-11e2-9165-01aa75ed71a1`;
+    const NIM_WORK = `${CELLAR}002d2e00-f978-11e4-a4c8-01aa75ed71a1`;
+    /** Three of the 30 CELEX the national measure carried on 2026-12-09, lowest first. */
+    const NIM_CELEX = ['71989L0391CZE_225030', '71997L0081CZE_225030', '71999L0070CZE_225030'];
+
+    /** A resource the work dereference misses, as the miss path's two lookups see it. */
+    interface MissPathResource {
+      /** Set for a resource below a work: the kind, its work, and that work's CELEX. */
+      owner?: { kind: 'expression' | 'manifestation' | 'item'; work: string; celexes: string[] };
+      /** The resource's rdf:type; absent for a URI CELLAR holds no triples for. */
+      type?: string;
+    }
+    /** The CDM classes these cases type a resource with that are cdm:work or a subclass of it. */
+    const WORK_CLASSES = new Set([`${CDM}work`, `${CDM}container_case-law`]);
+    /** The path from each kind of resource up to its work. */
+    const PATH_TO_WORK = {
+      expression: (uri: string) => `<${uri}> cdm:expression_belongs_to_work ?work`,
+      manifestation: (uri: string) =>
+        `<${uri}> cdm:manifestation_manifests_expression ?expression . ?expression cdm:expression_belongs_to_work ?work`,
+      item: (uri: string) =>
+        `<${uri}> cdm:item_belongs_to_manifestation ?manifestation . ?manifestation cdm:manifestation_manifests_expression ?expression . ?expression cdm:expression_belongs_to_work ?work`,
+    };
+
+    /**
+     * Answer the miss path the way CELLAR evaluates it for `uri`. The dereference
+     * finds no CELEX on the resource itself. The owner lookup answers only through an
+     * arm that walks the resource's own path up to its work, and counts every CELEX of
+     * that work only when its arms sit in a sub-SELECT: beside the OPTIONAL in one
+     * group, a UNION of BIND arms counted 1 of the national measure's 30 CELEX, live on
+     * 2026-12-09. A `?p ?o` probe finds any resource that has triples; the class probe
+     * binds `?type` only for a resource typed with cdm:work or a subclass of it, and
+     * returns a row without it for any other resource that has triples when it also
+     * reads one of them. Every other query goes to `routeSparql`, with `core` as the
+     * served work's metadata.
+     */
+    const missPath = (uri: string, resource: MissPathResource, core: SparqlRows = []) => {
+      routeSparql({ workUriDeref: [], core });
+      const routed = mockSparqlQuery.getMockImplementation() as (q: string) => Promise<SparqlRows>;
+      mockSparqlQuery.mockImplementation((query: string) => {
+        if (query.includes('BIND("expression" AS ?kind)')) {
+          const { owner } = resource;
+          if (!owner) return Promise.resolve([]);
+          const arm = `${PATH_TO_WORK[owner.kind](uri)} . BIND("${owner.kind}" AS ?kind)`;
+          if (!query.includes(arm)) return Promise.resolve([]);
+          const celexes = owner.celexes.toSorted();
+          const counted = query.includes('SELECT ?work ?kind WHERE {')
+            ? celexes.length
+            : Math.min(celexes.length, 1);
+          return Promise.resolve([
+            {
+              work: { type: 'uri', value: owner.work },
+              kind: { type: 'literal', value: owner.kind },
+              celexCount: { type: 'literal', value: String(counted) },
+              ...(celexes[0] ? { celex: { type: 'literal', value: celexes[0] } } : {}),
+            },
+          ]);
+        }
+        const { type } = resource;
+        if (query.includes(`<${uri}> a ?type`) && query.includes(WORK_PROBE)) {
+          const workType = type !== undefined && WORK_CLASSES.has(type) ? row('type', type) : {};
+          const triple =
+            type !== undefined && query.includes(`<${uri}> ?p ?o`) ? row('p', RDF_TYPE) : {};
+          const answer = { ...triple, ...workType };
+          return Promise.resolve(Object.keys(answer).length > 0 ? [answer] : []);
+        }
+        if (query.includes(`<${uri}> ?p ?o`)) {
+          return Promise.resolve(type === undefined ? [] : [row('p', RDF_TYPE)]);
+        }
+        return routed(query);
+      });
+    };
+
+    /** Every query the call sent that names `uri`. */
+    const queriesNaming = (uri: string) =>
+      mockSparqlQuery.mock.calls.map((c) => c[0] as string).filter((q) => q.includes(`<${uri}>`));
+
+    it.each([
+      ['DOC_1 of a GDPR manifestation', `${GDPR_WORK}.0006.03/DOC_1`, GDPR_WORK, '32016R0679'],
+      ['DOC_99 of a CRR manifestation', `${CRR_WORK}.0024.03/DOC_99`, CRR_WORK, '32013R0575'],
+      [
+        'an https stream link',
+        `${GDPR_WORK.replace('http:', 'https:')}.0006.03/DOC_1`,
+        GDPR_WORK,
+        '32016R0679',
+      ],
+    ])(
+      '#228: serves a work_uri naming an item (%s) as its work, saying so on both surfaces',
+      async (_label, input, work, celex) => {
+        const stored = input.replace('https:', 'http:');
+        missPath(stored, { owner: { kind: 'item', work, celexes: [celex] }, type: `${CDM}item` }, [
+          makeMetaBinding({ celex, title: 'An act' }),
+        ]);
+
+        const result = await runToolContract(eurlex_get_document, {
+          work_uri: input,
+          content_mode: 'metadata_only',
+        });
+
+        expect(result.isError).toBeFalsy();
+        const structured = eurlex_get_document.output.parse(result.structuredContent);
+        expect(structured.celex_number).toBe(celex);
+        const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+        expect(notice).toBe(
+          `work_uri names an item of the CELLAR work ${work}, not a work; served that work, CELEX ${celex}. Pass the work URI or celex_number to address it directly.`,
+        );
+        const text = result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+        expect(text).toContain(notice);
+        // The dereference and one owner lookup: no extra round trip, and no probe.
+        const sent = queriesNaming(stored);
+        expect(sent).toHaveLength(2);
+        expect(sent[1]).toContain(PATH_TO_WORK.item(stored));
+      },
+    );
+
+    it('#228: a work_uri naming an item of a work with no CELEX is not found, naming the item and its work', async () => {
+      const work = `${CELLAR}ebc64f6d-251c-11f1-a7dd-01aa75ed71a1`;
+      const uri = `${work}.0003.03/DOC_1`;
+      missPath(uri, { owner: { kind: 'item', work, celexes: [] }, type: `${CDM}item` });
+
+      const result = await runToolContract(eurlex_get_document, { work_uri: uri });
+
+      expect(result.isError).toBe(true);
+      const error = (
+        result.structuredContent as { error: { data: { reason: string }; message: string } }
+      ).error;
+      expect(error.data.reason).toBe('not_found');
+      expect(error.message).toBe(
+        `work_uri names an item of the CELLAR work ${work}, which carries no CELEX number and cannot be fetched as a document: ${uri}`,
+      );
+      const text = result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+      expect(text).toContain(`an item of the CELLAR work ${work}, which carries no CELEX number`);
+      expect(text).not.toContain('This CELLAR work carries no CELEX');
+    });
+
+    it.each([
+      ['an', 'expression', `${NIM_WORK}.0001`],
+      ['a', 'manifestation', `${NIM_WORK}.0001.01`],
+      ['an', 'item', `${NIM_WORK}.0001.01/DOC_3`],
+    ] as const)(
+      '#228: %s %s of a work carrying several CELEX numbers counts every one of them',
+      async (article, kind, uri) => {
+        const [lowest] = NIM_CELEX;
+        missPath(
+          uri,
+          { owner: { kind, work: NIM_WORK, celexes: NIM_CELEX }, type: `${CDM}${kind}` },
+          [makeMetaBinding({ celex: lowest as string })],
+        );
+
+        const result = await runToolContract(eurlex_get_document, {
+          work_uri: uri,
+          content_mode: 'metadata_only',
+        });
+
+        expect(result.isError).toBeFalsy();
+        const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+        expect(notice).toBe(
+          `work_uri names ${article} ${kind} of the CELLAR work ${NIM_WORK}, not a work; served that work, CELEX ${lowest}. Pass the work URI or celex_number to address it directly. This work carries 3 CELEX numbers, each naming the same document; served the lowest, ${lowest}. Pass celex_number to serve it under a specific one.`,
+        );
+        const text = result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+        expect(text).toContain(notice);
+      },
+    );
+
+    const EUROVOC_RECOVERY =
+      'This URI names a EuroVoc concept, not a work. Pass it as eurovoc_concept to eurlex_search_documents to find the works on that subject; eurlex_browse_subjects finds the concept for a subject term.';
+
+    it.each([
+      [
+        'a EuroVoc concept',
+        'http://eurovoc.europa.eu/2828',
+        `${CDM}concept_eurovoc`,
+        EUROVOC_RECOVERY,
+      ],
+      [
+        'an authority-table entry',
+        'http://publications.europa.eu/resource/authority/corporate-body/EP',
+        'http://www.w3.org/2004/02/skos/core#Concept',
+        'This URI names a CELLAR resource that is not a work. Pass a work, expression, manifestation, or item URI as work_uri, or a celex_number.',
+      ],
+    ])(
+      '#228: a work_uri naming %s, which has triples but is no work, is not found as a work, with what to pass instead',
+      async (_label, uri, type, hint) => {
+        missPath(uri, { type });
+
+        const result = await runToolContract(eurlex_get_document, { work_uri: uri });
+
+        expect(result.isError).toBe(true);
+        const error = (
+          result.structuredContent as {
+            error: { data: { reason: string; recovery?: { hint?: string } }; message: string };
+          }
+        ).error;
+        expect(error.data.reason).toBe('not_found');
+        expect(error.message).toBe(`No CELLAR work found for work URI: ${uri}`);
+        expect(error.data.recovery?.hint).toBe(hint);
+        const text = result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+        expect(text).toContain(`No CELLAR work found for work URI: ${uri}`);
+        expect(text).toContain(`Recovery: ${hint}`);
+        expect(text).not.toMatch(/carries no CELEX/);
+      },
+    );
+
+    it.each([
+      ['an https scheme', 'https://eurovoc.europa.eu/2828'],
+      ['an upper-case scheme and host', 'HTTPS://EUROVOC.EUROPA.EU/2828'],
+    ])(
+      '#228: a EuroVoc concept URI with %s is read in the http form CELLAR stores, with the EuroVoc recovery',
+      async (_label, input) => {
+        const stored = 'http://eurovoc.europa.eu/2828';
+        missPath(stored, { type: `${CDM}concept_eurovoc` });
+
+        const result = await runToolContract(eurlex_get_document, { work_uri: input });
+
+        expect(result.isError).toBe(true);
+        const error = (
+          result.structuredContent as {
+            error: { data: { reason: string; recovery?: { hint?: string } }; message: string };
+          }
+        ).error;
+        expect(error.data.reason).toBe('not_found');
+        expect(error.message).toBe(`No CELLAR work found for work URI: ${stored}`);
+        expect(error.data.recovery?.hint).toBe(EUROVOC_RECOVERY);
+        const text = result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+        expect(text).toContain(`No CELLAR work found for work URI: ${stored}`);
+        expect(text).toContain(`Recovery: ${EUROVOC_RECOVERY}`);
+        // Every lookup names the stored form, none the form as typed.
+        const sent = mockSparqlQuery.mock.calls.map((c) => c[0] as string);
+        expect(sent.filter((q) => q.includes(`<${input}>`))).toEqual([]);
+        expect(queriesNaming(stored).length).toBeGreaterThan(0);
+      },
+    );
+
+    it.each([
+      ['an http', 'http://eurovoc.europa.eu/0'],
+      ['an https', 'https://eurovoc.europa.eu/0'],
+    ])(
+      '#228: %s EuroVoc URI CELLAR holds no triples for keeps the contract recovery, naming the http form',
+      async (_label, input) => {
+        const stored = 'http://eurovoc.europa.eu/0';
+        missPath(stored, {});
+
+        const result = await runToolContract(eurlex_get_document, { work_uri: input });
+
+        const error = (
+          result.structuredContent as {
+            error: { data: { reason: string; recovery?: { hint?: string } }; message: string };
+          }
+        ).error;
+        expect(error.data.reason).toBe('not_found');
+        expect(error.message).toBe(`No CELLAR work found for work URI: ${stored}`);
+        const contract = eurlex_get_document.errors?.find(
+          (e) => e.reason === 'not_found',
+        )?.recovery;
+        expect(error.data.recovery?.hint).toBe(contract);
+        const text = result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+        expect(text).toContain(`Recovery: ${contract}`);
+      },
+    );
+
+    it('#228: a work_uri CELLAR holds no triples for keeps the contract recovery', async () => {
+      const uri = `${CELLAR}00000000-0000-0000-0000-000000000000`;
+      missPath(uri, {});
+
+      const result = await runToolContract(eurlex_get_document, { work_uri: uri });
+
+      const error = (
+        result.structuredContent as {
+          error: { data: { reason: string; recovery?: { hint?: string } }; message: string };
+        }
+      ).error;
+      expect(error.message).toBe(`No CELLAR work found for work URI: ${uri}`);
+      expect(error.data.recovery?.hint).toBe(
+        eurlex_get_document.errors?.find((e) => e.reason === 'not_found')?.recovery,
+      );
+    });
+
+    it('#228: a CELEX-less work typed only by a subclass of cdm:work keeps "carries no CELEX number"', async () => {
+      // CELLAR types some case-law containers cdm:container_case-law without cdm:work.
+      const uri = `${CELLAR}88215b2c-26cb-11f1-a7dd-01aa75ed71a1`;
+      missPath(uri, { type: `${CDM}container_case-law` });
+
+      const result = await runToolContract(eurlex_get_document, { work_uri: uri });
+
+      const error = (
+        result.structuredContent as { error: { data: { reason: string }; message: string } }
+      ).error;
+      expect(error.data.reason).toBe('not_found');
+      expect(error.message).toBe(
+        `This CELLAR work carries no CELEX number and cannot be fetched as a document: ${uri}`,
+      );
     });
 
     // --- #147: pasted identifier forms ---
@@ -5989,10 +6298,13 @@ describe('eurlex_get_document', () => {
       expect(readCommonMark(trailer.trim())).toBe(
         `⟨blockquote_open⟩\n\n${notice}\n\n⟨blockquote_close⟩`,
       );
+      // format() renders the journal as a citation field; the retrieval guidance is
+      // the notice's alone (#230).
       const body = (response.content[0] as { text: string }).text;
-      expect(readCommonMark(lineOf(body, 'Retrieve this national measure from '))).toBe(
-        `Retrieve this national measure from ${journal} using the publication citation above. Notification does not establish complete transposition.`,
+      expect(readCommonMark(lineOf(body, '**National official journal:** '))).toBe(
+        `⟨strong⟩National official journal:⟨/strong⟩ ${journal}`,
       );
+      expect(body).not.toContain('Retrieve this national measure from');
     });
 
     it('a multi-line notice stays inside one blockquote', () => {
@@ -6085,7 +6397,12 @@ describe('eurlex_get_document', () => {
         if (query.includes(`<${work}> cdm:resource_legal_id_celex`)) {
           return derefRows(query, celexes);
         }
-        if (query.includes(`<${work}> ?p ?o`)) return [{ p: literal('cdm:work_date_document') }];
+        // The probe for a CDM work (#228): each of these is typed cdm:work.
+        if (query.includes(`<${work}> a ?type`)) {
+          return [
+            { type: { type: 'uri', value: 'http://publications.europa.eu/ontology/cdm#work' } },
+          ];
+        }
       }
       if (query.includes('cdm:work_has_resource-type')) {
         return [makeMetaBinding({ celex: 'n/a', title: 'National measure' })];
@@ -6944,6 +7261,60 @@ describe('eurlex_get_document sparql_timeout recovery (#177)', () => {
     expect(data).toMatchObject({ reason: 'sparql_timeout', retryable: true });
     expect(data.recovery?.hint).toBe(CONTRACT);
   });
+
+  /** The work_uri miss path's lookups after the dereference, each finding nothing or timing out. */
+  type MissPathAnswers = { owner: 'timeout' | 'empty'; probe: 'timeout' | 'empty' };
+  const missPathLookups = (answers: MissPathAnswers) =>
+    mockSparqlQuery.mockImplementation((query: string) => {
+      const answer = query.includes('BIND("expression" AS ?kind)')
+        ? answers.owner
+        : query.includes('cdm:resource_legal_id_celex')
+          ? 'empty' // the dereference misses: the URI names no CELEX-bearing work
+          : answers.probe;
+      return answer === 'timeout' ? Promise.reject(budgetSpent()) : Promise.resolve([]);
+    });
+
+  it.each<[string, MissPathAnswers]>([
+    ['the owner lookup', { owner: 'timeout', probe: 'empty' }],
+    ['the work existence probe', { owner: 'empty', probe: 'timeout' }],
+  ])(
+    'answers a work_uri caller at %s after the dereference missed (#228)',
+    async (_label, answers) => {
+      missPathLookups(answers);
+
+      const { data, text } = await timedOut({ work_uri: `${WORK_URI}.0006.03/DOC_1` });
+
+      const alternative = ' Passing celex_number in place of work_uri skips the work URI lookup.';
+      expect(data).toMatchObject({ reason: 'sparql_timeout', retryable: true });
+      expect(data.recovery?.hint).toBe(`${CONTRACT}${alternative}`);
+      expect(text).toContain(`Recovery: ${CONTRACT}${alternative}`);
+      expect(mockSparqlQuery.mock.calls).toHaveLength(answers.owner === 'timeout' ? 2 : 3);
+    },
+  );
+
+  it('keeps the contract recovery for a timeout after the work_uri owner lookup answered (#228)', async () => {
+    mockSparqlQuery.mockImplementation((query: string) => {
+      if (query.includes('BIND("expression" AS ?kind)')) {
+        return Promise.resolve([
+          {
+            work: { type: 'uri', value: WORK_URI },
+            kind: { type: 'literal', value: 'item' },
+            celex: { type: 'literal', value: '32016R0679' },
+            celexCount: { type: 'literal', value: '1' },
+          },
+        ]);
+      }
+      return query.includes('cdm:resource_legal_id_celex') && !query.includes('VALUES')
+        ? Promise.resolve([])
+        : Promise.reject(budgetSpent());
+    });
+
+    const { data } = await timedOut({ work_uri: `${WORK_URI}.0006.03/DOC_1` });
+
+    expect(mockSparqlQuery.mock.calls.length).toBeGreaterThan(2);
+    expect(data).toMatchObject({ reason: 'sparql_timeout', retryable: true });
+    expect(data.recovery?.hint).toBe(CONTRACT);
+  });
 });
 
 // --- #217: unmerged amending acts on the current consolidated text ---
@@ -7284,5 +7655,731 @@ describe('eurlex_get_document unmerged amending acts on current consolidated tex
       content_mode: 'metadata_only',
     });
     await expect(eurlex_get_document.handler(input, ctx)).rejects.toThrow(/aborted/);
+  });
+});
+
+type ToolResponse = Awaited<ReturnType<typeof runToolContract>>;
+/** Every content[] block joined, as a content[]-only client reads the call. */
+const wire = (response: ToolResponse) =>
+  response.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+/** The format() block, ahead of the enrichment trailer. */
+const formatted = (response: ToolResponse) => (response.content[0] as { text: string }).text;
+
+// --- #230: guidance the notice trailer renders appears once in content[] ---
+
+describe('eurlex_get_document states each piece of notice guidance once in content[] (#230)', () => {
+  beforeEach(() => {
+    mockSparqlQuery.mockReset();
+    mockFetchContent.mockReset();
+  });
+
+  /** The trailer's notice blockquote, read back through CommonMark. */
+  const trailerNotice = (response: ToolResponse) =>
+    readCommonMark(
+      (response.content.at(-1) as { text: string }).text
+        .split('\n')
+        .filter((line) => line.startsWith('>'))
+        .join('\n'),
+    );
+  const quoted = (notice: string) => `⟨blockquote_open⟩\n\n${notice}\n\n⟨blockquote_close⟩`;
+  const noticeOf = (response: ToolResponse) =>
+    (response.structuredContent as { notice?: string }).notice;
+  const count = (text: string, pattern: RegExp) => text.match(pattern)?.length ?? 0;
+  /** Every continuation offset the text names, in either letter case. */
+  const continuations = (text: string) =>
+    [...text.matchAll(/continue with content_mode="paged" and offset=(\d+)/gi)].map((m) =>
+      Number(m[1]),
+    );
+  const GAZETTE = /Retrieve this national measure from/g;
+  const READ_ALONE = /on its own with content_mode="paged"/gi;
+  const RECOVER = /recover/gi;
+
+  describe('gazette retrieval guidance for an unavailable national measure', () => {
+    const CELEX = '72022L2555HUN_202607957';
+    const CITATION = {
+      journal: 'Magyar Közlöny',
+      number: '2026/57',
+      pages: '04321',
+      publication_date: '2026-05-04',
+      notification_date: '2026-05-12',
+    };
+    const serveMeasure = () => {
+      mockSparqlQuery.mockImplementation(async (query: string) =>
+        query.includes('measure_national_implementing_name_official_journal')
+          ? Object.entries(CITATION).map(([field, value]) => ({
+              field: { type: 'literal', value: field },
+              value: { type: 'literal', value },
+            }))
+          : [makeMetaBinding({ celex: CELEX })],
+      );
+      mockFetchContent.mockResolvedValue({
+        content: '',
+        contentAvailable: false,
+        language: 'EN',
+        format: 'html',
+        unavailabilityReason: 'no_representation',
+      });
+    };
+
+    it('characterization: the trailer carries the notice, format() every citation field', async () => {
+      serveMeasure();
+      const response = await runToolContract(eurlex_get_document, { celex_number: CELEX });
+      expect(response.isError).toBeFalsy();
+      const notice = noticeOf(response);
+      expect(notice).toBe(
+        'Retrieve this national measure from Magyar Közlöny using the publication citation returned here. Notification does not establish complete transposition.',
+      );
+      expect(trailerNotice(response)).toBe(quoted(notice as string));
+      const body = formatted(response);
+      expect(body).toContain('**National official journal:** Magyar Közlöny');
+      expect(body).toContain('**Journal number:** 2026/57');
+      expect(body).toContain('**Journal pages:** 04321');
+      expect(body).toContain('**Journal publication date:** 2026-05-04');
+      expect(body).toContain('**Notification date:** 2026-05-12');
+      expect(body).toContain('*No html body exists for this work in the requested language.*');
+    });
+
+    it('states the retrieval guidance once, in the trailer', async () => {
+      serveMeasure();
+      const response = await runToolContract(eurlex_get_document, { celex_number: CELEX });
+      expect(count(wire(response), GAZETTE)).toBe(1);
+      expect(count(wire(response), /Notification does not establish complete transposition/g)).toBe(
+        1,
+      );
+      expect(formatted(response)).not.toMatch(GAZETTE);
+    });
+
+    it('metadata_only: no body was asked for, so no retrieval guidance, and the citation stays', async () => {
+      serveMeasure();
+      const response = await runToolContract(eurlex_get_document, {
+        celex_number: CELEX,
+        content_mode: 'metadata_only',
+      });
+      expect(noticeOf(response)).toBeUndefined();
+      expect(count(wire(response), GAZETTE)).toBe(0);
+      expect(formatted(response)).toContain('**National official journal:** Magyar Közlöny');
+    });
+  });
+
+  describe('continuation of a contiguous window', () => {
+    const CELEX = '31992L0043';
+    const serve = (content: string) => {
+      mockSparqlQuery.mockResolvedValue([makeMetaBinding({ celex: CELEX })]);
+      mockFetchContent.mockResolvedValue({
+        content,
+        contentAvailable: true,
+        format: 'html',
+        language: 'EN',
+      });
+    };
+    const PAGED = 'Q'.repeat(60_000);
+
+    it.each([0, 25_000])(
+      'characterization: a paged window at offset %i keeps its range and counts, the trailer its continuation',
+      async (offset) => {
+        serve(PAGED);
+        const response = await runToolContract(eurlex_get_document, {
+          celex_number: CELEX,
+          offset,
+        });
+        const notice = noticeOf(response) as string;
+        expect(notice).toBe(
+          `More document content is available. Continue with content_mode="paged" and offset=${offset + 25_000}.`,
+        );
+        expect(trailerNotice(response)).toBe(quoted(notice));
+        expect(formatted(response)).toContain(
+          `**Body** (paged): characters ${offset}–${offset + 25_000} of 60000 (25000 returned`,
+        );
+      },
+    );
+
+    it.each([0, 25_000])(
+      'a paged window at offset %i with more to read: the continuation once, has_more on the Body line',
+      async (offset) => {
+        serve(PAGED);
+        const response = await runToolContract(eurlex_get_document, {
+          celex_number: CELEX,
+          offset,
+        });
+        expect(response.structuredContent).toMatchObject({
+          has_more: true,
+          content_offset: offset,
+          content_chars_returned: 25_000,
+          content_chars_total: 60_000,
+          truncated: true,
+        });
+        expect(continuations(wire(response))).toEqual([offset + 25_000]);
+        expect(continuations(formatted(response))).toEqual([]);
+        expect(formatted(response)).toContain(
+          `**Body** (paged): characters ${offset}–${offset + 25_000} of 60000 (25000 returned, has_more true).`,
+        );
+      },
+    );
+
+    it.each([
+      {
+        offset: 50_000,
+        range: 'characters 50000–60000 of 60000 (10000 returned, has_more false).',
+      },
+      { offset: 70_000, range: 'characters 60000–60000 of 60000 (0 returned, has_more false).' },
+    ])(
+      'the last page and a page past the end (offset $offset) name no continuation',
+      async ({ offset, range }) => {
+        serve(PAGED);
+        const response = await runToolContract(eurlex_get_document, {
+          celex_number: CELEX,
+          offset,
+        });
+        expect(response.structuredContent).toMatchObject({ has_more: false });
+        expect(noticeOf(response)).toBeUndefined();
+        expect(continuations(wire(response))).toEqual([]);
+        expect(formatted(response)).toContain(`**Body** (paged): ${range}`);
+      },
+    );
+
+    it('a full request cut at the cap: the continuation once, the Body line keeps range, counts, and has_more', async () => {
+      serve('F'.repeat(125_000));
+      const response = await runToolContract(eurlex_get_document, {
+        celex_number: CELEX,
+        content_mode: 'full',
+      });
+      const notice = noticeOf(response) as string;
+      expect(notice).toBe(
+        'More document content is available. Continue with content_mode="paged" and offset=100000.',
+      );
+      expect(trailerNotice(response)).toBe(quoted(notice));
+      expect(continuations(wire(response))).toEqual([100_000]);
+      expect(formatted(response)).toContain(
+        '**Body** (full request, capped): characters 0–100000 of 125000 (100000 returned, has_more true).',
+      );
+    });
+
+    it('a full request exactly at the cap names no continuation', async () => {
+      serve('F'.repeat(100_000));
+      const response = await runToolContract(eurlex_get_document, {
+        celex_number: CELEX,
+        content_mode: 'full',
+      });
+      expect(noticeOf(response)).toBeUndefined();
+      expect(continuations(wire(response))).toEqual([]);
+      expect(formatted(response)).toContain(
+        '**Body** (full): full body — 100000 of 100000 characters from offset 0.',
+      );
+    });
+  });
+
+  describe('a structural selection at the body cap', () => {
+    const PREFIX = '<p class="oj-doc-ti">REGULATION</p>\n';
+    const HEAD =
+      '<p class="oj-ti-art">Article 1</p>\n<p class="oj-sti-art">Subject-matter</p>\n<p class="oj-normal">';
+    const TAIL = '</p>';
+    /** Two articles of 60,000 characters each: selecting both passes the cap. */
+    const OVERSIZED = [
+      `${PREFIX}${HEAD}${'x'.repeat(60_000)}${TAIL}`,
+      '<p class="oj-ti-art">Article 2</p>',
+      '<p class="oj-sti-art">Scope</p>',
+      `<p class="oj-normal">${'y'.repeat(60_000)}</p>`,
+    ].join('\n');
+    /** One article that is exactly the cap, which the trailer does not report as cut. */
+    const AT_CAP = `${PREFIX}${HEAD}${'x'.repeat(100_000 - HEAD.length - TAIL.length)}${TAIL}`;
+    const serve = (content: string, extra: Record<string, unknown> = {}) => {
+      mockSparqlQuery.mockImplementation(async (q: string) =>
+        isResolutionQuery(q) ? resolutionRows(q) : [makeMetaBinding({ celex: '32016R0679' })],
+      );
+      mockFetchContent.mockResolvedValue({
+        content,
+        contentAvailable: true,
+        format: 'html',
+        language: 'EN',
+        ...extra,
+      });
+    };
+
+    it('characterization: a cut selection discloses the cut in the trailer and keeps its addresses', async () => {
+      serve(OVERSIZED);
+      const response = await runToolContract(eurlex_get_document, {
+        celex_number: '32016R0679',
+        select: { articles: '1,2' },
+      });
+      const notice = noticeOf(response) as string;
+      expect(notice).toContain('were cut at the 100000-character body cap');
+      expect(trailerNotice(response)).toBe(quoted(notice));
+      expect(response.structuredContent).toMatchObject({ truncated: true, has_more: false });
+      expect(formatted(response)).toContain(
+        '**Body** (paged, selection): 100000 characters from 2 disjoint sections of a',
+      );
+      expect(formatted(response)).toContain(
+        'Section addresses (content_mode "paged", offset/limit):',
+      );
+    });
+
+    it('a cut selection states its read-each-section guidance once, in the trailer', async () => {
+      serve(OVERSIZED);
+      const response = await runToolContract(eurlex_get_document, {
+        celex_number: '32016R0679',
+        select: { articles: '1,2' },
+      });
+      expect(count(wire(response), READ_ALONE)).toBe(1);
+      expect(formatted(response)).not.toMatch(READ_ALONE);
+      expect(formatted(response)).not.toMatch(/capped at/i);
+    });
+
+    it('a selection of exactly 100,000 characters is not described as capped', async () => {
+      serve(AT_CAP);
+      const response = await runToolContract(eurlex_get_document, {
+        celex_number: '32016R0679',
+        select: { articles: '1' },
+      });
+      expect(response.structuredContent).toMatchObject({ content_chars_returned: 100_000 });
+      expect(response.structuredContent).not.toHaveProperty('truncated');
+      expect(noticeOf(response)).toBeUndefined();
+      expect(count(wire(response), READ_ALONE)).toBe(0);
+      expect(wire(response)).not.toMatch(/capped/i);
+    });
+  });
+
+  describe('source omissions', () => {
+    const PREFIX = '<p class="oj-doc-ti">DIRECTIVE</p>\n';
+    const BODY = [
+      `${PREFIX}<p class="oj-ti-art">Article 1</p>`,
+      '<p class="oj-sti-art">Subject-matter</p>',
+      `<p class="oj-normal">${'x'.repeat(60_000)}</p>`,
+      '<p class="oj-ti-art">Article 2</p>',
+      '<p class="oj-sti-art">Scope</p>',
+      `<p class="oj-normal">${'y'.repeat(60_000)}</p>`,
+    ].join('\n');
+    const serve = () => {
+      mockSparqlQuery.mockImplementation(async (q: string) =>
+        isResolutionQuery(q) ? resolutionRows(q) : [makeMetaBinding({ celex: '31992L0043' })],
+      );
+      mockFetchContent.mockResolvedValue({
+        content: BODY,
+        contentAvailable: true,
+        format: 'html',
+        language: 'EN',
+        contentOmissions: { tables: 31 },
+      });
+    };
+    /** The omission notice reaches the trailer on each of the handler's three notice branches. */
+    const VIEWS = [
+      { view: 'an outline (plain notice)', args: { outline: true }, next: [] },
+      { view: 'a paged window with more to read', args: {}, next: [25_000] },
+      { view: 'a selection cut at the cap', args: { select: { articles: '1,2' } }, next: [] },
+    ];
+
+    it.each(VIEWS)(
+      'characterization: $view keeps the table count in format() and the guidance in the trailer',
+      async ({ args }) => {
+        serve();
+        const response = await runToolContract(eurlex_get_document, {
+          celex_number: '31992L0043',
+          ...args,
+        });
+        const notice = noticeOf(response) as string;
+        expect(notice).toContain(
+          'The source body omits 31 table(s), represented by table placeholders. This count covers the full source, including sections outside this view; pagination does not recover those tables.',
+        );
+        expect(trailerNotice(response)).toBe(quoted(notice));
+        expect(response.structuredContent).toMatchObject({ content_omissions: { tables: 31 } });
+        expect(formatted(response)).toContain(
+          '**Source omissions:** 31 table(s) are missing from the full source body',
+        );
+      },
+    );
+
+    it.each(VIEWS)(
+      '$view: the paging guidance once, beside any continuation',
+      async ({ args, next }) => {
+        serve();
+        const response = await runToolContract(eurlex_get_document, {
+          celex_number: '31992L0043',
+          ...args,
+        });
+        expect(count(wire(response), RECOVER)).toBe(1);
+        expect(formatted(response)).toContain(
+          '**Source omissions:** 31 table(s) are missing from the full source body.',
+        );
+        expect(formatted(response)).not.toMatch(RECOVER);
+        expect(continuations(wire(response))).toEqual(next);
+      },
+    );
+  });
+});
+
+// --- #231: language runs normalizeLanguageCode, whose value table is in the content-service test ---
+
+describe('eurlex_get_document language with surrounding whitespace (#231)', () => {
+  beforeEach(() => {
+    mockSparqlQuery.mockReset();
+    mockFetchContent.mockReset();
+  });
+
+  it('serves " fra " as FR, on both surfaces', async () => {
+    mockSparqlQuery.mockResolvedValue([makeMetaBinding({ celex: '32008L0120' })]);
+    const result = await runToolContract(eurlex_get_document, {
+      celex_number: '32008L0120',
+      language: ' fra ',
+      content_mode: 'metadata_only',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({ language: 'FR' });
+    expect(wire(result)).toContain('**Language:** FR');
+    const french = '<http://publications.europa.eu/resource/authority/language/FRA>';
+    expect(mockSparqlQuery.mock.calls.some((c) => (c[0] as string).includes(french))).toBe(true);
+  });
+
+  it('still rejects a whitespace-only language, naming the 24 codes', async () => {
+    const message =
+      'language must be one of the 24 supported EUR-Lex codes: EN, FR, DE, ES, IT, PL, PT, NL, CS, DA, EL, ET, FI, HU, LT, LV, MT, RO, SK, SL, SV, BG, HR, GA';
+    const result = await runToolContract(eurlex_get_document, {
+      celex_number: '32008L0120',
+      language: '   ',
+      content_mode: 'metadata_only',
+    });
+
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.InvalidParams,
+        message: `Input validation error: Invalid arguments for tool eurlex_get_document: language: ${message}`,
+      },
+    });
+    expect(wire(result)).toContain(`language: ${message}`);
+    expect(mockSparqlQuery).not.toHaveBeenCalled();
+  });
+});
+
+// --- The selection Body line counts what content holds; outline guidance once ---
+
+describe('eurlex_get_document selection Body line after a cap cut, and outline guidance', () => {
+  beforeEach(() => {
+    mockSparqlQuery.mockReset();
+    mockFetchContent.mockReset();
+  });
+
+  const bodyLine = (response: ToolResponse) =>
+    formatted(response)
+      .split('\n')
+      .find((line) => line.startsWith('**Body**')) as string;
+  const serve = (content: string) => {
+    mockSparqlQuery.mockImplementation(async (q: string) =>
+      isResolutionQuery(q) ? resolutionRows(q) : [makeMetaBinding({ celex: '32016R0679' })],
+    );
+    mockFetchContent.mockResolvedValue({
+      content,
+      contentAvailable: true,
+      format: 'html',
+      language: 'EN',
+    });
+  };
+  const call = async (content: string, args: Record<string, unknown>) => {
+    serve(content);
+    const response = await runToolContract(eurlex_get_document, {
+      celex_number: '32016R0679',
+      ...args,
+    });
+    expect(response.isError).toBeFalsy();
+    return { response, result: eurlex_get_document.output.parse(response.structuredContent) };
+  };
+
+  const PREFIX = '<p class="oj-doc-ti">REGULATION</p>\n';
+  /** An article whose span, trimmed as the selection join trims it, is `chars` characters. */
+  const article = (n: number, chars: number) => {
+    const head = `<p class="oj-ti-art">Article ${n}</p>\n<p class="oj-sti-art">Heading ${n}</p>\n<p class="oj-normal">`;
+    const tail = '</p>';
+    return `${head}${'x'.repeat(chars - head.length - tail.length)}${tail}`;
+  };
+  const chapter = (roman: string) =>
+    `<p class="oj-ti-grseq">CHAPTER ${roman}</p>\n<p class="oj-ti-grseq">Provisions ${roman}</p>`;
+  const NOT_CONTIGUOUS =
+    '— not a contiguous window, so there is no continuation offset (has_more false).';
+
+  describe('which selected sections content holds', () => {
+    it('characterization: an uncut selection counts every section and carries no sections_in_content', async () => {
+      const body = [PREFIX + article(1, 500), article(2, 500)].join('\n');
+      const { response, result } = await call(body, { select: { articles: '1,2' } });
+
+      expect(result.selection).toEqual({
+        requested: ['Article 1', 'Article 2'],
+        matched: ['Article 1', 'Article 2'],
+        missed: [],
+      });
+      expect(bodyLine(response)).toBe(
+        `**Body** (paged, selection): 1002 characters from 2 disjoint sections of a ${body.length}-character body ${NOT_CONTIGUOUS}`,
+      );
+    });
+
+    it('characterization: a selection of exactly the cap is not cut, so every section counts', async () => {
+      const body = PREFIX + article(1, 100_000);
+      const { response, result } = await call(body, { select: { articles: '1' } });
+
+      expect(result.content_chars_returned).toBe(100_000);
+      expect(result.selection).not.toHaveProperty('sections_in_content');
+      expect(bodyLine(response)).toBe(
+        `**Body** (paged, selection): 100000 characters from 1 disjoint section of a ${body.length}-character body ${NOT_CONTIGUOUS}`,
+      );
+    });
+
+    it('a cut that leaves a later section wholly out counts only the sections content holds, on both surfaces', async () => {
+      const body = [PREFIX + article(1, 60_000), article(2, 60_000), article(3, 1_000)].join('\n');
+      const { response, result } = await call(body, { select: { articles: '1,2,3' } });
+
+      expect(result.content_chars_returned).toBe(100_000);
+      expect(result.content).not.toContain('Article 3');
+      expect(result.selected_sections?.map((s) => s.label)).toEqual([
+        'Article 1',
+        'Article 2',
+        'Article 3',
+      ]);
+      expect(bodyLine(response)).toBe(
+        `**Body** (paged, selection): 100000 characters from 2 disjoint sections of a ${body.length}-character body (content holds text of the first 2 of the 3 selected_sections) ${NOT_CONTIGUOUS}`,
+      );
+      expect(result.selection?.sections_in_content).toBe(2);
+    });
+
+    it('a cut landing exactly where the next section would start leaves that section out', async () => {
+      // Article 1 (99,998) plus the blank-line separator fill the cap exactly.
+      const body = [PREFIX + article(1, 99_998), article(2, 1_000)].join('\n');
+      const { response, result } = await call(body, { select: { articles: '1,2' } });
+
+      expect(result.content?.endsWith('</p>\n\n')).toBe(true);
+      expect(bodyLine(response)).toBe(
+        `**Body** (paged, selection): 100000 characters from 1 disjoint section of a ${body.length}-character body (content holds text of the first 1 of the 2 selected_sections) ${NOT_CONTIGUOUS}`,
+      );
+      expect(result.selection?.sections_in_content).toBe(1);
+    });
+
+    it('a cut one character past that edge holds the next section’s first character, so it counts', async () => {
+      const body = [PREFIX + article(1, 99_997), article(2, 1_000)].join('\n');
+      const { response, result } = await call(body, { select: { articles: '1,2' } });
+
+      expect(result.content?.endsWith('</p>\n\n<')).toBe(true);
+      expect(bodyLine(response)).toBe(
+        `**Body** (paged, selection): 100000 characters from 2 disjoint sections of a ${body.length}-character body (content holds text of the first 2 of the 2 selected_sections) ${NOT_CONTIGUOUS}`,
+      );
+      expect(result.selection?.sections_in_content).toBe(2);
+    });
+
+    it('a nested section the cut falls before is out of content, with the chapter after it', async () => {
+      const body = [
+        chapter('I'),
+        article(1, 120_000),
+        article(2, 1_000),
+        chapter('II'),
+        article(3, 1_000),
+      ].join('\n');
+      const { response, result } = await call(body, {
+        select: { chapters: 'I,II', articles: '2' },
+      });
+
+      expect(result.selected_sections?.map((s) => s.label)).toEqual([
+        'CHAPTER I',
+        'Article 2',
+        'CHAPTER II',
+      ]);
+      expect(result.content).not.toContain('Article 2');
+      expect(bodyLine(response)).toBe(
+        `**Body** (paged, selection): 100000 characters from 1 disjoint section of a ${body.length}-character body (content holds text of the first 1 of the 3 selected_sections) ${NOT_CONTIGUOUS}`,
+      );
+      expect(result.selection?.sections_in_content).toBe(1);
+    });
+
+    it('a nested section the cut falls inside is in content, inside its enclosing chapter', async () => {
+      const body = [
+        chapter('I'),
+        article(1, 60_000),
+        article(2, 60_000),
+        chapter('II'),
+        article(3, 1_000),
+      ].join('\n');
+      const { response, result } = await call(body, {
+        select: { chapters: 'I,II', articles: '2' },
+      });
+
+      expect(result.content).toContain('Article 2');
+      expect(result.content).not.toContain('CHAPTER II');
+      expect(bodyLine(response)).toBe(
+        `**Body** (paged, selection): 100000 characters from 1 disjoint section (1 nested section carried inside it) of a ${body.length}-character body (content holds text of the first 2 of the 3 selected_sections) ${NOT_CONTIGUOUS}`,
+      );
+      expect(result.selection?.sections_in_content).toBe(2);
+    });
+  });
+
+  describe('the Returned line names only the sections content holds', () => {
+    /** Every format() line that names matched sections. */
+    const matchedLines = (response: ToolResponse) =>
+      formatted(response)
+        .split('\n')
+        .filter((line) => line.startsWith('Returned: ') || line.startsWith('Located, '));
+
+    it('characterization: an uncut selection returns every matched section', async () => {
+      const body = [PREFIX + article(1, 500), article(2, 500)].join('\n');
+      const { response } = await call(body, { select: { articles: '1,2' } });
+
+      expect(matchedLines(response)).toEqual(['Returned: Article 1, Article 2.']);
+    });
+
+    it('characterization: a cut inside the last section leaves every matched section returned', async () => {
+      const body = [PREFIX + article(1, 60_000), article(2, 60_000)].join('\n');
+      const { response, result } = await call(body, { select: { articles: '1,2' } });
+
+      expect(result.selection?.sections_in_content).toBe(2);
+      expect(matchedLines(response)).toEqual(['Returned: Article 1, Article 2.']);
+    });
+
+    it('characterization: an uncut selection lists a section requested twice twice', async () => {
+      const body = [PREFIX + article(1, 500), article(2, 500)].join('\n');
+      const { response, result } = await call(body, { select: { articles: '1,1,2' } });
+
+      expect(result.selection?.matched).toEqual(['Article 1', 'Article 1', 'Article 2']);
+      expect(result.selection).not.toHaveProperty('sections_in_content');
+      expect(matchedLines(response)).toEqual(['Returned: Article 1, Article 1, Article 2.']);
+      expect(formatted(response)).not.toContain('Matched: ');
+    });
+
+    it('characterization: a cut inside the middle of three chapters returns the first two', async () => {
+      // The shape of GDPR chapters III, IV, and V: the cap falls inside CHAPTER IV.
+      const body = [
+        chapter('III'),
+        article(12, 40_000),
+        chapter('IV'),
+        article(24, 70_000),
+        chapter('V'),
+        article(44, 10_000),
+      ].join('\n');
+      const { response, result } = await call(body, { select: { chapters: 'III,IV,V' } });
+
+      expect(result.selection?.sections_in_content).toBe(2);
+      expect(result.content).not.toContain('CHAPTER V');
+      expect(matchedLines(response)).toEqual([
+        'Returned: CHAPTER III, CHAPTER IV.',
+        'Located, not in content: CHAPTER V — read it through its own address.',
+      ]);
+    });
+
+    it.each([
+      ['the later one requested twice', '2,3,3'],
+      ['the earlier one requested twice', '2,2,3'],
+    ])(
+      'two judgment sections sharing a heading text, %s, split exactly where the cut falls',
+      async (_label, headings) => {
+        // A judgment numbers its headings by position, so two of them can read alike.
+        const heading = (text: string) => `<p class="title-grseq-2">${text}</p>`;
+        const point = (n: number, chars: number) =>
+          `<p class="normal">${n} ${'x'.repeat(chars)}</p>`;
+        const body = [
+          heading('Legal context'),
+          point(1, 1_000),
+          heading('Questions'),
+          point(2, 60_000),
+          point(3, 60_000),
+          heading('Questions'),
+          point(4, 1_000),
+          heading('Costs'),
+          point(5, 1_000),
+        ].join('\n');
+        const { response, result } = await call(body, {
+          celex_number: '62099CJ0001',
+          select: { headings },
+        });
+
+        expect(result.selection?.matched).toEqual(['Questions', 'Questions', 'Questions']);
+        expect(result.selected_sections?.map((s) => s.label)).toEqual(['Questions', 'Questions']);
+        expect(result.selection?.sections_in_content).toBe(1);
+        expect(result.content).not.toContain('4 x');
+        expect(bodyLine(response)).toContain(
+          '(content holds text of the first 1 of the 2 selected_sections)',
+        );
+        expect(matchedLines(response)).toEqual([
+          'Returned: Questions.',
+          'Located, not in content: Questions — read it through its own address.',
+        ]);
+        expect(formatted(response).split('\n')).toContain(
+          'Matched: Questions, Questions, Questions.',
+        );
+      },
+    );
+
+    it('a cut that leaves a section out names it as located, not in content', async () => {
+      const body = [PREFIX + article(1, 60_000), article(2, 60_000), article(3, 1_000)].join('\n');
+      const { response, result } = await call(body, { select: { articles: '1,2,3' } });
+
+      expect(result.selection?.matched).toEqual(['Article 1', 'Article 2', 'Article 3']);
+      expect(matchedLines(response)).toEqual([
+        'Returned: Article 1, Article 2.',
+        'Located, not in content: Article 3 — read it through its own address.',
+      ]);
+    });
+
+    it('a nested section and the chapter after the cut are both located, not in content', async () => {
+      const body = [
+        chapter('I'),
+        article(1, 120_000),
+        article(2, 1_000),
+        chapter('II'),
+        article(3, 1_000),
+      ].join('\n');
+      const { response, result } = await call(body, {
+        select: { chapters: 'I,II', articles: '2' },
+      });
+
+      expect(result.selection?.matched).toEqual(['CHAPTER I', 'Article 2', 'CHAPTER II']);
+      expect(matchedLines(response)).toEqual([
+        'Returned: CHAPTER I.',
+        'Located, not in content: Article 2, CHAPTER II — read each through its own address.',
+      ]);
+    });
+
+    it('a section requested twice before the cut is listed once, as selected_sections lists it', async () => {
+      const body = [PREFIX + article(1, 60_000), article(2, 60_000), article(3, 1_000)].join('\n');
+      const { response, result } = await call(body, { select: { articles: '1,1,2,3' } });
+
+      expect(result.selection?.matched).toEqual([
+        'Article 1',
+        'Article 1',
+        'Article 2',
+        'Article 3',
+      ]);
+      expect(result.selection?.sections_in_content).toBe(2);
+      expect(matchedLines(response)).toEqual([
+        'Returned: Article 1, Article 2.',
+        'Located, not in content: Article 3 — read it through its own address.',
+      ]);
+      // content[] carries selection.matched whole, as structuredContent does.
+      expect(formatted(response).split('\n')).toContain(
+        'Matched: Article 1, Article 1, Article 2, Article 3.',
+      );
+    });
+  });
+
+  describe('outline paging guidance', () => {
+    const PAGING = /by paging with its offset/gi;
+
+    it('states how to read an outlined section once', async () => {
+      const body = [chapter('I'), article(1, 500), article(2, 500)].join('\n');
+      const { response, result } = await call(body, { outline: true });
+
+      expect(result.outline?.map((h) => h.label)).toEqual(['CHAPTER I', 'Article 1', 'Article 2']);
+      expect(wire(response).match(PAGING)).toHaveLength(1);
+      expect(formatted(response)).toContain(
+        '**Outline** — 3 sections detected. Read one by paging with its offset (content_mode "paged", offset=…):',
+      );
+      expect(bodyLine(response)).toBe(
+        `**Body** (paged, outline): structure only — 3 headings indexed over a ${body.length}-character body, 0 body characters returned.`,
+      );
+    });
+
+    it('an empty outline offers no section to page to', async () => {
+      const body = '<p>JUDGMENT OF THE COURT</p>\n<p>The action is dismissed.</p>';
+      const { response, result } = await call(body, { outline: true });
+
+      expect(result.outline).toEqual([]);
+      expect(wire(response).match(PAGING)).toBeNull();
+      expect(formatted(response)).toContain('*No act structure detected in the');
+      expect(bodyLine(response)).toBe(
+        `**Body** (paged, outline): structure only — 0 headings indexed over a ${body.length}-character body, 0 body characters returned.`,
+      );
+    });
   });
 });

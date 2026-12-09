@@ -1364,7 +1364,7 @@ describe('eurlex_browse_subjects bif:contains fallback (#218)', () => {
     expect(bifSparql).toContain('OPTIONAL { ?concept skos:notation ?codeValue . }');
     expect(bifSparql).toContain('?concept skos:broader ?broader .');
     expect(bifSparql).toContain('?concept skos:altLabel ?altValue .');
-    expect(bifSparql).toContain('GROUP BY ?concept ?label ORDER BY ?tier ?label ?concept LIMIT 3');
+    expect(bifSparql).toContain('GROUP BY ?concept ?label ORDER BY ?tier ?label ?concept LIMIT 4');
     expect(bifSparql).not.toContain('OFFSET');
   });
 
@@ -1468,6 +1468,129 @@ describe('eurlex_browse_subjects bif:contains fallback (#218)', () => {
     expect(text).toContain(`> ${notice}`);
     expect(text).not.toContain('**Next offset:**');
     expect(readCommonMark(text)).toContain(`⟨blockquote_open⟩\n\n${notice}\n\n⟨blockquote_close⟩`);
+  });
+
+  // --- #229: a fallback page past limit discloses the cut, with no next_offset ---
+
+  /** The substring scan times out and bif:contains answers with `rows` distinct concepts. */
+  function substringTimesOutBifAnswers(rows: number): void {
+    mockQuery.mockImplementation(async (sparql: string) => {
+      if (isBifQuery(sparql)) {
+        return Array.from({ length: rows }, (_, i) =>
+          makeConceptBinding({
+            uri: `http://eurovoc.europa.eu/${9000 + i}`,
+            label: `law ${String(i).padStart(3, '0')}`,
+            tier: 2,
+          }),
+        );
+      }
+      throw serviceUnavailable('CELLAR SPARQL request exceeded the 55000 ms client timeout', {
+        reason: 'sparql_timeout',
+        retryable: true,
+      });
+    });
+  }
+
+  /** The bif:contains query the handler sent. */
+  const sentBifQuery = () => mockQuery.mock.calls.map(([q]) => q as string).find(isBifQuery) ?? '';
+
+  it.each([
+    ['a limit below the per-call maximum', { limit: 3 }, 100, 3, 'a higher limit (up to 50)'],
+    ['a limit clamped to the maximum of 50', { limit: 80 }, 100, 50, undefined],
+    ['a service ceiling of 5 below the limit', { limit: 20 }, 5, 5, undefined],
+    ['a limit below a service ceiling of 10', { limit: 3 }, 10, 3, 'a higher limit (up to 10)'],
+  ] as const)(
+    'cuts a fallback page at %s: truncated, no next_offset, one notice (#229)',
+    async (_label, limits, ceiling, pageLimit, higherLimit) => {
+      mockMaxResults = ceiling;
+      substringTimesOutBifAnswers(pageLimit + 1);
+
+      const result = await runToolContract(eurlex_browse_subjects, { keyword: 'law', ...limits });
+
+      expect(result.isError).toBeFalsy();
+      expect(sentBifQuery()).toContain(`ORDER BY ?tier ?label ?concept LIMIT ${pageLimit + 1}`);
+      const structured = result.structuredContent as Record<string, unknown>;
+      expect(structured).toMatchObject({
+        total: pageLimit,
+        offset: 0,
+        has_more: false,
+        truncated: true,
+        shown: pageLimit,
+        cap: pageLimit,
+      });
+      const uris = (structured.concepts as { concept_uri: string }[]).map((c) => c.concept_uri);
+      expect(uris).toHaveLength(pageLimit);
+      expect(uris).not.toContain(`http://eurovoc.europa.eu/${9000 + pageLimit}`);
+      expect(structured).not.toHaveProperty('next_offset');
+
+      const notice = structured.notice as string;
+      expect(notice).toContain(
+        'The full substring scan timed out on CELLAR, so this partial list returns only full-word and exact-phrase matches from the text index',
+      );
+      expect(notice).toContain(
+        `more of those matches exist than the ${pageLimit} shown; no later page continues this list.`,
+      );
+      expect(notice).toContain(
+        'Retry the search to fetch the full substring list, which can be paged',
+      );
+      expect(notice).not.toMatch(/offset/i);
+      if (higherLimit) expect(notice).toContain(higherLimit);
+      else expect(notice).not.toContain('higher limit');
+
+      const text = contentText(result);
+      expect(text).toContain('**Has more:** false');
+      expect(text).not.toContain('**Next offset:**');
+      expect(text).toContain('**truncated:** true');
+      expect(text).toContain(`**shown:** ${pageLimit}`);
+      expect(text).toContain(`**cap:** ${pageLimit}`);
+      expect(text.split(notice)).toHaveLength(2);
+      expect(readCommonMark(text)).toContain(
+        `⟨blockquote_open⟩\n\n${notice}\n\n⟨blockquote_close⟩`,
+      );
+    },
+  );
+
+  it('keeps a fallback page of exactly limit rows uncut: no truncated, the same notice (#229)', async () => {
+    substringTimesOutBifAnswers(3);
+
+    const result = await runToolContract(eurlex_browse_subjects, { keyword: 'law', limit: 3 });
+
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as Record<string, unknown>;
+    expect(structured).toMatchObject({ total: 3, offset: 0, has_more: false });
+    for (const key of ['next_offset', 'truncated', 'shown', 'cap']) {
+      expect(structured).not.toHaveProperty(key);
+    }
+    const notice =
+      'The full substring scan timed out on CELLAR, so this partial list returns only full-word and exact-phrase matches from the text index (mid-word substrings and short prefixes may be omitted). Retry the search to fetch the full substring list.';
+    expect(structured.notice).toBe(notice);
+    expect(readCommonMark(contentText(result))).toContain(
+      `⟨blockquote_open⟩\n\n${notice}\n\n⟨blockquote_close⟩`,
+    );
+  });
+
+  it('runs no fallback past offset 0: a substring timeout there fails as sparql_timeout (#229)', async () => {
+    substringTimesOutBifAnswers(4);
+
+    const result = await runToolContract(eurlex_browse_subjects, {
+      keyword: 'law',
+      offset: 3,
+      limit: 3,
+    });
+
+    expect(result.isError).toBe(true);
+    expect(
+      (result.structuredContent as { error: { data: { reason: string } } }).error.data.reason,
+    ).toBe('sparql_timeout');
+    expect(mockQuery).toHaveBeenCalledTimes(1);
+    expect(isBifQuery(sentQuery())).toBe(false);
+  });
+
+  it('lists the fallback page among has_more false cases and its cut in notice (#229)', () => {
+    const hasMore = eurlex_browse_subjects.output.shape.has_more.description ?? '';
+    expect(hasMore).toContain('text-index fallback page');
+    const enrichment = eurlex_browse_subjects.enrichment as Record<string, z.ZodType>;
+    expect(enrichment.notice?.description ?? '').toMatch(/fallback answers instead.*cut/);
   });
 
   it('keeps bif:contains alive when substring fails fast with SP031 sparql_timeout', async () => {
@@ -1656,5 +1779,163 @@ describe('eurlex_browse_subjects bif:contains fallback (#218)', () => {
     const input = eurlex_browse_subjects.input.parse({ keyword: 'artificial intelligence' });
     await expect(eurlex_browse_subjects.handler(input, ctx)).rejects.toThrow(/aborted/i);
     expect(bifSignal?.aborted).toBe(true);
+  });
+});
+
+// --- #223: a blank keyword is refused at parse; a padded one is the same search ---
+
+describe('eurlex_browse_subjects blank and padded keyword (#223)', () => {
+  /** Call the tool with arguments as a client sends them, keys the schema omits included. */
+  const callTool = (args: Record<string, unknown>) =>
+    runToolContract(eurlex_browse_subjects, args as z.input<typeof eurlex_browse_subjects.input>);
+  const sentQueries = () => mockQuery.mock.calls.map(([q]) => q as string);
+
+  beforeEach(() => {
+    mockQuery.mockReset();
+    mockQuery.mockResolvedValue([
+      makeConceptBinding({
+        uri: 'http://eurovoc.europa.eu/5181',
+        label: 'data protection',
+        code: '5181',
+        tier: 1,
+      }),
+    ]);
+  });
+
+  it.each(
+    ['keyword', 'query'].flatMap((key) => ['', ' ', '   ', '\t'].map((blank) => [key, blank])),
+  )('refuses %s %j at parse, before any CELLAR request', async (key, blank) => {
+    const message = 'keyword: keyword must be a search term, not empty or whitespace only.';
+
+    const result = await callTool({ [key]: blank });
+
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.InvalidParams, message: expect.stringContaining(message) },
+    });
+    expect(contentText(result)).toContain(message);
+    expect(mockQuery).not.toHaveBeenCalled();
+  });
+
+  it.each(['keyword', 'query'])(
+    'serves a padded %s as the trimmed keyword: the same queries, page, and content[]',
+    async (key) => {
+      const plain = await callTool({ keyword: 'privacy', language: 'fr' });
+      const plainQueries = sentQueries();
+      mockQuery.mockClear();
+
+      const padded = await callTool({ [key]: ' privacy ', language: 'fr' });
+
+      expect(padded.isError).toBeFalsy();
+      expect(sentQueries()).toStrictEqual(plainQueries);
+      expect(plainQueries[0]).toContain('"privacy"');
+      expect(padded.structuredContent).toStrictEqual(plain.structuredContent);
+      expect(padded.content).toStrictEqual(plain.content);
+    },
+  );
+
+  it('quotes a padded keyword trimmed in the empty-page notice, on both surfaces', async () => {
+    mockQuery.mockResolvedValue([]);
+
+    const result = await callTool({ keyword: ' privacy ' });
+
+    const notice = (result.structuredContent as { notice: string }).notice;
+    expect(notice).toBe(
+      'No EuroVoc concepts matched "privacy" in language "en". Try a broader or simpler term.',
+    );
+    expect(contentText(result)).toContain(`> ${notice}`);
+  });
+
+  /** Characters trim() keeps that show nothing, written by code point to stay legible. */
+  const ZWSP = String.fromCodePoint(0x200b);
+  const ZWJ = String.fromCodePoint(0x200d);
+  const NEL = String.fromCodePoint(0x85);
+  const SHY = String.fromCodePoint(0xad);
+
+  /**
+   * A keyword of characters trim() keeps but that show nothing (a zero-width space, a
+   * joiner, NEL) names nothing either. The table of such forms is in the
+   * lexical-safety gate; these cases prove the wiring under both keys.
+   */
+  it.each([
+    ['keyword', 'a zero-width space', ZWSP],
+    ['query', 'NEL and a joiner between spaces', ` ${NEL}${ZWJ} `],
+  ])(
+    'refuses %s of %s alone at parse, before any CELLAR request',
+    async (key, _label, invisible) => {
+      const message = 'keyword: keyword must be a search term, not empty or whitespace only.';
+
+      const result = await callTool({ [key]: invisible });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.InvalidParams, message: expect.stringContaining(message) },
+      });
+      expect(contentText(result)).toContain(message);
+      expect(mockQuery).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['a soft hyphen inside a word', `pri${SHY}vacy`],
+    ['a zero-width joiner inside a word', `data${ZWJ}protection`],
+    ['a zero-width space after the word', `privacy${ZWSP}`],
+  ])(
+    'searches a keyword with %s as sent, the invisible character kept',
+    async (_label, keyword) => {
+      mockQuery.mockResolvedValue([]);
+
+      const result = await callTool({ keyword });
+
+      expect(result.isError).toBeFalsy();
+      expect(sentQueries()[0]).toContain(`FILTER(CONTAINS(LCASE(STR(?label)), "${keyword}")`);
+      const notice = (result.structuredContent as { notice: string }).notice;
+      expect(notice).toBe(
+        `No EuroVoc concepts matched "${keyword}" in language "en". Try a broader or simpler term.`,
+      );
+      expect(contentText(result)).toContain(`> ${notice}`);
+    },
+  );
+});
+
+// --- #231: language runs normalizeLanguageCode, whose value table is in the content-service test ---
+
+describe('eurlex_browse_subjects language with surrounding whitespace (#231)', () => {
+  beforeEach(() => {
+    mockQuery.mockReset();
+    mockMaxResults = 100;
+  });
+
+  it('searches " fra " as fr, on both surfaces', async () => {
+    mockQuery.mockResolvedValue([
+      makeConceptBinding({ uri: 'http://eurovoc.europa.eu/1', label: 'vie privée' }),
+    ]);
+    const result = await runToolContract(eurlex_browse_subjects, {
+      keyword: 'vie',
+      language: ' fra ',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(sentQuery()).toContain('FILTER(LANG(?label) = "fr")');
+    expect(result.structuredContent).toMatchObject({ total: 1 });
+    expect(contentText(result)).toContain('vie privée');
+  });
+
+  it('still rejects a whitespace-only language', async () => {
+    const result = await runToolContract(eurlex_browse_subjects, {
+      keyword: 'vie',
+      language: '   ',
+    });
+
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.InvalidParams,
+        message: expect.stringContaining(
+          'language: Invalid string: must match pattern /^[A-Za-z]{2,3}$/',
+        ),
+      },
+    });
+    expect(mockQuery).not.toHaveBeenCalled();
   });
 });

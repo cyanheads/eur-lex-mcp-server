@@ -5,6 +5,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { eurlex_comparative_analysis } from '@/mcp-server/prompts/definitions/eurlex-comparative-analysis.prompt.js';
+import { readCommonMark } from '../helpers/commonmark.js';
 
 describe('eurlex_comparative_analysis', () => {
   type GenArgs = Parameters<typeof eurlex_comparative_analysis.generate>[0];
@@ -250,5 +251,85 @@ describe('eurlex_comparative_analysis', () => {
       expect(['user', 'assistant']).toContain(msg.role);
       expect(msg.content).toHaveProperty('type');
     }
+  });
+});
+
+// --- #223: a blank domain is refused at parse; a padded one renders trimmed ---
+
+describe('eurlex_comparative_analysis blank and padded domain (#223)', () => {
+  const args = eurlex_comparative_analysis.args!;
+  const renderText = async (input: Record<string, unknown>) => {
+    const messages = await eurlex_comparative_analysis.generate(args.parse(input));
+    return (messages[0]!.content as { type: string; text: string }).text;
+  };
+
+  it.each(['', ' ', '   ', '\t'])('refuses domain %j at parse', (domain) => {
+    const parsed = args.safeParse({ domain });
+
+    expect(parsed.success).toBe(false);
+    expect(
+      parsed.error?.issues.map((issue) => ({ path: issue.path, message: issue.message })),
+    ).toEqual([
+      {
+        path: ['domain'],
+        message: 'domain must name a policy domain, not empty or whitespace only.',
+      },
+    ]);
+  });
+
+  it('renders a padded domain as the trimmed one, its bold span read as bold', async () => {
+    const padded = await renderText({ domain: ' data privacy ' });
+
+    expect(padded).toBe(await renderText({ domain: 'data privacy' }));
+    expect(readCommonMark(padded)).toContain(
+      'Please provide a comparative legal analysis of ⟨strong⟩data privacy⟨/strong⟩ across EU and US jurisdictions.',
+    );
+    expect(padded).toContain('1. Restate "data privacy" in the vocabulary of EU law');
+    expect(padded).toContain('**courtlistener_search_opinions** with query "data privacy"');
+  });
+
+  it.each(['', '   '])('keeps a blank focus %j optional: rendered as no focus', async (focus) => {
+    expect(await renderText({ domain: 'antitrust', focus })).toBe(
+      await renderText({ domain: 'antitrust' }),
+    );
+  });
+
+  /** Characters trim() keeps that show nothing, written by code point to stay legible. */
+  const ZWSP = String.fromCodePoint(0x200b);
+  const NEL = String.fromCodePoint(0x85);
+  const SHY = String.fromCodePoint(0xad);
+
+  /**
+   * A domain of characters trim() keeps but that show nothing names no domain either.
+   * The table of such forms is in the lexical-safety gate; these cases prove the wiring.
+   */
+  it.each([
+    ['a zero-width space', ZWSP],
+    ['NEL and a zero-width space between spaces', ` ${NEL}${ZWSP} `],
+  ])('refuses a domain of %s alone at parse, with one issue', (_label, domain) => {
+    const parsed = args.safeParse({ domain });
+
+    expect(parsed.success).toBe(false);
+    expect(
+      parsed.error?.issues.map((issue) => ({ path: issue.path, message: issue.message })),
+    ).toEqual([
+      {
+        path: ['domain'],
+        message: 'domain must name a policy domain, not empty or whitespace only.',
+      },
+    ]);
+  });
+
+  it.each([
+    ['a soft hyphen inside a word', `data pri${SHY}vacy`],
+    ['a zero-width space after the words', `data privacy${ZWSP}`],
+  ])('renders a domain with %s as sent, the invisible character kept', async (_label, domain) => {
+    const text = await renderText({ domain });
+
+    expect(text).toContain(
+      `Please provide a comparative legal analysis of **${domain}** across EU and US jurisdictions.`,
+    );
+    expect(text).toContain(`1. Restate "${domain}" in the vocabulary of EU law`);
+    expect(text).toContain(`**courtlistener_search_opinions** with query "${domain}"`);
   });
 });

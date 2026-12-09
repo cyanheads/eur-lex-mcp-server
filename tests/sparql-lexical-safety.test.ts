@@ -7,11 +7,14 @@
  * query is built passes, so constrained, derived, and constant interpolation sites
  * need no allowlist. Exempt are `eurlex_query_sparql.sparql_query`, which takes caller
  * SPARQL by design, and the `eurlex_get_document.select.*` strings, which never reach
- * a query.
+ * a query. The same inputs are also sent whitespace-only values, which must send no
+ * query beyond what omitting the input sends.
  * @module tests/sparql-lexical-safety.test
  */
 
+import { isDeepStrictEqual } from 'node:util';
 import { z } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -61,6 +64,9 @@ const { getCellarSparqlService } = await import(
 const { escapeSparqlLiteral } = await import('@/services/cellar-sparql/eli-resolution.js');
 const { allToolDefinitions } = await import('@/mcp-server/tools/definitions/index.js');
 const { allResourceDefinitions } = await import('@/mcp-server/resources/definitions/index.js');
+const { eurlex_comparative_analysis } = await import(
+  '@/mcp-server/prompts/definitions/eurlex-comparative-analysis.prompt.js'
+);
 
 /** Marker every hostile value carries, so its landing spots can be found in a query. */
 const MARKER = 'zq7';
@@ -658,6 +664,194 @@ describe('sparqlLexicalIssues', () => {
       expect(
         sparqlLexicalIssues(`SELECT ?w WHERE { ?w ?p <http://eurovoc.europa.eu/zq7${ch}zq7> . }`),
       ).not.toEqual([]);
+    },
+  );
+});
+
+/**
+ * A whitespace-only value names nothing (#223): a blank optional filter is that filter
+ * left unset (#15), and a blank required input is refused. Each string input is sent
+ * every class of whitespace `trim()` strips, beside the same siblings as above. A call
+ * the schema accepts must settle as the call omitting the input does — resolving, or
+ * failing with the same code and reason — and send exactly its queries; a call it
+ * refuses must be refused on that input alone, and sends nothing. The required text
+ * inputs also refuse a value that holds no visible character, with their own message.
+ */
+describe('whitespace-only values (#223)', () => {
+  /** Empty, ASCII spaces and controls, no-break, em, and ideographic spaces, a line separator, the BOM, mixed. */
+  const BLANKS = ['', ' ', '   ', '\t', '\n', '\r\n', ' ', ' ', '　', ' ', '﻿', ' \t \n'];
+
+  /**
+   * Siblings that make a call send queries, so an optional input is measured against a
+   * call that reaches CELLAR: a search with a filter its no_filters gate accepts, and a
+   * lookup of a CELEX rather than the seeded word, which auto-detection refuses.
+   */
+  const RUNNING: Record<string, Record<string, unknown>> = {
+    eurlex_search_documents: { document_type: 'REG' },
+    eurlex_lookup_celex: { identifier: '32016R0679' },
+  };
+
+  /**
+   * Values of characters `trim()` keeps but that show nothing: format characters (the
+   * zero-width space, non-joiner, and joiner, the word joiner, the Mongolian vowel
+   * separator, the soft hyphen, bidi marks, embeddings, and isolates, the Arabic letter
+   * mark, a tag character), controls (NUL, SOH, DEL, NEL), the BOM before a zero-width
+   * space, and mixes of them with whitespace. Written by code point to stay legible.
+   */
+  const INVISIBLE_ONLY = [
+    [0x200b],
+    [0x200c],
+    [0x200d],
+    [0x2060],
+    [0x180e],
+    [0xad],
+    [0x200e],
+    [0x202e],
+    [0x2066],
+    [0x61c],
+    [0xe0001],
+    [0x00],
+    [0x01],
+    [0x7f],
+    [0x85],
+    [0xfeff, 0x200b],
+    [0x20, 0x200b, 0x09, 0x85, 0x3000, 0x20],
+    [0x200b, 0x2028, 0x200d, 0x0a, 0x2060],
+  ].map((points) => String.fromCodePoint(...points));
+
+  /** A value's code points, so a value of invisible characters reads in a failure. */
+  const codePoints = (value: string) =>
+    [...value]
+      .map((ch) => `U+${(ch.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, '0')}`)
+      .join(' ') || 'empty';
+
+  /** Each required text input, and the message its refusal of a blank value carries. */
+  const REQUIRED_TEXT: Record<string, string> = {
+    'eurlex_browse_subjects.keyword':
+      'keyword must be a search term, not empty or whitespace only.',
+    'eurlex_lookup_celex.identifier':
+      'identifier must be the citation to resolve, not empty or whitespace only.',
+  };
+
+  /** How a call settled: refused by the schema, or run, with the queries it sent. */
+  type Outcome =
+    | { parsed: false; issues: { path: PropertyKey[]; message: string }[] }
+    | { parsed: true; queries: string[]; settled: 'resolved' | Record<string, unknown> };
+
+  async function settle(target: GateTarget, args: Record<string, unknown>): Promise<Outcome> {
+    const parsed = target.schema.safeParse(args);
+    if (!parsed.success) {
+      return {
+        parsed: false,
+        issues: parsed.error.issues.map(({ path, message }) => ({ path, message })),
+      };
+    }
+    captured.length = 0;
+    const ctx = createMockContext({ errors: target.errors } as never);
+    const settled = await Promise.resolve(target.handler(parsed.data as never, ctx as never)).then(
+      () => 'resolved' as const,
+      (error: unknown) =>
+        error instanceof McpError
+          ? { code: error.code, reason: error.data?.reason }
+          : { thrown: String(error) },
+    );
+    return { parsed: true, queries: [...captured], settled };
+  }
+
+  /**
+   * Send a case's input each blank value (and, for a required text input, each
+   * invisible-only one), and report every call that settles otherwise than it must:
+   * a required text input refused with its message alone; any other input either
+   * refused on that input alone, or settled exactly as the call omitting it.
+   */
+  async function blankMismatches({ id, target, build }: GateCase) {
+    const field = id.slice(target.name.length + 1).replace(/\[\]$/, '');
+    const running = Object.entries(RUNNING[target.name] ?? {}).filter(([key]) => key !== field);
+    const call = (value: string) => ({ ...build(value), ...Object.fromEntries(running) });
+    const omitted = await settle(
+      target,
+      Object.fromEntries(Object.entries(call('')).filter(([key]) => key !== field)),
+    );
+    const message = REQUIRED_TEXT[id];
+    const mismatches: { value: string; outcome: Outcome; expected: unknown }[] = [];
+    for (const value of [...BLANKS, ...(message ? INVISIBLE_ONLY : [])]) {
+      const outcome = await settle(target, call(value));
+      let expected: unknown = omitted;
+      if (message) {
+        expected = { parsed: false, issues: [{ path: [field], message }] };
+      } else if (!outcome.parsed) {
+        const onField = outcome.issues.every((issue) => issue.path[0] === field);
+        expected = outcome.issues.length > 0 && onField ? outcome : `issues on ${field} alone`;
+      }
+      if (!isDeepStrictEqual(outcome, expected)) {
+        mismatches.push({ value: codePoints(value), outcome, expected });
+      }
+    }
+    return { field, omitted, mismatches };
+  }
+
+  it.each(cases)(
+    '$id settles a blank value as omitting it does, or refuses it at parse',
+    async (gateCase) => {
+      const { field, omitted, mismatches } = await blankMismatches(gateCase);
+      const optional = (gateCase.target.schema.shape as Record<string, z.ZodType>)[
+        field
+      ]?.safeParse(undefined).success;
+      if (optional && !BASE[gateCase.target.name]?.exclusive.includes(field)) {
+        expect(
+          omitted.parsed && omitted.queries.length,
+          `${gateCase.id} omitted sends no query to compare against`,
+        ).toBeGreaterThan(0);
+      }
+      expect(mismatches).toEqual([]);
+    },
+  );
+
+  /** A tool with one optional filter, whose handler `onBlank` runs on a blank value. */
+  const blankProbe = (onBlank: () => Promise<void>): GateTarget => ({
+    name: 'probe',
+    schema: z.object({ term: z.string().optional().describe('Term.') }),
+    handler: (async (input: { term?: string }) => {
+      if (input.term !== undefined && input.term.trim() === '') await onBlank();
+      await getCellarSparqlService().query('SELECT ?s WHERE { ?s ?p ?o . }', {} as never);
+    }) as never,
+  });
+
+  it('fails a blank optional filter its handler throws on, before any query', async () => {
+    const [gateCase] = casesFor(
+      blankProbe(async () => {
+        throw new McpError(JsonRpcErrorCode.ValidationError, 'term is blank');
+      }),
+    );
+    const { mismatches } = await blankMismatches(gateCase as GateCase);
+    expect(mismatches).toHaveLength(BLANKS.length);
+    expect(mismatches[0]).toMatchObject({
+      outcome: {
+        parsed: true,
+        queries: [],
+        settled: { code: JsonRpcErrorCode.ValidationError },
+      },
+      expected: { parsed: true, settled: 'resolved' },
+    });
+  });
+
+  it('passes a blank optional filter its handler reads as unset', async () => {
+    const [gateCase] = casesFor(blankProbe(async () => {}));
+    expect((await blankMismatches(gateCase as GateCase)).mismatches).toEqual([]);
+  });
+
+  it.each([...BLANKS, ...INVISIBLE_ONLY].map((value) => [codePoints(value), value]))(
+    'eurlex_comparative_analysis.domain refuses %s at parse, with its own message',
+    (_label, domain) => {
+      const parsed = eurlex_comparative_analysis.args?.safeParse({ domain });
+
+      expect(parsed?.success).toBe(false);
+      expect(parsed?.error?.issues.map(({ path, message }) => ({ path, message }))).toStrictEqual([
+        {
+          path: ['domain'],
+          message: 'domain must name a policy domain, not empty or whitespace only.',
+        },
+      ]);
     },
   );
 });

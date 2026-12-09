@@ -17,6 +17,7 @@ import {
   escapeMarkdownHeading,
   renderNoticeBlockquote,
 } from '@/mcp-server/tools/markdown-render.js';
+import { nonBlankText } from '@/mcp-server/tools/non-blank-text.js';
 import { EUROVOC_CONCEPT_NAMESPACE } from '@/services/cellar-sparql/cdm-labels.js';
 import {
   CellarSparqlService,
@@ -46,12 +47,9 @@ export const eurlex_browse_subjects = tool('eurlex_browse_subjects', {
     'Search the EuroVoc thesaurus, resolving a keyword into concept URIs usable in the eurovoc_concept subject filter of eurlex_search_documents. CELLAR indexes no judgment, order, or Advocate General opinion of the Court of Justice or General Court by EuroVoc concept; only EFTA Court judgments carry one, so search case law by subject with eurlex_get_cases subject. Matches both preferred and alternative (non-preferred) labels, so a common synonym reaches the concept it stands for. Returns each concept URI, its preferred label in the requested language, code, broader (parent) label, and the alternative label that matched when one did. Concepts with an exact label match come first, then those whose label or one of its words starts with the keyword, then other substring matches, each group ordered by preferred label.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z.object({
-    keyword: z
-      .string()
-      .min(1)
-      .describe(
-        'Search term matched against EuroVoc preferred and alternative concept labels (e.g. "privacy", "agriculture", "product liability").',
-      ),
+    keyword: nonBlankText('keyword must be a search term, not empty or whitespace only.').describe(
+      'Search term matched against EuroVoc preferred and alternative concept labels (e.g. "privacy", "agriculture", "product liability").',
+    ),
     language: z
       .string()
       .overwrite(normalizeLanguageCode)
@@ -113,7 +111,7 @@ export const eurlex_browse_subjects = tool('eurlex_browse_subjects', {
     has_more: z
       .boolean()
       .describe(
-        'True only when CELLAR returned an additional valid row beyond this page. False on a page that ends at row 10,000, the last one CELLAR sorts; its notice says whether more may match.',
+        'True only when CELLAR returned an additional valid row beyond this page and next_offset continues it. False on a page that ends at row 10,000, the last one CELLAR sorts, and on a text-index fallback page, which no later page continues; the notice of either says whether more may match.',
       ),
     next_offset: z
       .number()
@@ -132,7 +130,7 @@ export const eurlex_browse_subjects = tool('eurlex_browse_subjects', {
       .string()
       .optional()
       .describe(
-        'Guidance for the next call: on an empty first page, the keyword and language that matched nothing and how to broaden them; on a page with more rows, the offset to continue from; on a page ending at row 10,000, that no later page can be read and how to narrow the keyword; when the full substring scan times out and the text-index fallback answers instead, that only full-word/exact-phrase matches are returned.',
+        'Guidance for the next call: on an empty first page, the keyword and language that matched nothing and how to broaden them; on a page with more rows, the offset to continue from; on a page ending at row 10,000, that no later page can be read and how to narrow the keyword; when the full substring scan times out and the text-index fallback answers instead, that only full-word/exact-phrase matches are returned, and when more of them match than limit, that the list was cut there.',
       ),
     limit_clamp: limitClampEnrichment,
   },
@@ -185,9 +183,10 @@ export const eurlex_browse_subjects = tool('eurlex_browse_subjects', {
       );
     }
     const svc = getCellarSparqlService();
-    const pageLimit = clampLimit(ctx, input.limit, Math.min(MAX_PAGE_SIZE, svc.maxResults));
-    const keyword = input.keyword.toLowerCase().trim();
-    const lang = input.language.toLowerCase().trim() || 'en';
+    const maxPageLimit = Math.min(MAX_PAGE_SIZE, svc.maxResults);
+    const pageLimit = clampLimit(ctx, input.limit, maxPageLimit);
+    const keyword = input.keyword.toLowerCase();
+    const lang = input.language.toLowerCase();
 
     /**
      * GROUP BY collapses two independent to-many joins that otherwise emit one row
@@ -284,6 +283,9 @@ ${conceptOptionals}
        * and aborts the in-flight `bif:contains` fetch immediately so a slow stopword
        * lookup never delays a completed substring page. Fallback fires only on
        * substring `sparql_timeout` at `offset === 0` with non-empty index hits.
+       *
+       * It asks for one sentinel row past the page, so a page that cuts full-word
+       * matches at `limit` says so (#229).
        */
       const bifSparql = `
 ${selectProjection} WHERE {
@@ -297,7 +299,7 @@ ${selectProjection} WHERE {
   ?concept skos:prefLabel ?label .
   FILTER(LANG(?label) = "${lang}")
 ${conceptOptionals}
-} GROUP BY ?concept ?label ORDER BY ?tier ?label ?concept LIMIT ${pageLimit}`;
+} GROUP BY ?concept ?label ORDER BY ?tier ?label ?concept LIMIT ${pageLimit + 1}`;
 
       const bifController = new AbortController();
       const bifCtx = {
@@ -344,15 +346,34 @@ ${conceptOptionals}
     });
 
     /**
+     * A fallback page reads its sentinel row as a cut, never as a next page (#229): the
+     * next offset would run the substring scan alone, over a different row set.
+     */
+    const page = readWindowedPage(bindings.length, input.offset, pageLimit);
+    const hasMore = page.hasMore && !usedFallback;
+
+    /**
      * Zero hits is an answer, not a failure (#112): an empty first page returns the
      * same shape as a page past the end, plus a notice naming the keyword and how to
      * broaden it, and a retry in English only when the search was in another language.
      * A page past the end stays silent — the caller already has rows.
      */
     if (usedFallback) {
-      ctx.enrich.notice(
-        'The full substring scan timed out on CELLAR, so this partial list returns only full-word and exact-phrase matches from the text index (mid-word substrings and short prefixes may be omitted). Retry the search to fetch the full substring list.',
-      );
+      const scope =
+        'The full substring scan timed out on CELLAR, so this partial list returns only full-word and exact-phrase matches from the text index (mid-word substrings and short prefixes may be omitted)';
+      if (page.hasMore) {
+        const higherLimit =
+          pageLimit < maxPageLimit
+            ? `; a higher limit (up to ${maxPageLimit}) also returns more of these matches if the scan times out again`
+            : '';
+        ctx.enrich.truncated({
+          shown: pageLimit,
+          cap: pageLimit,
+          guidance: `${scope}, and more of those matches exist than the ${pageLimit} shown; no later page continues this list. Retry the search to fetch the full substring list, which can be paged${higherLimit}.`,
+        });
+      } else {
+        ctx.enrich.notice(`${scope}. Retry the search to fetch the full substring list.`);
+      }
     } else if (bindings.length === 0 && input.offset === 0) {
       const broaden =
         lang === 'en'
@@ -363,9 +384,6 @@ ${conceptOptionals}
       );
     }
 
-    const { hasMore, atWindowEnd } = usedFallback
-      ? { hasMore: false, atWindowEnd: false }
-      : readWindowedPage(bindings.length, input.offset, pageLimit);
     const concepts = bindings.slice(0, pageLimit).map((b) => {
       const entry: {
         concept_uri: string;
@@ -392,7 +410,7 @@ ${conceptOptionals}
         cap: pageLimit,
         guidance: `More concepts match beyond this page; call again with offset=${input.offset + pageLimit}.`,
       });
-    } else if (atWindowEnd) {
+    } else if (page.atWindowEnd) {
       ctx.enrich.notice(
         'This page ends at row 10,000, the last row CELLAR sorts for one search, so no later page can be read and more concepts may match. Use a more specific keyword to reach them.',
       );

@@ -63,6 +63,13 @@ function makeBinding(
 
 const RESOURCE_TYPE = 'http://publications.europa.eu/resource/authority/resource-type/';
 
+/** Call the tool with arguments as a client sends them, keys the schema omits included. */
+const callTool = (args: Record<string, unknown>) =>
+  runToolContract(eurlex_lookup_celex, args as z.input<typeof eurlex_lookup_celex.input>);
+const sentQueries = () => mockQuery.mock.calls.map((c) => c[0] as string);
+const contentText = (result: { content: unknown[] }) =>
+  result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+
 describe('eurlex_lookup_celex', () => {
   beforeEach(() => {
     mockQuery.mockReset();
@@ -1437,6 +1444,267 @@ describe('eurlex_lookup_celex', () => {
       },
       CPU_TIMED_TEST_TIMEOUT_MS,
     );
+
+    // --- #224: compound domain lists and the ECSC rule ---
+
+    describe('compound domain lists and the ECSC rule (#224)', () => {
+      /** CELLAR holds each CELEX in `celex`: a lookup answers one row for each held CELEX it names. */
+      function holdsEach(...celex: string[]): void {
+        mockQuery.mockImplementation(async (q: string) =>
+          celex
+            .filter((c) => q.includes(`"${c}"^^xsd:string`))
+            .map((c) => makeBinding(c, { type: `${RESOURCE_TYPE}DEC`, canonical: true })),
+        );
+      }
+
+      it.each([
+        ['Regulation (EU, Euratom) 2024/2509', '32024R2509'],
+        ['Decision (EU, Euratom) 2020/2053', '32020D2053'],
+        ['Council Decision 2014/335/EU, Euratom', '32014D0335'],
+        ['Regulation (EEC, Euratom, ECSC) No 259/68', '31968R0259'],
+        ['Council Regulation (EC, Euratom) No 2988/95', '31995R2988'],
+        ['Regulation (EURATOM, EEC) No 1588/90', '31990R1588'],
+        ['Directive 96/4/EC, Euratom', '31996L0004'],
+        ['Decision 94/1/EC, ECSC', '31994D0001'],
+        ['Council Decision 94/149/ECSC, EC', '31994D0149'],
+        ['Decision 2002/262/EC,ECSC,Euratom', '32002D0262'],
+        ['Council Decision 1999/291/EC, ECSC, Euratom', '31999D0291'],
+        ['Decision 2005/296/CFSP, JHA', '32005D0296'],
+      ])('resolves the compound citation %j to %s in one CELEX query', async (citation, celex) => {
+        holdsEach(celex);
+        const { result, queries } = await resolve(citation);
+
+        expect(result).toMatchObject({ found: true, celex_number: celex });
+        expect(queries).toHaveLength(1);
+        expect(queries[0]).toContain(`?work cdm:resource_legal_id_celex "${celex}"^^xsd:string .`);
+      });
+
+      it.each([
+        'Decision (EU, Euratom) 2020/2053',
+        'Decision (EU,Euratom) 2020/2053',
+        'Decision (EURATOM, EU) 2020/2053',
+        'Decision (eu, euratom) 2020/2053',
+        'Decision (EU , Euratom) 2020/2053',
+        'Decision (EU, Euratom ) 2020/2053',
+        'Decision 2020/2053/EU, Euratom',
+        'Decision 2020/2053/EU,Euratom',
+        'Decision 2020/2053/Euratom, EU',
+        'Decision 2020/2053/EURATOM , EU',
+        'Council Decision (EU, Euratom) 2020/2053 of 14 December 2020 on the system of own resources',
+        'Decision 2020/2053/EU, Euratom (OJ L 424, 15.12.2020, p. 1)',
+        'Decision (EU, Euratom) 2020/2053.',
+      ])('reads %j as Decision 2020/2053, whatever the list spelling', async (citation) => {
+        holdsEach('32020D2053');
+        const { result, queries } = await resolve(citation);
+
+        expect(result).toMatchObject({ found: true, celex_number: '32020D2053' });
+        expect(queries).toEqual([expect.stringContaining('"32020D2053"^^xsd:string')]);
+      });
+
+      it('reads a list of four domains, the most it accepts', async () => {
+        holdsEach('31968R0259');
+        const { result } = await resolve('Regulation (EEC, Euratom, ECSC, EC) No 259/68');
+
+        expect(result).toMatchObject({ found: true, celex_number: '31968R0259' });
+      });
+
+      it.each([
+        'Regulation (EU, EC, EEC, Euratom, ECSC) 2024/2509',
+        'Decision 2014/335/EU, EC, EEC, Euratom, ECSC',
+        'Regulation (EU, Euratum) 2024/2509',
+        'Regulation (ECSC, ECC, Euratom) No 1860/76',
+        'Regulation (ECSC EEC, Euratom) No 3735/85',
+        'Decision 2014/335/EU Euratom',
+        'Regulation (EU,, Euratom) 2024/2509',
+        'Regulation (EU, Euratom,) 2024/2509',
+        'Regulation (, EU) 2024/2509',
+        'Decision 2014/335/EU, Euratom,',
+        'Decision 98/682/EC, Euratom, appointing',
+        'Directive 95/46/EC, Regulation (EU) 2016/679',
+      ])('raises ambiguous_identifier for %j with no CELLAR call', async (identifier) => {
+        await expect(resolve(identifier)).rejects.toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'ambiguous_identifier' },
+        });
+        expect(mockQuery).not.toHaveBeenCalled();
+      });
+
+      /**
+       * A Decision whose sole domain is ECSC: `No` first is `S`; year first is `D` when
+       * CELLAR holds it and `S` otherwise, both sent in the one lookup the citation costs.
+       */
+      it.each<[string, string[], string]>([
+        ['Commission Decision 2002/938/ECSC', ['32002D0938'], '32002D0938'],
+        ['Decision 80/257/ECSC', ['31980D0257', '31980S0257'], '31980D0257'],
+        ['Decision (ECSC) 80/257', ['31980D0257', '31980S0257'], '31980D0257'],
+        ['Decision 73/287/ECSC', ['31973S0287'], '31973S0287'],
+        ['Commission Decision 1999/353/ECSC', ['31999S0353'], '31999S0353'],
+      ])(
+        'reads the year-first sole-ECSC Decision %j, CELLAR holding %j, as %s in one request',
+        async (citation, held, celex) => {
+          holdsEach(...held);
+          const { result, queries } = await resolve(citation);
+
+          expect(result).toMatchObject({ found: true, celex_number: celex });
+          expect(queries).toHaveLength(1);
+          const [year, number] = [celex.slice(1, 5), celex.slice(6)];
+          expect(queries[0]).toContain(
+            `VALUES ?celexNumber { "3${year}D${number}"^^xsd:string "3${year}S${number}"^^xsd:string }`,
+          );
+        },
+      );
+
+      it.each([
+        ['Decision 73/287/ECSC', '31973S0287'],
+        ['Commission Decision 1999/353/ECSC', '31999S0353'],
+      ])(
+        'keeps resolving %j, filed under S with no D twin, to %s in one request',
+        async (citation, celex) => {
+          holdsEach(celex);
+          const { result, queries } = await resolve(citation);
+
+          expect(result).toMatchObject({ found: true, celex_number: celex });
+          expect(queries).toHaveLength(1);
+        },
+      );
+
+      it('reads a No-first sole-ECSC Decision as S alone, never sending D', async () => {
+        holdsEach('31993S3632', '31993D3632');
+        const { result, queries } = await resolve('Decision No 3632/93/ECSC');
+
+        expect(result).toMatchObject({ found: true, celex_number: '31993S3632' });
+        expect(queries).toHaveLength(1);
+        expect(queries[0]).not.toContain('31993D3632');
+      });
+
+      /**
+       * CELLAR's own English title of 31978S1981 opens "Commission Decision (EEC) No
+       * 1981/78/ECSC", and it holds no 31978D1981: a No-first Decision naming ECSC
+       * beside another domain is filed S, as v0.21.1 read it.
+       */
+      it('reads a No-first Decision naming ECSC beside another domain as S alone', async () => {
+        holdsEach('31978S1981');
+        const { result, queries } = await resolve('Commission Decision (EEC) No 1981/78/ECSC');
+
+        expect(result).toMatchObject({ found: true, celex_number: '31978S1981' });
+        expect(queries).toHaveLength(1);
+        expect(queries[0]).not.toContain('31978D1981');
+      });
+
+      it('names both CELEX tried when CELLAR holds neither, then checks the D form one convention away', async () => {
+        holdsEach();
+        const { result, ctx, queries } = await resolve('Decision 1980/9999/ECSC');
+
+        expect(result).toEqual({ found: false });
+        expect(getEnrichment(ctx).notice).toContain(
+          'No CELLAR work matches CELEX 31980D9999 or 31980S9999 (parsed from "Decision 1980/9999/ECSC").',
+        );
+        expect(queries).toHaveLength(2);
+        expect(queries[1]).toContain('"31980D9999(01)"^^xsd:string');
+      });
+
+      it.each([
+        ['Decision (EU, Euratom) 2020/2053', '32020D2053'],
+        ['Council Decision 2014/335/EU, Euratom', '32014D0335'],
+        ['Decision 80/257/ECSC', '31980D0257'],
+      ])('carries %j through both surfaces as %s', async (identifier, celex) => {
+        holdsEach('32020D2053', '32014D0335', '31980D0257', '31980S0257');
+        const result = await runToolContract(eurlex_lookup_celex, { identifier });
+        const text = result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toMatchObject({ found: true, celex_number: celex });
+        expect(text).toContain(`**CELEX:** ${celex}`);
+        expect(text).not.toContain('31980S0257');
+      });
+
+      it('names both CELEX tried on both surfaces of a miss', async () => {
+        holdsEach();
+        const result = await runToolContract(eurlex_lookup_celex, {
+          identifier: 'Decision 1980/9999/ECSC',
+        });
+        const text = result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toMatchObject({ found: false });
+        expect(String((result.structuredContent as { notice?: string }).notice)).toContain(
+          'CELEX 31980D9999 or 31980S9999',
+        );
+        expect(text).toContain('31980D9999 or 31980S9999');
+      });
+
+      /**
+       * The list grammar reads caller-sized text. Timed through the handler, which runs
+       * every auto-branch reader, in thread CPU at each doubling from 5k to 320k
+       * characters, each size bounded before the next runs and its outcome asserted. A
+       * measurement is the least of five batches, a batch running the input enough times
+       * to read about 80k characters; the 5k baseline is timed again beside each larger
+       * size, and the full 64× span over the slowest baseline stays under 256×. The body
+       * never yields to a timer, so Vitest's timeout could only fail linear work under
+       * load: it is off, and the per-size bound stops a super-linear regression.
+       */
+      it.each<[string, (n: number) => string]>([
+        ['an unclosed list', (n) => `Regulation (${'EU, '.repeat(n / 4)}`],
+        [
+          'whitespace runs on both sides of a comma',
+          (n) => `Regulation (EU${' '.repeat(n / 2)},${' '.repeat(n / 2)}Euratom 2024/2509`,
+        ],
+        [
+          'whitespace runs on both sides of a trailing comma',
+          (n) => `Decision 2014/335/EU${' '.repeat(n / 2)},${' '.repeat(n / 2)}x`,
+        ],
+        ['space-separated tokens in an unclosed list', (n) => `Decision (${'EU '.repeat(n / 3)}`],
+        [
+          'space-separated trailing tokens and a stray character',
+          (n) => `Decision 2014/335/${'EU '.repeat(n / 3)}x`,
+        ],
+        ['a comma run', (n) => `Decision (EU${','.repeat(n)}x) 2020/2053`],
+        ['a trailing comma run', (n) => `Decision 2014/335/EU${','.repeat(n)}x`],
+        [
+          'a trailing list, a whitespace run, and a stray character',
+          (n) => `Decision 2014/335/EU, Euratom${' '.repeat(n)}x`,
+        ],
+        [
+          'one long line ending in a break',
+          (n) => `Decision 2014/335/EU, Euratom${' of x'.repeat(n / 5)}\ny`,
+        ],
+        ['breaks throughout', (n) => `Decision (EU, Euratom${'  \r\n'.repeat(n / 4)}x`],
+      ])(
+        'reads a domain list in linear time: %s',
+        async (_label, shape) => {
+          const ctx = createMockContext({ errors: eurlex_lookup_celex.errors });
+          const time = async (size: number) => {
+            const input = eurlex_lookup_celex.input.parse({ identifier: shape(size) });
+            await expect(eurlex_lookup_celex.handler(input, ctx)).rejects.toMatchObject({
+              data: { reason: 'ambiguous_identifier' },
+            });
+            const calls = Math.max(1, Math.round(80_000 / size));
+            const batch = await bestCpuMs(async () => {
+              for (let call = 0; call < calls; call++) {
+                await Promise.resolve(eurlex_lookup_celex.handler(input, ctx)).catch(
+                  () => undefined,
+                );
+              }
+            });
+            expect(batch, `${size} characters: ${batch.toFixed(3)} ms CPU`).toBeLessThan(150);
+            return batch / calls;
+          };
+          const baselines: number[] = [];
+          const timings: number[] = [];
+          for (const size of [10_000, 20_000, 40_000, 80_000, 160_000, 320_000]) {
+            baselines.push(await time(5_000));
+            timings.push(await time(size));
+          }
+          const largest = timings.at(-1) ?? 0;
+          expect(
+            largest / Math.max(...baselines, 0.001),
+            JSON.stringify({ baselines, timings }),
+          ).toBeLessThan(256);
+          expect(mockQuery).not.toHaveBeenCalled();
+        },
+        0,
+      );
+    });
   });
 
   // --- #170: Official Journal references ---
@@ -2500,14 +2768,6 @@ describe('eurlex_lookup_celex', () => {
   // --- #194: the keys callers guess for identifier ---
 
   describe('input aliases (#194)', () => {
-    const contentText = (result: { content: unknown[] }) =>
-      result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
-    const sentQueries = () => mockQuery.mock.calls.map((c) => c[0] as string);
-
-    /** Call the tool with arguments as a client sends them, keys the schema omits included. */
-    const callTool = (args: Record<string, unknown>) =>
-      runToolContract(eurlex_lookup_celex, args as z.input<typeof eurlex_lookup_celex.input>);
-
     /** CELLAR holds the GDPR and Directive 95/46/EC alone. */
     beforeEach(() => {
       mockQuery.mockImplementation(async (q: string) => {
@@ -3119,4 +3379,240 @@ describe('eurlex_lookup_celex reads every row of the resolved work (#197, #202)'
       expect(readCommonMark(text)).toContain(`⟨strong⟩Title:⟨/strong⟩ ${title}`);
     });
   });
+});
+
+// --- #223: a blank identifier is refused at parse; a padded one is the same lookup ---
+
+describe('eurlex_lookup_celex blank and padded identifier (#223)', () => {
+  const literal = (value: string) => ({ type: 'literal', value });
+
+  /**
+   * CELLAR holding the GDPR (also as the act starting OJ L 119, 4.5.2016, p. 1),
+   * Article 102 of the consolidated TFEU, and the judgment carrying ECLI:EU:C:2014:317.
+   */
+  beforeEach(() => {
+    mockQuery.mockReset();
+    mockQuery.mockImplementation(async (q: string) => {
+      if (q.includes('"ECLI:EU:C:2014:317"')) {
+        return [
+          makeBinding('62012CJ0131', {
+            type: `${RESOURCE_TYPE}JUDG`,
+            ecli: 'ECLI:EU:C:2014:317',
+            canonical: true,
+          }),
+        ];
+      }
+      if (q.includes('"oj:JOL_2016_119_R"^^xsd:string')) {
+        return [
+          {
+            published: literal('2016-05-04'),
+            englishPaged: literal('1'),
+            celex: literal('32016R0679'),
+            english: literal('1'),
+          },
+        ];
+      }
+      for (const [celex, type] of [
+        ['32016R0679', 'REG'],
+        ['12016E102', 'TREATY'],
+      ] as const) {
+        if (q.includes(`"${celex}"^^xsd:string`)) {
+          return [makeBinding(celex, { type: `${RESOURCE_TYPE}${type}`, canonical: true })];
+        }
+      }
+      return [];
+    });
+  });
+
+  it.each(
+    (['identifier', 'citation'] as const).flatMap((key) =>
+      (['auto', 'celex', 'eli', 'ecli'] as const).flatMap((type) =>
+        ['', ' ', '   ', '\t'].map((blank) => [key, type, blank] as const),
+      ),
+    ),
+  )(
+    'refuses %s under identifier_type %s: %j at parse, before any CELLAR request',
+    async (key, type, blank) => {
+      const message =
+        'identifier: identifier must be the citation to resolve, not empty or whitespace only.';
+
+      const result = await callTool({ [key]: blank, identifier_type: type });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.InvalidParams, message: expect.stringContaining(message) },
+      });
+      expect(contentText(result)).toContain(message);
+      expect(mockQuery).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['a CELEX', '32016R0679', true],
+    ['an OJ citation', 'Regulation (EU) 2016/679', true],
+    ['an ECLI', 'ECLI:EU:C:2014:317', true],
+    ['an Official Journal reference', 'OJ L 119, 4.5.2016, p. 1', true],
+    ['a treaty-article citation', 'Article 102 TFEU', true],
+    ['a case number', 'C-131/12', false],
+  ])(
+    'looks up a padded %s as the trimmed one: the same queries, result, and content[]',
+    async (_label, identifier, found) => {
+      const plain = await callTool({ identifier });
+      const plainQueries = sentQueries();
+      mockQuery.mockClear();
+
+      const padded = await callTool({ identifier: ` ${identifier} ` });
+
+      expect(padded.isError).toBeFalsy();
+      expect(padded.structuredContent).toMatchObject({ found });
+      expect(sentQueries()).toStrictEqual(plainQueries);
+      expect(padded.structuredContent).toStrictEqual(plain.structuredContent);
+      expect(padded.content).toStrictEqual(plain.content);
+    },
+  );
+
+  it('looks up a padded citation alias as the trimmed identifier', async () => {
+    const plain = await callTool({ identifier: 'Regulation (EU) 2016/679' });
+    const plainQueries = sentQueries();
+    mockQuery.mockClear();
+
+    const padded = await callTool({ citation: ' Regulation (EU) 2016/679 ' });
+
+    expect(padded.structuredContent).toMatchObject({ found: true, celex_number: '32016R0679' });
+    expect(sentQueries()).toStrictEqual(plainQueries);
+    expect(padded.structuredContent).toStrictEqual(plain.structuredContent);
+    expect(padded.content).toStrictEqual(plain.content);
+  });
+
+  it('answers a word forced to identifier_type "celex" found false, with its notice', async () => {
+    const result = await callTool({ identifier: 'hello', identifier_type: 'celex' });
+
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as { found: boolean; notice?: string };
+    expect(structured.found).toBe(false);
+    expect(structured.notice).toBe(
+      'No CELLAR work matches CELEX HELLO (parsed from "hello"). A CELEX reads {sector}{year}{type}{number} (e.g. 32016R0679); an OJ citation resolves when it names its act type and year (e.g. "Regulation (EU) 2016/679"). To find the act by title words or a partial CELEX, use eurlex_search_documents with keyword.',
+    );
+    expect(contentText(result)).toContain('No CELLAR work matches CELEX HELLO (parsed from');
+    expect(sentQueries()[0]).toContain('"HELLO"^^xsd:string');
+  });
+
+  /** Characters trim() keeps that show nothing, written by code point to stay legible. */
+  const ZWSP = String.fromCodePoint(0x200b);
+  const ZWJ = String.fromCodePoint(0x200d);
+  const NEL = String.fromCodePoint(0x85);
+  const SOH = String.fromCodePoint(0x01);
+  const WORD_JOINER = String.fromCodePoint(0x2060);
+  const MONGOLIAN_VOWEL_SEPARATOR = String.fromCodePoint(0x180e);
+  const TAG_SPACE = String.fromCodePoint(0xe0020);
+  const IDEOGRAPHIC_SPACE = String.fromCodePoint(0x3000);
+
+  /**
+   * An identifier of characters trim() keeps but that show nothing names nothing
+   * either. The table of such forms is in the lexical-safety gate; these cases prove
+   * the wiring under each identifier_type and the citation alias.
+   */
+  it.each([
+    ['identifier', 'auto', 'a zero-width space', ZWSP],
+    ['identifier', 'celex', 'NEL', NEL],
+    ['identifier', 'eli', 'a word joiner between spaces', ` ${WORD_JOINER} `],
+    ['identifier', 'ecli', 'a zero-width joiner', ZWJ],
+    ['citation', 'auto', 'the Mongolian vowel separator', MONGOLIAN_VOWEL_SEPARATOR],
+  ] as const)(
+    'refuses %s under identifier_type %s holding %s alone at parse, before any CELLAR request',
+    async (key, type, _label, invisible) => {
+      const message =
+        'identifier: identifier must be the citation to resolve, not empty or whitespace only.';
+
+      const result = await callTool({ [key]: invisible, identifier_type: type });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.InvalidParams, message: expect.stringContaining(message) },
+      });
+      expect(contentText(result)).toContain(message);
+      expect(mockQuery).not.toHaveBeenCalled();
+    },
+  );
+
+  it('reads a CELEX followed by a zero-width space as no format under "auto", as before', async () => {
+    const identifier = `32016R0679${ZWSP}`;
+
+    const result = await callTool({ identifier });
+
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        message: `Cannot determine format of identifier: ${identifier}`,
+        data: { reason: 'ambiguous_identifier' },
+      },
+    });
+    expect(contentText(result)).toContain(`Cannot determine format of identifier: ${identifier}`);
+    expect(mockQuery).not.toHaveBeenCalled();
+  });
+
+  it('looks up a CELEX followed by a zero-width space as sent under "celex", as before', async () => {
+    const identifier = `32016R0679${ZWSP}`;
+
+    const result = await callTool({ identifier, identifier_type: 'celex' });
+
+    expect(result.isError).toBeFalsy();
+    const notice = `No CELLAR work matches CELEX ${identifier}. A CELEX reads {sector}{year}{type}{number} (e.g. 32016R0679); an OJ citation resolves when it names its act type and year (e.g. "Regulation (EU) 2016/679"). To find the act by title words or a partial CELEX, use eurlex_search_documents with keyword.`;
+    expect(result.structuredContent).toStrictEqual({ found: false, notice });
+    expect(contentText(result)).toContain(`No CELLAR work matches CELEX ${identifier}.`);
+    expect(sentQueries()).toHaveLength(1);
+    expect(sentQueries()[0]).toContain(
+      `?work cdm:resource_legal_id_celex "${identifier}"^^xsd:string .`,
+    );
+  });
+
+  /**
+   * The visible-character check reads the whole value when it finds none. Timed through
+   * the input schema, in thread CPU at each doubling from 5k to 320k characters, each
+   * size's outcome asserted and its time bounded before the next runs. A measurement is
+   * the least of five batches, a batch parsing the value enough times to read about 80k
+   * characters; the 5k baseline is timed again beside each larger size, and the full 64×
+   * span over the slowest baseline stays under 256×. The body never yields to a timer,
+   * so Vitest's timeout could only fail linear work under load: it is off, and the
+   * per-size bound stops a super-linear regression.
+   */
+  it.each<[string, (n: number) => string, boolean]>([
+    ['one long line ending in a break', (n) => `${ZWSP.repeat(n - 2)}\ny`, true],
+    ['breaks throughout', (n) => `${ZWSP}${'  \r\n'.repeat(n / 4 - 1)}${ZWSP}`, false],
+    ['a run of one control', (n) => NEL.repeat(n), false],
+    ['a run of astral format characters', (n) => TAG_SPACE.repeat(n / 2), false],
+    [
+      'a run mixing every class',
+      (n) => `${ZWSP}${NEL}${IDEOGRAPHIC_SPACE}${SOH}`.repeat(n / 4),
+      false,
+    ],
+  ])(
+    'checks for a visible character in linear time: %s',
+    async (_label, shape, accepted) => {
+      const time = async (size: number) => {
+        const input = { identifier: shape(size) };
+        expect(eurlex_lookup_celex.input.safeParse(input).success).toBe(accepted);
+        const calls = Math.max(1, Math.round(80_000 / size));
+        const batch = await bestCpuMs(() => {
+          for (let call = 0; call < calls; call++) eurlex_lookup_celex.input.safeParse(input);
+        });
+        expect(batch, `${size} characters: ${batch.toFixed(3)} ms CPU`).toBeLessThan(150);
+        return batch / calls;
+      };
+      const baselines: number[] = [];
+      const timings: number[] = [];
+      for (const size of [10_000, 20_000, 40_000, 80_000, 160_000, 320_000]) {
+        baselines.push(await time(5_000));
+        timings.push(await time(size));
+      }
+      const largest = timings.at(-1) ?? 0;
+      expect(
+        largest / Math.max(...baselines, 0.001),
+        JSON.stringify({ baselines, timings }),
+      ).toBeLessThan(256);
+      expect(mockQuery).not.toHaveBeenCalled();
+    },
+    0,
+  );
 });

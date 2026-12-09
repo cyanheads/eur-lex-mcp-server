@@ -150,13 +150,15 @@ const LANGUAGE_OF_ISO_639_2: ReadonlyMap<string, EurLexLanguage> = new Map([
 ]);
 
 /**
- * A language input with a three-letter ISO 639-2 code — one of the 24 terminological
- * codes CELLAR itself uses (`fra`, `deu`) or a bibliographic one (`fre`, `ger`), in
- * any case — read as its two-letter EUR-Lex code, upper-cased (#195). Every other
- * value is returned unchanged, so the field's own check still decides it.
+ * A language input, trimmed (#231), with a three-letter ISO 639-2 code — one of the
+ * 24 terminological codes CELLAR itself uses (`fra`, `deu`) or a bibliographic one
+ * (`fre`, `ger`), in any case — read as its two-letter EUR-Lex code, upper-cased
+ * (#195). Every other value is returned trimmed, so the field's own check still
+ * decides it: a blank one trims to `""`, which no field accepts.
  */
 export function normalizeLanguageCode(value: string): string {
-  return (value.length === 3 && LANGUAGE_OF_ISO_639_2.get(value.toLowerCase())) || value;
+  const code = value.trim();
+  return (code.length === 3 && LANGUAGE_OF_ISO_639_2.get(code.toLowerCase())) || code;
 }
 
 /**
@@ -174,6 +176,17 @@ const ACCEPT_BY_FORMAT: Record<WireFormat, readonly string[]> = {
  * answered 404, since acts CELLAR serves as XML or a 300 index never need it.
  */
 const FORMEX_PACKAGE_ACCEPT = 'application/zip;mtype=fmx4';
+
+/**
+ * The PDF locations of a work, negotiated in one request (#227). CELLAR matches each
+ * item's stored mime type exactly: bare `application/pdf` misses an item stored as
+ * `application/pdf;type=pdfa1b` (the scanned Official Journal acts whose HTML omits
+ * tables), so every typed form an item on a CELEX work carries is named. `pdf1x` is
+ * not: CELLAR serves those items under bare `application/pdf`, and `type=pdf1x`
+ * answers 404.
+ */
+const PDF_ACCEPT =
+  'application/pdf, application/pdf;type=pdfa1a, application/pdf;type=pdfa1b, application/pdf;type=pdfa2a, application/pdf;type=pdfx';
 
 /** How long a served body stays cached (#127): CELLAR text per CELEX is effectively immutable. */
 const BODY_CACHE_TTL_MS = 60 * 60 * 1000;
@@ -576,7 +589,7 @@ export class EurLexContentService {
     let indexBody: string | undefined;
     try {
       response = await fetch(url, {
-        headers: { Accept: 'application/pdf', 'Accept-Language': LANGUAGE_TO_ISO_639_2[language] },
+        headers: { Accept: PDF_ACCEPT, 'Accept-Language': LANGUAGE_TO_ISO_639_2[language] },
         signal,
         redirect: 'follow',
       });

@@ -24,6 +24,7 @@ import {
 import {
   type ContentFormat,
   EurLexContentService,
+  normalizeLanguageCode,
 } from '@/services/eurlex-content/eurlex-content-service.js';
 import { htmlToMarkdown } from '@/services/eurlex-content/html-to-markdown.js';
 import { AWS_WAF_CHALLENGE_HTML } from '../fixtures/aws-waf-challenge.js';
@@ -89,6 +90,34 @@ function headersOf(call: unknown[] | undefined): Record<string, string> {
 }
 
 /**
+ * The `Accept` of the one PDF discovery request (#227): every PDF mime type CELLAR
+ * stores an item under on a work that has a CELEX, but `pdf1x`, which it serves
+ * under bare `application/pdf`.
+ */
+const PDF_ACCEPT =
+  'application/pdf, application/pdf;type=pdfa1a, application/pdf;type=pdfa1b, application/pdf;type=pdfa2a, application/pdf;type=pdfx';
+
+/**
+ * CELLAR's negotiation for one stored PDF item: a 303 to the item, followed — the
+ * item answers with its stored mime type — when one media range of the request
+ * names that type exactly, else a 404, as CELLAR answers bare `application/pdf`
+ * for an item stored as `application/pdf;type=pdfa1b`. Any other request gets
+ * `body`. The item's bytes are a stream nobody should read.
+ */
+function negotiatePdfItem(stored: string, itemUrl: string, body: string) {
+  return async (_url: string, options: { headers: Record<string, string> }) => {
+    const ranges = options.headers.Accept!.split(',').map((range) => range.replace(/\s+/g, ''));
+    if (!ranges.some((range) => range.startsWith('application/pdf'))) return new Response(body);
+    if (!ranges.includes(stored)) return new Response(null, { status: 404 });
+    const pdf = new Response(new ReadableStream(), {
+      headers: { 'Content-Type': `${stored};charset=UTF-8` },
+    });
+    Object.defineProperty(pdf, 'url', { value: itemUrl });
+    return pdf;
+  };
+}
+
+/**
  * A mock `fetch` for the multi-part path: the CELEX URL yields the given 300
  * index, each part URL matched by a key substring yields that factory's response,
  * and any other URL 404s. Factories build a fresh `Response` per call so bodies
@@ -138,7 +167,7 @@ describe('EurLexContentService', () => {
     async (format) => {
       const source = `<html><body><p>${'ordinary text '.repeat(12)}&gt;TABLE&gt; &gt;TABLE&gt;</p></body></html>`;
       mockFetch.mockImplementation(async (_url, options) =>
-        options.headers.Accept === 'application/pdf'
+        options.headers.Accept === PDF_ACCEPT
           ? new Response(null, { status: 404 })
           : new Response(source),
       );
@@ -154,7 +183,7 @@ describe('EurLexContentService', () => {
   it('discovers only explicitly advertised PDF streams and isolates cached metadata', async () => {
     const url = 'http://publications.europa.eu/resource/cellar/example.0004.02/DOC_1';
     mockFetch.mockImplementation(async (_url, options) =>
-      options.headers.Accept === 'application/pdf'
+      options.headers.Accept === PDF_ACCEPT
         ? new Response(
             `<ul><li title="item"><a href="${url}">PDF</a><ul><li title="stream_name">original.pdf</li></ul></li><li title="item"><a href="https://example.org/other">other</a><li title="stream_name">other.pdf</li></li></ul>`,
             { status: 300 },
@@ -164,7 +193,10 @@ describe('EurLexContentService', () => {
     const service = makeService();
     const first = await service.fetchContent('32000L0060', 'FR', 'html', createMockContext());
     expect(first.alternativeRepresentations).toEqual([{ format: 'pdf', language: 'FR', url }]);
-    expect(headersOf(mockFetch.mock.calls[1])['Accept-Language']).toBe('fra');
+    expect(headersOf(mockFetch.mock.calls[1])).toEqual({
+      Accept: PDF_ACCEPT,
+      'Accept-Language': 'fra',
+    });
     first.alternativeRepresentations![0]!.url = 'changed';
     first.contentOmissions!.tables = 99;
     const cached = await service.fetchContent('32000L0060', 'FR', 'html', createMockContext());
@@ -176,7 +208,7 @@ describe('EurLexContentService', () => {
   it('fails optional PDF discovery softly but propagates caller cancellation', async () => {
     const source = `<html><body>${'text '.repeat(25)}&gt;TABLE&gt;</body></html>`;
     mockFetch.mockImplementation(async (_url, options) => {
-      if (options.headers.Accept === 'application/pdf') throw new TypeError('network unavailable');
+      if (options.headers.Accept === PDF_ACCEPT) throw new TypeError('network unavailable');
       return new Response(source);
     });
     const result = await makeService().fetchContent(
@@ -189,7 +221,7 @@ describe('EurLexContentService', () => {
     expect(result.alternativeRepresentations).toBeUndefined();
     const controller = new AbortController();
     mockFetch.mockImplementation(async (_url, options) => {
-      if (options.headers.Accept === 'application/pdf') {
+      if (options.headers.Accept === PDF_ACCEPT) {
         controller.abort();
         throw new DOMException('cancelled', 'AbortError');
       }
@@ -211,7 +243,7 @@ describe('EurLexContentService', () => {
       throw failure;
     });
     mockFetch.mockImplementation(async (_url, options) =>
-      options.headers.Accept === 'application/pdf'
+      options.headers.Accept === PDF_ACCEPT
         ? new Response('<html>index</html>', { status: 300 })
         : new Response(`<html><body>${'text '.repeat(25)}&gt;TABLE&gt;</body></html>`),
     );
@@ -234,7 +266,7 @@ describe('EurLexContentService', () => {
     Object.defineProperty(pdf, 'url', { value: url });
     const read = vi.spyOn(pdf, 'arrayBuffer');
     mockFetch.mockImplementation(async (_url, options) =>
-      options.headers.Accept === 'application/pdf'
+      options.headers.Accept === PDF_ACCEPT
         ? pdf
         : new Response(`<html><body>${'text '.repeat(25)}&gt;TABLE&gt;</body></html>`),
     );
@@ -249,6 +281,45 @@ describe('EurLexContentService', () => {
     expect(read).not.toHaveBeenCalled();
   });
 
+  // Live CELLAR items, by the mime type each is stored under (#227).
+  it.each([
+    [
+      'application/pdf;type=pdfa1a',
+      '32016R0679',
+      'http://publications.europa.eu/resource/cellar/3e485e15-11bd-11e6-ba9a-01aa75ed71a1.0006.01/DOC_1',
+    ],
+    [
+      'application/pdf;type=pdfa1b',
+      '31992L0043',
+      'http://publications.europa.eu/resource/cellar/226d5e34-b115-4d2f-a54c-d66aa5385fda.0008.02/DOC_1',
+    ],
+    [
+      'application/pdf;type=pdfa2a',
+      '32026D0723',
+      'http://publications.europa.eu/resource/cellar/efa5d237-265a-11f1-a7dd-01aa75ed71a1.0006.01/DOC_1',
+    ],
+    [
+      'application/pdf;type=pdfx',
+      '52015SA0001',
+      'http://publications.europa.eu/resource/cellar/3b6f7a9f-9d32-4ef7-a087-156c5d9070a3.0010.02/DOC_1',
+    ],
+    [
+      'application/pdf',
+      '32024R1689',
+      'http://publications.europa.eu/resource/cellar/dc8116a1-3fe6-11ef-865a-01aa75ed71a1.0006.01/DOC_1',
+    ],
+  ])(
+    'discovers an item stored as %s (%s) in one request, its parameters read as a PDF',
+    async (stored, celex, url) => {
+      const body = `<html><body>${'text '.repeat(25)}&gt;TABLE&gt;</body></html>`;
+      mockFetch.mockImplementation(negotiatePdfItem(stored, url, body));
+      const result = await makeService().fetchContent(celex, 'EN', 'html', createMockContext());
+      expect(result).toMatchObject({ contentAvailable: true, contentOmissions: { tables: 1 } });
+      expect(result.alternativeRepresentations).toEqual([{ format: 'pdf', language: 'EN', url }]);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    },
+  );
+
   it('ends optional discovery after one three-second budget without retries', async () => {
     vi.useFakeTimers();
     const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
@@ -258,7 +329,7 @@ describe('EurLexContentService', () => {
     });
     try {
       mockFetch.mockImplementation(async (_url, options) => {
-        if (options.headers.Accept !== 'application/pdf')
+        if (options.headers.Accept !== PDF_ACCEPT)
           return new Response(`<html><body>${'text '.repeat(25)}&gt;TABLE&gt;</body></html>`);
         return new Promise((_resolve, reject) =>
           options.signal.addEventListener('abort', () => reject(options.signal.reason), {
@@ -308,7 +379,7 @@ describe('EurLexContentService', () => {
             );
             const source = `<html><body>${repeated}\n</body></html>`;
             mockFetch.mockImplementation(async (_url, options) =>
-              options.headers.Accept === 'application/pdf'
+              options.headers.Accept === PDF_ACCEPT
                 ? new Response(null, { status: 404 })
                 : new Response(source),
             );
@@ -1448,5 +1519,36 @@ ${strip(PACKAGE_ANNEX)}
       code: JsonRpcErrorCode.ServiceUnavailable,
       data: { reason: 'content_challenge' },
     });
+  });
+});
+
+/**
+ * The one table of what a `language` input reads as before each field's own check
+ * (#195, #231); eurlex_get_document and eurlex_browse_subjects tests prove only that
+ * each field runs it.
+ */
+describe('normalizeLanguageCode', () => {
+  it.each([
+    ['fra', 'FR'],
+    ['FRE', 'FR'],
+    ['Deu', 'DE'],
+    [' fra ', 'FR'],
+    ['\tFRE\n', 'FR'],
+    [' deu　', 'DE'],
+    ['en', 'en'],
+    [' en ', 'en'],
+    ['EN\r\n', 'EN'],
+    ['slo', 'slo'],
+    [' slo ', 'slo'],
+    ['xx', 'xx'],
+    ['en-GB', 'en-GB'],
+    ['', ''],
+    ['   ', ''],
+    ['\t\n', ''],
+    ['e n', 'e n'],
+    [' e n ', 'e n'],
+    ['f ra', 'f ra'],
+  ])('reads %j as %j', (value, expected) => {
+    expect(normalizeLanguageCode(value)).toBe(expected);
   });
 });

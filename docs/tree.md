@@ -188,6 +188,7 @@ eur-lex-mcp-server/
 │   │       ├── enum-input.ts
 │   │       ├── limit-clamp.ts
 │   │       ├── markdown-render.ts
+│   │       ├── non-blank-text.ts
 │   │       └── timeout-alternative.ts
 │   ├── services/
 │   │   ├── cellar-sparql/
