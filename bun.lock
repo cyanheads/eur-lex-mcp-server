@@ -7,7 +7,7 @@
       "dependencies": {
         "@cyanheads/mcp-ts-core": "^0.13.26",
         "node-html-markdown": "^2.0.0",
-        "node-html-parser": "^9.0.10",
+        "node-html-parser": "^9.0.16",
         "pino-pretty": "^13.2.0",
         "zod": "^4.6.7",
       },
@@ -442,7 +442,7 @@
 
     "node-html-markdown": ["node-html-markdown@2.0.0", "", { "dependencies": { "node-html-parser": "^6.1.13" } }, "sha512-DqUC3GGP7pwSYxS93SwHoP+qCw78xcMP6C6H2DuC8rPD2AweJRjBzQb5SdXpKtDlqAQ7hVotJcfhgU7hU5Gthw=="],
 
-    "node-html-parser": ["node-html-parser@9.0.10", "", { "dependencies": { "css-select": "^5.1.0", "entities": "^8.0.0" } }, "sha512-P/vamr83CSnn/TpFppqFK2G8pvFvPYQS+eROmXNPtZdi4LV8Ey9la+DsnQCfM//nIXnP9aw9DXHkPqauWjqgUA=="],
+    "node-html-parser": ["node-html-parser@9.0.16", "", { "dependencies": { "css-select": "^5.1.0", "entities": "^8.0.0" } }, "sha512-GgbzYGtM3yoHYUjuNVAEX4/I4pTqqNFnlOb7KvCo0XuNARQgNbaJQ2wg0u6nNIeli7WBEQYp+GoYDW8oEbDE4A=="],
 
     "normalize-path": ["normalize-path@3.0.0", "", {}, "sha512-6eZs5Ls3WtCisHWp9S2GUy8dqkpGi4BVSz3GaqiE6ezub0512ESztXUwUB6C6IKbQkY2Pnb/mD4WYojCRwcwLA=="],
 
