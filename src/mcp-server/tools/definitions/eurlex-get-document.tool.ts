@@ -2129,17 +2129,13 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
         if (held !== undefined && result.selection.matched.length > 0) {
           lines.push(`Matched: ${escList(result.selection.matched)}.`);
         }
-        const returned =
+        const inContent =
           held === undefined
             ? result.selection.matched
             : sections.slice(0, held).map((s) => s.label);
         const absent = held === undefined ? [] : sections.slice(held).map((s) => s.label);
-        if (returned.length > 0) lines.push(`Returned: ${escList(returned)}.`);
-        if (absent.length > 0) {
-          lines.push(
-            `Located, not in content: ${escList(absent)} — read ${absent.length === 1 ? 'it' : 'each'} through its own address.`,
-          );
-        }
+        if (inContent.length > 0) lines.push(`Returned: ${escList(inContent)}.`);
+        if (absent.length > 0) lines.push(`Located, not in content: ${escList(absent)}.`);
         if (result.selection.missed.length > 0) {
           const work = isCaseLawCelex(result.celex_number) ? 'document' : 'act';
           lines.push(

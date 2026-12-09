@@ -7692,6 +7692,8 @@ describe('eurlex_get_document states each piece of notice guidance once in conte
     );
   const GAZETTE = /Retrieve this national measure from/g;
   const READ_ALONE = /on its own with content_mode="paged"/gi;
+  /** Read-each-section guidance: the trailer's wording, or a pointer to a section's own address. */
+  const READ_SECTION = /on its own with content_mode="paged"|through its own address/gi;
   const RECOVER = /recover/gi;
 
   describe('gazette retrieval guidance for an unavailable national measure', () => {
@@ -7922,6 +7924,22 @@ describe('eurlex_get_document states each piece of notice guidance once in conte
       expect(count(wire(response), READ_ALONE)).toBe(1);
       expect(formatted(response)).not.toMatch(READ_ALONE);
       expect(formatted(response)).not.toMatch(/capped at/i);
+    });
+
+    it('a cut that leaves a section out of content names it, its guidance once, in the trailer', async () => {
+      serve(
+        `${OVERSIZED}\n<p class="oj-ti-art">Article 3</p>\n<p class="oj-sti-art">Definitions</p>\n<p class="oj-normal">z</p>`,
+      );
+      const response = await runToolContract(eurlex_get_document, {
+        celex_number: '32016R0679',
+        select: { articles: '1,2,3' },
+      });
+      expect(response.structuredContent).toMatchObject({
+        selection: { sections_in_content: 2 },
+      });
+      expect(formatted(response).split('\n')).toContain('Located, not in content: Article 3.');
+      expect(count(wire(response), READ_SECTION)).toBe(1);
+      expect(formatted(response)).not.toMatch(READ_SECTION);
     });
 
     it('a selection of exactly 100,000 characters is not described as capped', async () => {
@@ -8254,7 +8272,7 @@ describe('eurlex_get_document selection Body line after a cap cut, and outline g
       expect(result.content).not.toContain('CHAPTER V');
       expect(matchedLines(response)).toEqual([
         'Returned: CHAPTER III, CHAPTER IV.',
-        'Located, not in content: CHAPTER V — read it through its own address.',
+        'Located, not in content: CHAPTER V.',
       ]);
     });
 
@@ -8293,7 +8311,7 @@ describe('eurlex_get_document selection Body line after a cap cut, and outline g
         );
         expect(matchedLines(response)).toEqual([
           'Returned: Questions.',
-          'Located, not in content: Questions — read it through its own address.',
+          'Located, not in content: Questions.',
         ]);
         expect(formatted(response).split('\n')).toContain(
           'Matched: Questions, Questions, Questions.',
@@ -8308,7 +8326,7 @@ describe('eurlex_get_document selection Body line after a cap cut, and outline g
       expect(result.selection?.matched).toEqual(['Article 1', 'Article 2', 'Article 3']);
       expect(matchedLines(response)).toEqual([
         'Returned: Article 1, Article 2.',
-        'Located, not in content: Article 3 — read it through its own address.',
+        'Located, not in content: Article 3.',
       ]);
     });
 
@@ -8327,7 +8345,7 @@ describe('eurlex_get_document selection Body line after a cap cut, and outline g
       expect(result.selection?.matched).toEqual(['CHAPTER I', 'Article 2', 'CHAPTER II']);
       expect(matchedLines(response)).toEqual([
         'Returned: CHAPTER I.',
-        'Located, not in content: Article 2, CHAPTER II — read each through its own address.',
+        'Located, not in content: Article 2, CHAPTER II.',
       ]);
     });
 
@@ -8344,7 +8362,7 @@ describe('eurlex_get_document selection Body line after a cap cut, and outline g
       expect(result.selection?.sections_in_content).toBe(2);
       expect(matchedLines(response)).toEqual([
         'Returned: Article 1, Article 2.',
-        'Located, not in content: Article 3 — read it through its own address.',
+        'Located, not in content: Article 3.',
       ]);
       // content[] carries selection.matched whole, as structuredContent does.
       expect(formatted(response).split('\n')).toContain(
