@@ -1417,6 +1417,10 @@ describe('eurlex_get_cases', () => {
           'procedure_types',
           'subjects',
           'procedure_languages',
+          // #237: the appeals against it and the rulings that declared it void or confirmed it.
+          'appeals',
+          'declared_void_by',
+          'confirmed_by',
         ].sort(),
       );
       for (const field of [
@@ -1428,6 +1432,9 @@ describe('eurlex_get_cases', () => {
         'procedure_types',
         'subjects',
         'procedure_languages',
+        'appeals',
+        'declared_void_by',
+        'confirmed_by',
       ] as const) {
         expect(row.shape[field].safeParse(undefined).success).toBe(true);
       }
@@ -2081,9 +2088,9 @@ describe('eurlex_get_cases', () => {
         canonicalWork('62022TJ0181'),
         canonicalWork('62012CJ0131'),
       ]);
-      const resolution = mockQuery.mock.calls
-        .map((c) => c[0] as string)
-        .filter((q) => q.includes('owl#sameAs'));
+      // The facts query's appeals arm also follows owl:sameAs (#237), so the resolution
+      // query is told by its VALUES ?celexNumber list.
+      const resolution = mockQuery.mock.calls.map((c) => c[0] as string).filter(isResolutionQuery);
       expect(resolution).toHaveLength(1);
       expect(resolution[0]).toContain(
         'VALUES ?celexNumber { "62022TJ0181"^^xsd:string "62012CJ0131"^^xsd:string }',
@@ -2563,7 +2570,7 @@ describe('eurlex_get_cases', () => {
       const notice = structured.notice as string;
       // It names the one filter the call set (#186).
       expect(notice).toBe(
-        'No case law records matched the search criteria (keyword=zzqxunmatchablephrase, include_derivative=false). Broaden the search by trying a different keyword.',
+        'No case law records matched the search criteria (keyword=zzqxunmatchablephrase, include_derivative=false). Broaden the search by trying a different keyword. An unaccented keyword misses names spelled with accents: retry with the accented spelling if there is one (Österreichische Post, not Osterreichische Post).',
       );
 
       const text = contentText(result);
@@ -4437,6 +4444,77 @@ describe('eurlex_get_cases case-law facts (#178)', () => {
       expect(text.match(/\*\*Procedure languages:\*\*/g)).toHaveLength(2);
     });
 
+    it("lists each row's appeals and the rulings that set it aside or confirmed it, on both surfaces (#237)", async () => {
+      const CASE = 'http://publications.europa.eu/resource/case/';
+      /** A fact row naming a URI or CELEX rather than an authority code. */
+      const outcomeRow = (celex: string, fact: string, code: string, label?: string): Binding => ({
+        work: { type: 'uri', value: `${CELLAR}${celex}` },
+        fact: { type: 'literal', value: fact },
+        code: { type: 'uri', value: code },
+        ...(label ? { label: { type: 'literal', value: label } } : {}),
+      });
+      fakeCellar(
+        [
+          makeCaseBinding('62009TJ0286(01)', { date: '2022-01-26' }),
+          makeCaseBinding('62009TJ0286', { date: '2014-06-12' }),
+          makeCaseBinding('62009TO0286', { date: '2010-03-19' }),
+        ],
+        [
+          // As CELLAR returned them live (2026-12-18).
+          outcomeRow(
+            '62009TJ0286',
+            'appeals',
+            `${CELLAR}dossier-c-413-14-p`,
+            `${CASE}C-413%2F14%20P`,
+          ),
+          outcomeRow('62009TJ0286', 'declared_void_by', `${CELLAR}c-413-14-p`, '62014CJ0413'),
+          outcomeRow('62009TJ0286', 'confirmed_by', `${CELLAR}c-240-22-p`, '62022CJ0240'),
+          outcomeRow(
+            '62009TJ0286(01)',
+            'appeals',
+            `${CELLAR}dossier-c-240-22-p`,
+            `${CASE}C-240%2F22%20P`,
+          ),
+        ],
+      );
+
+      const result = await runToolContract(eurlex_get_cases, { case_number: 'T-286/09' });
+
+      const { cases } = eurlex_get_cases.output.parse(result.structuredContent);
+      expect(cases[0]).toMatchObject({ celex_number: '62009TJ0286(01)', appeals: ['C-240/22 P'] });
+      expect(cases[0]).not.toHaveProperty('declared_void_by');
+      expect(cases[0]).not.toHaveProperty('confirmed_by');
+      expect(cases[1]).toMatchObject({
+        celex_number: '62009TJ0286',
+        appeals: ['C-413/14 P'],
+        declared_void_by: ['62014CJ0413'],
+        confirmed_by: ['62022CJ0240'],
+      });
+      for (const key of ['appeals', 'declared_void_by', 'confirmed_by']) {
+        expect(cases[2]).not.toHaveProperty(key);
+      }
+      const text = contentText(result);
+      expect(text).toContain('**Appeals:** C-240/22 P');
+      expect(text).toContain('**Appeals:** C-413/14 P');
+      expect(text).toContain('**Confirmed by:** 62022CJ0240');
+      // The ruling that set the row aside leads it, before its date.
+      expect(text).toContain(
+        '### 62009TJ0286\n**Declared void (set aside or annulled) by:** 62014CJ0413\n**Date:** 2014-06-12',
+      );
+      expect(text.match(/Declared void/g)).toHaveLength(1);
+      // The one facts query reads every fact, #237's three arms after the four before them.
+      const [facts] = sentQueries().filter(isCaseLawFactsQuery);
+      expect([...(facts ?? '').matchAll(/BIND\("(\w+)" AS \?fact\)/g)].map(([, f]) => f)).toEqual([
+        'countries',
+        'procedure_types',
+        'subjects',
+        'procedure_languages',
+        'appeals',
+        'declared_void_by',
+        'confirmed_by',
+      ]);
+    });
+
     it('reads the facts of the resolved work, never its do_not_index copy', async () => {
       const copy = fixtureWork('62012CJ0131', 0);
       const main = canonicalWork('62012CJ0131');
@@ -4556,8 +4634,9 @@ describe('eurlex_get_cases case-law facts (#178)', () => {
 
       const result = await runToolContract(eurlex_get_cases, { keyword: 'zzqx' });
 
+      // The accent sentence an unaccented keyword earns (#240) follows; no fact sentence does.
       expect((result.structuredContent as { notice: string }).notice).toMatch(
-        /\)\. Broaden the search by trying a different keyword\.$/,
+        /\)\. Broaden the search by trying a different keyword\. An unaccented keyword misses names spelled with accents: retry with the accented spelling if there is one \(Österreichische Post, not Osterreichische Post\)\.$/,
       );
     });
 
@@ -4771,7 +4850,7 @@ describe('eurlex_get_cases case-law facts (#178)', () => {
       });
 
       expect((result.structuredContent as { notice: string }).notice).toMatch(
-        /\)\. Broaden the search by trying a different keyword or case_number, expanding the date range, or removing court or case_type\.$/,
+        /\)\. Broaden the search by trying a different keyword or case_number, expanding the date range, or removing court or case_type\. An unaccented keyword misses names spelled with accents: retry with the accented spelling if there is one \(Österreichische Post, not Osterreichische Post\)\.$/,
       );
     });
 
@@ -6087,7 +6166,8 @@ describe('eurlex_get_cases request size', () => {
     for (const sparql of sent) {
       expect(await wireBytes(sparql), sparql.slice(0, 80)).toBeLessThanOrEqual(BODY_LIMIT_BYTES);
     }
-    // Every work of the page is read for its facts exactly once.
+    // Every work of the page is read for its facts exactly once, in two requests.
+    expect(sent.filter(isCaseLawFactsQuery)).toHaveLength(2);
     const factWorks = sent
       .filter(isCaseLawFactsQuery)
       .flatMap((sparql) => [...sparql.matchAll(/<([^>]+-8b3f-[^>]+)>/g)].map(([, uri]) => uri));

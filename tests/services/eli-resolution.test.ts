@@ -12,6 +12,7 @@ import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it, vi } from 'vitest';
 import {
   CELEX_PATTERN,
+  celexLiteral,
   celexOfAliasUri,
   escapeSparqlLiteral,
   extractCelex,
@@ -24,7 +25,7 @@ import {
   resolveEliToWork,
 } from '@/services/cellar-sparql/eli-resolution.js';
 import { LANGUAGE_TO_ISO_639_2 } from '@/services/eurlex-content/eurlex-content-service.js';
-import { bestCpuMs, CPU_TIMED_TEST_TIMEOUT_MS } from '../helpers/cpu-time.js';
+import { bestCpuMs } from '../helpers/cpu-time.js';
 
 /**
  * Expected values use `String.raw` throughout: these assertions are about which
@@ -101,6 +102,57 @@ describe('escapeSparqlLiteral', () => {
 
   it('leaves no unescaped double quote in the output', () => {
     expect(escapeSparqlLiteral('a"b')).not.toMatch(/(^|[^\\])"/);
+  });
+
+  /**
+   * CELLAR accepts and keeps every other C0 control, U+007F, U+2028, U+2029, U+FEFF,
+   * U+FFFE, and U+FFFF raw inside a literal, so each passes through as given.
+   */
+  it('passes every other control and separator character through unchanged', () => {
+    const others = [
+      ...Array.from({ length: 0x1f }, (_, i) => String.fromCharCode(i + 1)).filter(
+        (ch) => !'\t\n\r'.includes(ch),
+      ),
+      '\u007f',
+      '\u2028',
+      '\u2029',
+      '\ufeff',
+      '\ufffe',
+      '\uffff',
+    ].join('');
+    expect(others).toHaveLength(34);
+    expect(escapeSparqlLiteral(`a${others}b`)).toBe(`a${others}b`);
+  });
+
+  /**
+   * #235: Virtuoso ends a literal at a raw U+0000 (SQ074), so the query fails in place
+   * of the tool's own miss. Its `\u0000` escape keeps the NUL in the value.
+   */
+  it('escapes U+0000 as its six-character \\u0000 escape (#235)', () => {
+    expect(escapeSparqlLiteral('a\u0000b')).toBe(String.raw`a\u0000b`);
+  });
+
+  /**
+   * Order regression: the U+0000 pass runs after the backslash pass, so the escape's
+   * own backslash is not doubled into a literal backslash followed by `u0000`.
+   */
+  it('escapes a backslash next to U+0000 without doubling the U+0000 escape (#235)', () => {
+    // Input characters: \, U+0000, then U+0000, \
+    expect(escapeSparqlLiteral('\\\u0000')).toBe(String.raw`\\\u0000`);
+    expect(escapeSparqlLiteral('\u0000\\')).toBe(String.raw`\u0000\\`);
+    expect(escapeSparqlLiteral('\\\u0000')).not.toBe(String.raw`\\\\u0000`);
+  });
+
+  it('keeps a caller-typed \\u0000 as text, its backslash escaped', () => {
+    expect(escapeSparqlLiteral(String.raw`a\u0000b`)).toBe(String.raw`a\\u0000b`);
+  });
+
+  it('leaves no raw U+0000 in the output (#235)', () => {
+    expect(escapeSparqlLiteral('\u0000x\u0000\u0000')).not.toContain('\u0000');
+  });
+
+  it('carries the U+0000 escape into a typed CELEX literal (#235)', () => {
+    expect(celexLiteral('32016R0679\u0000')).toBe(String.raw`"32016R0679\u0000"^^xsd:string`);
   });
 });
 
@@ -512,6 +564,25 @@ describe('normalizeWorkUri / celexOfAliasUri', () => {
     expect(celexOfAliasUri(uri)).toBe(celex);
   });
 
+  /**
+   * The reader does not judge whether a work carries the CELEX: a copy's or second
+   * work's suffixed alias names a CELEX no work carries, while CELLAR holds CELEX numbers
+   * ending in the same suffixes (`…_1`, `…_EXT`, `…_SUM`, `…_INF`, `…_RES`) and national
+   * measures' `…CZE_225030`, so whether the value is held is CELLAR's answer, read by
+   * the work_uri paths.
+   */
+  it.each([
+    ['a do_not_index copy', '62022TJ0181_1'],
+    ['a second work', '62022TJ0181_EXT'],
+    ['a case-law summary holding no CELEX', '62016CO0505_SUM'],
+    ['a national measure', '71989L0391CZE_225030'],
+    ['a case-law abstract', '62021CJ0521_RES'],
+    ['an extract CELLAR holds under its suffixed CELEX', '62018TJ0108_EXT'],
+    ['the one copy CELLAR holds under its suffixed CELEX', '62021CO0121_1'],
+  ])('reads the suffixed CELEX of %s alias as given', (_label, celex) => {
+    expect(celexOfAliasUri(`http://publications.europa.eu/resource/celex/${celex}`)).toBe(celex);
+  });
+
   it.each([
     ['a cellar work URI', WORK],
     ['an alias with a query', 'http://publications.europa.eu/resource/celex/32016R0679?x=1'],
@@ -599,6 +670,30 @@ describe('resolveEliToWork (#197, #202)', () => {
     );
   });
 
+  /**
+   * #235: an ELI carrying U+0000 (eurlex_lookup_celex `identifier`, eurlex_get_document
+   * `eli_uri`) reaches both the exact match and its `/oj` retry as the escape, so
+   * CELLAR answers each with no row rather than failing the query.
+   */
+  it('sends an ELI holding U+0000 as its escape, in the match and the /oj retry', async () => {
+    const query = vi.fn(async (_q: string): Promise<Rows> => []);
+
+    const rows = await resolveEliToWork(
+      { query },
+      'http://data.europa.eu/eli/reg/2016/679\u0000',
+      ctx,
+    );
+
+    expect(rows).toEqual([]);
+    expect(query).toHaveBeenCalledTimes(2);
+    const [match, retry] = query.mock.calls.map(([sparql]) => sparql);
+    expect(match).toContain(String.raw`"http://data.europa.eu/eli/reg/2016/679\u0000"^^xsd:anyURI`);
+    expect(retry).toContain(
+      String.raw`"http://data.europa.eu/eli/reg/2016/679\u0000/oj"^^xsd:anyURI`,
+    );
+    expect(`${match}${retry}`).not.toContain('\u0000');
+  });
+
   it('returns no rows for an ELI no work carries, without retrying a manifestation ELI', async () => {
     const query = vi.fn(async (_q: string): Promise<Rows> => []);
 
@@ -613,15 +708,56 @@ describe('resolveEliToWork (#197, #202)', () => {
   });
 });
 
+const BASE_CHARS = 5_000;
+const SPAN_CHARS = 320_000;
+
+/** Main-thread CPU time of one call of `run`, timed over `calls` calls in a row. */
+async function cpuMsPerCall(run: () => unknown, calls: number): Promise<number> {
+  const batch = () => {
+    for (let call = 0; call < calls; call++) run();
+  };
+  return (await bestCpuMs(batch, 1)) / calls;
+}
+
+/**
+ * Asserts the work `setup(n)` returns grows linearly with `n`, doubling from 5k to
+ * 320k characters. `setup` builds the `n`-character input outside the measurement
+ * and returns the call to time. Each measurement repeats the call to cover 320k
+ * characters, so a 5k call is timed well above the timer's resolution; each size is
+ * timed beside a fresh timing of the 5k baseline, the least of five alternating
+ * rounds each, so a round that lands on a slower core slows both. A size fails once
+ * its growth over the baseline passes four times linear (256 across the full 64×
+ * span) or its per-call CPU time passes its share of `maxSpanMs`, so a super-linear
+ * pass fails at the first size that shows it instead of running on to 320k.
+ */
+async function expectLinearGrowth(
+  setup: (n: number) => () => unknown,
+  maxSpanMs: number,
+): Promise<void> {
+  const base = setup(BASE_CHARS);
+  for (let n = BASE_CHARS * 2; n <= SPAN_CHARS; n *= 2) {
+    const sized = setup(n);
+    let tBase = Number.POSITIVE_INFINITY;
+    let tSized = Number.POSITIVE_INFINITY;
+    for (let round = 0; round < 5; round++) {
+      tBase = Math.min(tBase, await cpuMsPerCall(base, SPAN_CHARS / BASE_CHARS));
+      tSized = Math.min(tSized, await cpuMsPerCall(sized, SPAN_CHARS / n));
+    }
+    const timings = `${tSized.toFixed(4)} ms at ${n}, ${tBase.toFixed(4)} ms at ${BASE_CHARS}`;
+    expect(tSized / tBase, timings).toBeLessThan((4 * n) / BASE_CHARS);
+    expect(tSized, timings).toBeLessThan((maxSpanMs * n) / SPAN_CHARS);
+  }
+}
+
 /**
  * The normalizers scan caller-sized text. Each is timed in thread CPU across a 64×
  * span on the inputs that would drive a backtracking pattern or a rescan: a run of
  * slashes with no end (the trailing-slash strip), a repeated prefix opener, a
  * EUR-Lex URL of repeated `&` parameters, and a case-number opener with no year.
+ * A timed body is synchronous CPU work Vitest cannot interrupt, so its per-test
+ * timeout is off; the per-size CPU bound stops a super-linear pass instead.
  */
 describe('identifier normalizers run in linear time', () => {
-  const SMALL = 5_000;
-  const LARGE = 320_000;
   const cases: [string, (n: number) => () => unknown][] = [
     [
       'normalizeEli over a slash run',
@@ -666,17 +802,29 @@ describe('identifier normalizers run in linear time', () => {
       },
     ],
   ];
+  it.each(cases)('%s', (_label, setup) => expectLinearGrowth(setup, 250), 0);
+});
+
+/**
+ * `escapeSparqlLiteral` runs one pass per escaped character over caller-sized text
+ * (#235 added the U+0000 pass). Timed on one long line ending in a break, on line
+ * breaks throughout, on a run of U+0000, and on backslash and U+0000 alternating, so
+ * every pass that rewrites its character runs at its densest.
+ */
+describe('escapeSparqlLiteral runs in linear time', () => {
+  const cases: [string, (n: number) => string][] = [
+    ['one long line ending in a break', (n) => `${'§1 x'.repeat(n / 4)}\ny`],
+    ['line breaks throughout', (n) => '  \r\n'.repeat(n / 4)],
+    ['a run of U+0000', (n) => '\u0000'.repeat(n)],
+    ['backslash and U+0000 alternating', (n) => '\\\u0000'.repeat(n / 2)],
+  ];
   it.each(cases)(
     '%s',
-    async (_label, setup) => {
-      const small = setup(SMALL);
-      const large = setup(LARGE);
-      const tSmall = await bestCpuMs(small);
-      const tLarge = await bestCpuMs(large);
-      const timings = `${tLarge.toFixed(3)} ms at ${LARGE}, ${tSmall.toFixed(3)} ms at ${SMALL}`;
-      expect(tLarge / Math.max(tSmall, 0.01), timings).toBeLessThan(256);
-      expect(tLarge, timings).toBeLessThan(250);
-    },
-    CPU_TIMED_TEST_TIMEOUT_MS,
+    (_label, input) =>
+      expectLinearGrowth((n) => {
+        const value = input(n);
+        return () => escapeSparqlLiteral(value);
+      }, 50),
+    0,
   );
 });

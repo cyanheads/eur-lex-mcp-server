@@ -700,7 +700,7 @@ describe('eurlex_search_documents', () => {
     expect(result).toMatchObject({ documents: [], total: 0, offset: 0, has_more: false });
     expect(result.next_offset).toBeUndefined();
     expect(getEnrichment(ctx).notice).toMatch(
-      /\)\. Broaden the search by trying a shorter keyword\.$/,
+      /\)\. Broaden the search by trying a shorter keyword\. An unaccented keyword misses names spelled with accents: retry with the accented spelling if there is one \(Société, not Societe\)\.$/,
     );
   });
 
@@ -2615,7 +2615,7 @@ describe('eurlex_search_documents', () => {
       const notice = structured.notice as string;
       // It names the one filter the call set (#186).
       expect(notice).toBe(
-        'No documents matched the search criteria (keyword=zzqxunmatchablephrase, include_consolidated=false, include_corrigenda=false). Broaden the search by trying a shorter keyword.',
+        'No documents matched the search criteria (keyword=zzqxunmatchablephrase, include_consolidated=false, include_corrigenda=false). Broaden the search by trying a shorter keyword. An unaccented keyword misses names spelled with accents: retry with the accented spelling if there is one (Société, not Societe).',
       );
 
       const text = contentText(result);
@@ -2692,7 +2692,7 @@ describe('eurlex_search_documents', () => {
       });
 
       expect((result.structuredContent as { notice: string }).notice).toMatch(
-        /\)\. Broaden the search by trying a shorter keyword, expanding the date range, or removing document_type, eurovoc_concept, author_institution, or in_force\.$/,
+        /\)\. Broaden the search by trying a shorter keyword, expanding the date range, or removing document_type, eurovoc_concept, author_institution, or in_force\. An unaccented keyword or author_institution misses names spelled with accents: retry with the accented spelling if there is one \(Société, not Societe\)\.$/,
       );
     });
 
@@ -2920,7 +2920,8 @@ describe('eurlex_search_documents', () => {
         [
           'OPIN_AG without a concept',
           { document_type: 'OPIN_AG', keyword: 'zzqx' },
-          'trying a shorter keyword or removing document_type',
+          // The unaccented keyword earns the accent sentence after the steps (#240).
+          'trying a shorter keyword or removing document_type. An unaccented keyword misses names spelled with accents: retry with the accented spelling if there is one (Société, not Societe)',
         ],
         [
           'JUDG with a blank concept',
@@ -4576,7 +4577,7 @@ describe('eurlex_search_documents author_institution echo (#223)', () => {
     };
     expect(structured.query_echo.author_institution).toBe('Council');
     expect(structured.notice).toBe(
-      'No documents matched the search criteria (include_consolidated=false, include_corrigenda=false, date_from=2026-11-01, author_institution=Council). Broaden the search by expanding the date range or removing author_institution.',
+      'No documents matched the search criteria (include_consolidated=false, include_corrigenda=false, date_from=2026-11-01, author_institution=Council). Broaden the search by expanding the date range or removing author_institution. An unaccented author_institution misses names spelled with accents: retry with the accented spelling if there is one (Société, not Societe).',
     );
     expect(readCommonMark(contentText(padded))).toContain('author_institution="Council"');
     expect(padded.structuredContent).toStrictEqual(plain.structuredContent);

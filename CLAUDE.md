@@ -33,7 +33,7 @@ Tailor suggestions to what's actually missing or stale — don't recite the full
 - **Need input the caller didn't supply?** `return ctx.requestInput(...)` and read `ctx.inputs` when the handler is re-entered. Never `await` for user input mid-handler.
 - **Secrets in env vars only** — never hardcoded.
 - **Cut noise.** Add only what earns its place: no speculative generality, no guards for states the framework already prevents (Zod-validated params, classified errors), no abstraction until a third caller proves it, no option nothing sets.
-- **Caller values reach SPARQL only through the shared guards.** A tool or resource input enters a generated CELLAR query only through `escapeSparqlLiteral` or `celexLiteral` (a `"…"` literal), `isSafeSparqlIri` (a `<…>` IRI, checked at the schema), or `keywordTitlePhrase` (a `bif:contains` phrase), unless its schema already admits no SPARQL-significant character. `tests/sparql-lexical-safety.test.ts` enforces this in `bun run test`: it sends hostile values to every string input, nested ones included (a new input must be tested or explicitly exempted), and fails when one lands outside a well-formed literal, IRI, or phrase.
+- **Caller values reach SPARQL only through the shared guards.** A tool or resource input enters a generated CELLAR query only through `escapeSparqlLiteral` or `celexLiteral` (a `"…"` literal), `isSafeSparqlIri` (a `<…>` IRI, checked at the schema), or `keywordTitlePhrase` (a `bif:contains` phrase, or the OR of such phrases `keywordTitleExpression` builds from its output), unless its schema already admits no SPARQL-significant character. `tests/sparql-lexical-safety.test.ts` enforces this in `bun run test`: it sends hostile values to every string input, nested ones included (a new input must be tested or explicitly exempted), and fails when one lands outside a well-formed literal, IRI, or phrase.
 - **Close the loop on issues.** When implementing work tracked by a GitHub issue, comment on the issue with what landed and close it. Do both — a comment without a close leaves stale issues open; a close without a comment leaves no record of what shipped. The comment is for future readers — state the concrete changes, not the conversation that produced them.
 
 ---
@@ -232,13 +232,14 @@ src/
     server-config.ts                    # Server-specific env vars (Zod schema)
   services/
     cellar-sparql/
-      cellar-sparql-service.ts          # CELLAR SPARQL POST client, binding mapper, LIMIT enforcement, per-call query budget, the 8,192-byte request limit
+      cellar-sparql-service.ts          # CELLAR SPARQL POST client, binding mapper, LIMIT enforcement, the trailing-VALUES refusal, per-call query budget, the 8,192-byte request limit
       act-citation.ts                   # ELI, Official Journal reference, typed dates of effect, transposition deadlines of an act, amending acts that changed an article setting a date of effect, and unmerged amending acts on a current consolidated text
-      case-law-facts.ts                 # Countries, procedure types, subjects, and procedure languages of a case-law work
+      case-law-facts.ts                 # The case-law facts a caller selects (countries, procedure types, subjects, procedure languages, appeals, and the rulings that declared it void or confirmed it): one UNION arm per fact from a per-fact table
       cdm-labels.ts                     # CDM authority URI → label maps, case-law procedure/outcome tables and subject matcher, case-law title parser
+      corrigenda.ts                     # Corrigenda correcting a work: CELEX, date, and expression languages, read best-effort for eurlex_get_document
       eli-resolution.ts                 # ELI → work resolution, CELEX/ELI/work-URI normalizers, case-number grammar, SPARQL-safety and input-validity primitives
       held-celex.ts                     # The CELEX CELLAR holds one numbering convention away from a CELEX that names no work, and the not_found naming them
-      keyword-match.ts                  # Keyword title phrase, CELEX arm by keyword shape, CELEX sectors and type codes
+      keyword-match.ts                  # Keyword title phrase and its unaccented spellings, NFC reading, empty-page accent test, EuroVoc dash fold, CELEX arm by keyword shape, CELEX sectors and type codes
       legislative-procedures.ts         # Interinstitutional procedures of an act: reference, status, withdrawal date, and the acts produced
       oj-reference.ts                   # Official Journal reference parser and resolution to the act's CELEX
       preparatory-reference.ts          # Commission document number and procedure reference parser and resolution to a CELEX
@@ -247,6 +248,7 @@ src/
       sort-window.ts                    # CELLAR's 10,000-row sort window (page sizing, window-end reading), the date_to-only date floor, and the no-date placeholders every date reader drops (cellarDate)
       sparql-request-body.ts            # PREFIX block, raw UTF-8 application/sparql-query request body, its byte count, and CELLAR's request limit
       work-agents.ts                    # Institutions and Advocates General of a work
+      work-owner.ts                     # The work a URI below a work, or an owl:sameAs alias, names, and whether that work carries its CELEX's own alias: the owning-work query shared by eurlex_get_document's work_uri miss path and eurlex_get_relations
       work-resolution.ts                # CELEX → canonical work resolution
       types.ts                          # SPARQL binding types
     eurlex-content/

@@ -163,12 +163,26 @@ describe('eurlex_get_document on a zipped Formex package (#108)', () => {
 
   it('closes a work with no Formex in any form as no_representation, naming the language', async () => {
     packageStatus = 404;
+    // CELLAR holds the directive in English, so it is the xml body that is missing there (#241).
+    mockSparqlQuery.mockImplementation(async (q: string) =>
+      isResolutionQuery(q)
+        ? resolutionRows(q)
+        : q.includes('cdm:expression_uses_language ?lang')
+          ? ['ENG', 'FRA'].map((code) => ({
+              lang: {
+                type: 'uri',
+                value: `http://publications.europa.eu/resource/authority/language/${code}`,
+              },
+            }))
+          : [],
+    );
 
     const { result, text } = await call({ celex_number: '31995L0046' });
 
     expect(result.content_unavailability_reason).toBe('no_representation');
+    expect(result.available_languages).toEqual(['EN', 'FR']);
     expect(text.split('\n').at(-1)).toBe(
-      '*No xml body exists for this work in the requested language.*',
+      '*No xml body exists for this work in the requested language. It is held in EN, but not as xml there: format "html" or "markdown" may serve it.*',
     );
   });
 });

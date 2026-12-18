@@ -1,17 +1,23 @@
 /**
  * @fileoverview The keyword graph pattern shared by eurlex_search_documents and
- * eurlex_get_cases: an English-title arm on the Virtuoso full-text index, plus a
- * CELEX arm chosen from the keyword's shape.
+ * eurlex_get_cases: an English-title arm on the Virtuoso full-text index, with the
+ * unaccented spellings of an accented keyword, plus a CELEX arm chosen from the
+ * keyword's shape. Also how the free-text searches read caller text: in NFC, and for
+ * eurlex_browse_subjects with every dash written `-`.
  * @module services/cellar-sparql/keyword-match
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { ENG_LANGUAGE_URI } from './cdm-labels.js';
 import { CellarSparqlService } from './cellar-sparql-service.js';
-import { CELEX_PATTERN, celexLiteral, escapeSparqlLiteral } from './eli-resolution.js';
+import { CELEX_PATTERN, celexLiteral, DASH_CLASS, escapeSparqlLiteral } from './eli-resolution.js';
 import { SOURCE_CELEX_MAX_LENGTH } from './relation-traversal.js';
 import { queryRequestChunks } from './request-chunks.js';
-import { sparqlRequestBytes } from './sparql-request-body.js';
+import {
+  CELLAR_REQUEST_LIMIT_BYTES,
+  sparqlRequestBytes,
+  utf8ByteLength,
+} from './sparql-request-body.js';
 
 /** Every character a CELEX holds — the charset of {@link CELEX_PATTERN}. */
 const CELEX_CHARSET = /^[0-9A-Z()/_-]+$/;
@@ -81,6 +87,16 @@ export const CELEX_SECTORS = Object.keys(CELEX_TYPE_CODES) as readonly CelexSect
  */
 export const FIRST_CELEX_YEAR = 1951;
 
+/** The latest year a CELEX can carry: next year, since acts are numbered ahead of their year. */
+export function lastCelexYear(): number {
+  return new Date().getUTCFullYear() + 1;
+}
+
+/** Whether `year` runs from {@link FIRST_CELEX_YEAR} through {@link lastCelexYear}. */
+export function isCelexYear(year: number): boolean {
+  return year >= FIRST_CELEX_YEAR && year <= lastCelexYear();
+}
+
 /**
  * Fewest characters a full-text prefix term may hold before its `*`. CELLAR rejects a
  * shorter one with Virtuoso error FT370, "Wildcard word needs at least 4 leading
@@ -102,26 +118,212 @@ const MIN_PREFIX_TERM_LENGTH = 4;
 const FRAGMENT_ARM_MAX_BYTES = 2048;
 
 /**
+ * Most combining marks in a row {@link readNfc} keeps: the longest run of
+ * non-starters Unicode's Stream-Safe Text Format admits (UAX #15). No letter of any
+ * script carries more, and the cap bounds the normalizer's work on each run.
+ */
+const MAX_MARK_RUN = 30;
+
+/** A run of combining marks longer than {@link MAX_MARK_RUN}, its first ones captured. */
+const LONG_MARK_RUN = new RegExp(`(\\p{M}{${MAX_MARK_RUN}})\\p{M}+`, 'gu');
+
+/**
+ * `text` in Unicode NFC, so a letter typed as a base and a combining mark
+ * (`e` + U+0301) reads as the precomposed letter (`é`) that labels and titles
+ * carry (#240). A run of combining marks is first cut to its first
+ * {@link MAX_MARK_RUN}. Text NFC would write longer in UTF-8 (a nukta letter such as
+ * Devanagari qa, a Hebrew presentation form, some CJK compatibility ideographs) is kept
+ * as typed, so no request carrying it is larger than the one v0.21.2 sent.
+ */
+export function readNfc(text: string): string {
+  const cut = text.replace(LONG_MARK_RUN, '$1');
+  const nfc = cut.normalize('NFC');
+  return utf8ByteLength(nfc) > utf8ByteLength(cut) ? cut : nfc;
+}
+
+/**
  * The keyword reduced to letters, digits, and single spaces: the phrase the title
- * arm quotes for `bif:contains`, which it cannot break out of. Empty when the
- * keyword holds no letter or digit — then no title matches it, and no CELEX either,
- * since every CELEX holds a four-digit year — so callers reject such a keyword
- * before building a query.
+ * arm quotes for `bif:contains`, which it cannot break out of. The keyword is read in
+ * NFC first ({@link readNfc}), so a decomposed letter is not split at its mark. Empty
+ * when the keyword holds no letter or digit — then no title matches it, and no CELEX
+ * either, since every CELEX holds a four-digit year — so callers reject such a
+ * keyword before building a query.
  */
 export function keywordTitlePhrase(keyword: string): string {
-  return keyword
+  return readNfc(keyword)
     .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
 /**
+ * Latin letters NFD leaves whole, as an unaccented English title writes them: `ß`
+ * as `ss`, `æ` as `ae`, `œ` as `oe`, `ø` as `o`, `ł` as `l`, `đ` as `d`, `ħ` as `h`
+ * (#240). No title spells `Marsk` or `Strase` for `Mærsk` or `Straße` (live,
+ * 2026-12-18).
+ */
+const BARE_LETTERS = new Map(
+  Object.entries({
+    ß: 'ss',
+    ẞ: 'SS',
+    æ: 'ae',
+    Æ: 'Ae',
+    œ: 'oe',
+    Œ: 'Oe',
+    ø: 'o',
+    Ø: 'O',
+    ł: 'l',
+    Ł: 'L',
+    đ: 'd',
+    Đ: 'D',
+    ħ: 'h',
+    Ħ: 'H',
+  }),
+);
+
+/**
+ * {@link BARE_LETTERS} with the German and Scandinavian transliterations of `ä`,
+ * `ö`, `ü`, `ø`, and `å`. English titles hold both for the same names: `Moeller` 47
+ * and `Moller` 14 beside `Møller` 13, `Aarhus` 333 and `Arhus` 1 beside `Århus` 35
+ * (live, 2026-12-18).
+ */
+const DIGRAPH_LETTERS = new Map([
+  ...BARE_LETTERS,
+  ...Object.entries({
+    ä: 'ae',
+    Ä: 'Ae',
+    ö: 'oe',
+    Ö: 'Oe',
+    ü: 'ue',
+    Ü: 'Ue',
+    ø: 'oe',
+    Ø: 'Oe',
+    å: 'aa',
+    Å: 'Aa',
+  }),
+]);
+
+const NON_ASCII = /[^\p{ASCII}]/gu;
+const LATIN_SCRIPT = /\p{Script=Latin}/u;
+const COMBINING_MARKS = /\p{M}/gu;
+
+/**
+ * `phrase` with each non-ASCII Latin letter written per `letters`, else with its
+ * marks dropped (`é` → `e`, `ǿ` → `ø` → `letters`' spelling of `ø`). Letters of
+ * other scripts stay as typed.
+ */
+function latinSpelling(phrase: string, letters: ReadonlyMap<string, string>): string {
+  return phrase.replace(NON_ASCII, (letter) => {
+    const whole = letters.get(letter);
+    if (whole !== undefined) return whole;
+    if (!LATIN_SCRIPT.test(letter)) return letter;
+    const bare = letter.normalize('NFD').replace(COMBINING_MARKS, '');
+    return letters.get(bare) ?? bare;
+  });
+}
+
+/**
+ * Most raw UTF-8 bytes a title expression holding the folded spellings may take;
+ * past it the expression is the typed phrase alone. It mirrors
+ * {@link FRAGMENT_ARM_MAX_BYTES} for the expression itself; the request it is sent in
+ * is sized whole by {@link keywordMatchPattern}. It also keeps a fold within the
+ * free-text expressions CELLAR's Virtuoso compiles: a 2,047-byte fold is accepted,
+ * while a 3,320-byte phrase is refused as too long (Virtuoso XP371, live 2026-12-18).
+ */
+const TITLE_FOLD_MAX_BYTES = 2048;
+
+/**
+ * Fewest letters a one-word phrase holds before its unaccented spellings join it. A
+ * shorter word folds into one of the commonest words of English titles (`thé` →
+ * `the`, `før` → `for`, `ånd` → `and`, `dès` → `des`), whose page query the title
+ * index answers in tens of seconds or not before the call's time budget runs out,
+ * where the typed word took under one (live, 2026-12-18). Four-letter folds (`über`,
+ * `très`, `över`, `Møre`) answered within three seconds.
+ */
+const MIN_FOLDED_WORD_LENGTH = 4;
+
+/**
+ * The `bif:contains` expression of the title arm (#240). The full-text index folds
+ * case but not diacritics, so a keyword holding a Latin letter with a diacritic, or
+ * one of {@link BARE_LETTERS}, matches up to three spellings joined by `OR`: the
+ * {@link keywordTitlePhrase} as typed; with its marks dropped and those letters
+ * written bare; and with `ä`, `ö`, `ü`, `ø`, `å` written `ae`, `oe`, `ue`, `oe`, `aa`
+ * and the rest bare — `'Møller' OR 'Moller' OR 'Moeller'`. Equal spellings collapse
+ * (`'Société Générale' OR 'Societe Generale'`). The typed phrase alone is sent for
+ * any other keyword, for one word under {@link MIN_FOLDED_WORD_LENGTH} letters, and
+ * when the expression would pass {@link TITLE_FOLD_MAX_BYTES}. Each spelling passes
+ * through {@link keywordTitlePhrase}, so letters, digits, and spaces are all a
+ * spelling holds.
+ */
+export function keywordTitleExpression(keyword: string): string {
+  const phrase = keywordTitlePhrase(keyword);
+  const single = `'${phrase}'`;
+  const bare = keywordTitlePhrase(latinSpelling(phrase, BARE_LETTERS));
+  if (bare === phrase) return single;
+  if (!phrase.includes(' ') && [...phrase].length < MIN_FOLDED_WORD_LENGTH) return single;
+  const digraph = keywordTitlePhrase(latinSpelling(phrase, DIGRAPH_LETTERS));
+  const folded = [...new Set([phrase, bare, digraph])].map((s) => `'${s}'`).join(' OR ');
+  return utf8ByteLength(folded) > TITLE_FOLD_MAX_BYTES ? single : folded;
+}
+
+/**
+ * True when `text` holds a letter and no character outside ASCII, and is not
+ * CELEX-shaped: an empty search on it may have missed a name spelled with accents,
+ * which it cannot fold up to (#240).
+ */
+export function isUnaccentedText(text: string): boolean {
+  return /^[\p{ASCII}]*$/u.test(text) && /[A-Za-z]/.test(text) && !isCelexShaped(text);
+}
+
+/**
+ * True when the uppercased `keyword` holds a digit and only CELEX characters, the
+ * keywords given a CELEX arm (#105).
+ */
+function isCelexShaped(keyword: string): boolean {
+  const upper = keyword.toUpperCase();
+  return /\d/.test(upper) && CELEX_CHARSET.test(upper);
+}
+
+/**
+ * The dashes a caller types or pastes: hyphen-minus, U+2010–U+2015 (hyphen,
+ * non-breaking hyphen, figure dash, en dash, em dash, horizontal bar), and the minus
+ * sign — the set the case-number grammar reads as hyphens.
+ */
+const DASH = new RegExp(DASH_CLASS, 'u');
+
+/** {@link DASH} but hyphen-minus, as a JavaScript pattern and as a SPARQL regex. */
+const OTHER_DASHES = /[\u2010-\u2015\u2212]/gu;
+const OTHER_DASHES_SPARQL = '"[\u2010-\u2015\u2212]"';
+
+/**
+ * `text` with every dash written `-`, or undefined when it holds none (#240). EuroVoc
+ * labels hold hyphens and some en and em dashes (`Forum on China–Africa Cooperation`,
+ * `Bucharest — Ilfov`), so a dash-holding keyword is compared against labels read
+ * through {@link labelText} with the dash fold.
+ */
+export function dashFolded(text: string): string | undefined {
+  return DASH.test(text) ? text.replace(OTHER_DASHES, '-') : undefined;
+}
+
+/**
+ * A label variable lowercased for a substring comparison, with its dashes written
+ * `-` when `foldDashes` is set. The dash fold runs before the lowercasing: on a
+ * stored label, CELLAR's Virtuoso leaves en and em dashes in place when the class
+ * replace runs over `LCASE`'s result (live, 2026-12-18).
+ */
+export function labelText(variable: `?${string}`, foldDashes: boolean): string {
+  return foldDashes
+    ? `LCASE(REPLACE(STR(${variable}), ${OTHER_DASHES_SPARQL}, "-"))`
+    : `LCASE(STR(${variable}))`;
+}
+
+/**
  * The graph pattern binding `?work` to the works a keyword matches. The keyword
  * must hold a letter or digit ({@link keywordTitlePhrase} non-empty).
  *
- * The title arm drives the match off the `bif:contains` full-text index (issue #17).
- * The CELEX arm depends on the uppercased keyword, since CELLAR stores CELEX in
- * upper case (#105):
+ * The title arm drives the match off the `bif:contains` full-text index (issue #17),
+ * on the keyword's spellings ({@link keywordTitleExpression}, #240). The CELEX arm
+ * depends on the uppercased keyword, since CELLAR stores CELEX in upper case (#105):
  *
  * - **None** when the keyword has no digit or a character outside `[0-9A-Z()/_-]`.
  *   Every CELEX opens with a sector character and a four-digit year, so a digit-free
@@ -152,20 +354,33 @@ export function keywordTitlePhrase(keyword: string): string {
  * split across requests within CELLAR's request limit ({@link queryRequestChunks}). A
  * failure of any request, cancellation included, fails the call rather than falling
  * back to another arm.
+ *
+ * `queryFor` builds the request the pattern is sent in. When the folded spellings
+ * would take that request past {@link CELLAR_REQUEST_LIMIT_BYTES}, measured as the
+ * service measures it ({@link sparqlRequestBytes}), the title arm carries the typed
+ * phrase alone, the pattern v0.21.2 sent: the fold refuses no search the typed phrase
+ * fits, and a search the typed phrase does not fit is refused as before (#240).
  */
 export async function keywordMatchPattern(
   svc: Pick<CellarSparqlService, 'query'>,
   keyword: string,
   ctx: Context,
+  queryFor?: (pattern: string) => string,
 ): Promise<string> {
-  const titleArm = `{
+  const celexArm = await celexKeywordArm(svc, keyword, ctx);
+  const patternOn = (expression: string) => {
+    const titleArm = `{
     ?kwExpr cdm:expression_title ?kwTitle .
-    ?kwTitle bif:contains "'${keywordTitlePhrase(keyword)}'" .
+    ?kwTitle bif:contains "${expression}" .
     ?kwExpr cdm:expression_uses_language <${ENG_LANGUAGE_URI}> .
     ?kwExpr cdm:expression_belongs_to_work ?work .
   }`;
-  const celexArm = await celexKeywordArm(svc, keyword, ctx);
-  return celexArm ? `${titleArm} UNION {\n    ${celexArm}\n  }` : titleArm;
+    return celexArm ? `${titleArm} UNION {\n    ${celexArm}\n  }` : titleArm;
+  };
+  const folded = patternOn(keywordTitleExpression(keyword));
+  return !queryFor || sparqlRequestBytes(queryFor(folded)) <= CELLAR_REQUEST_LIMIT_BYTES
+    ? folded
+    : patternOn(`'${keywordTitlePhrase(keyword)}'`);
 }
 
 /**
@@ -197,8 +412,8 @@ async function celexKeywordArm(
   keyword: string,
   ctx: Context,
 ): Promise<string> {
+  if (!isCelexShaped(keyword)) return '';
   const upper = keyword.toUpperCase();
-  if (!/\d/.test(upper) || !CELEX_CHARSET.test(upper)) return '';
 
   if (upper.length <= SOURCE_CELEX_MAX_LENGTH && CELEX_PATTERN.test(upper)) {
     const carried = await queryRequestChunks(
@@ -331,9 +546,7 @@ export function celexPrefixTerms(variable: `?${string}`, terms: readonly string[
  *   route reaches, and matches titles only.
  */
 export type CelexFragmentRoute =
-  | { kind: 'index'; terms: string[] }
-  | { kind: 'scan' }
-  | { kind: 'titles' };
+  { kind: 'index'; terms: string[] } | { kind: 'scan' } | { kind: 'titles' };
 
 /**
  * Routes a partial CELEX keyword by its leading run of `[0-9A-Z]` (#123). The index
@@ -371,14 +584,12 @@ export type CelexFragmentRoute =
  */
 export function celexFragmentRoute(upperKeyword: string): CelexFragmentRoute {
   const run = /^[0-9A-Z]*/.exec(upperKeyword)?.[0] ?? '';
-  const lastYear = new Date().getUTCFullYear() + 1;
-  const isYear = (digits: string) =>
-    Number(digits) >= FIRST_CELEX_YEAR && Number(digits) <= lastYear;
+  const isYear = (digits: string) => isCelexYear(Number(digits));
 
   if (/^\d{5}/.test(run)) return { kind: 'index', terms: [run] };
   const sectorYear = /^[CE](\d{4})/.exec(run);
   if (sectorYear && isYear(sectorYear[1] ?? '')) {
-    return { kind: 'index', terms: [run, ...typeCodeTerms(run, lastYear)] };
+    return { kind: 'index', terms: [run, ...typeCodeTerms(run)] };
   }
   const yearLetter = /^(\d{4})[A-Z]/.exec(run);
   if (yearLetter) {
@@ -395,7 +606,7 @@ export function celexFragmentRoute(upperKeyword: string): CelexFragmentRoute {
       : { kind: 'scan' };
   }
   if (/^[A-Z]+\d/.test(run)) {
-    const terms = typeCodeTerms(run, lastYear);
+    const terms = typeCodeTerms(run);
     return terms.length > 0 ? { kind: 'index', terms } : { kind: 'scan' };
   }
   return /^[A-Z]/.test(run) ? { kind: 'scan' } : { kind: 'titles' };
@@ -405,11 +616,11 @@ export function celexFragmentRoute(upperKeyword: string): CelexFragmentRoute {
  * `run`, whose leading letters end a type code, behind every sector, year, and type
  * code ending in those letters.
  */
-function typeCodeTerms(run: string, lastYear: number): string[] {
+function typeCodeTerms(run: string): string[] {
   const letters = /^[A-Z]+/.exec(run)?.[0] ?? '';
   const tail = run.slice(letters.length);
   const years = Array.from(
-    { length: lastYear - FIRST_CELEX_YEAR + 1 },
+    { length: lastCelexYear() - FIRST_CELEX_YEAR + 1 },
     (_, i) => FIRST_CELEX_YEAR + i,
   );
   return CELEX_SECTORS.flatMap((sector) =>

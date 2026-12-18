@@ -3,7 +3,7 @@
  * @module mcp-server/tools/definitions/eurlex-get-document
  */
 
-import { tool, z } from '@cyanheads/mcp-ts-core';
+import { type Context, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { enumInput } from '@/mcp-server/tools/enum-input.js';
@@ -25,7 +25,11 @@ import {
   readDateAmendments,
   type UnmergedAmendmentsResult,
 } from '@/services/cellar-sparql/act-citation.js';
-import { type CaseLawFacts, fetchCaseLawFacts } from '@/services/cellar-sparql/case-law-facts.js';
+import {
+  CASE_LAW_FACTS,
+  type CaseLawFacts,
+  fetchCaseLawFacts,
+} from '@/services/cellar-sparql/case-law-facts.js';
 import {
   canonicalEurovocConceptUri,
   ENG_LANGUAGE_URI,
@@ -38,6 +42,11 @@ import {
   CellarSparqlService,
   getCellarSparqlService,
 } from '@/services/cellar-sparql/cellar-sparql-service.js';
+import {
+  type CorrigendaRead,
+  type Corrigendum,
+  fetchCorrigenda,
+} from '@/services/cellar-sparql/corrigenda.js';
 import {
   CELEX_PATTERN,
   celexLiteral,
@@ -59,9 +68,12 @@ import {
   PROCEDURE_STATUS_VALUES,
 } from '@/services/cellar-sparql/legislative-procedures.js';
 import {
+  BEST_EFFORT_READ_TIMEOUT_MS,
   type ConsolidationContext,
   findConsolidation,
   isConsolidatedCelex,
+  isDegradableCellarError,
+  SOURCE_WORK_URI_MAX_LENGTH,
 } from '@/services/cellar-sparql/relation-traversal.js';
 import {
   cellarDate,
@@ -70,6 +82,13 @@ import {
 } from '@/services/cellar-sparql/sort-window.js';
 import type { SparqlBinding } from '@/services/cellar-sparql/types.js';
 import { fetchWorkAgents } from '@/services/cellar-sparql/work-agents.js';
+import {
+  describeOwner,
+  namesBelowWork,
+  otherOwnerNotice,
+  resolveWorkOwners,
+  type WorkOwner,
+} from '@/services/cellar-sparql/work-owner.js';
 import { resolveCelexWorks } from '@/services/cellar-sparql/work-resolution.js';
 import {
   type ActHeading,
@@ -85,6 +104,7 @@ import {
 import {
   type ContentFormat,
   type ContentUnavailabilityReason,
+  EURLEX_LANGUAGE_BY_AUTHORITY_CODE,
   EURLEX_LANGUAGES,
   type EurLexLanguage,
   getEurLexContentService,
@@ -277,6 +297,37 @@ function unmergedAmendmentNotice(
   return `Consolidated version ${currentCelex} (as of ${consolidatedAsOf}) does not merge ${several ? 'later amending acts' : 'a later amending act'}: ${LIST.format(named)}. Fetch ${several ? 'the amending acts' : 'the amending act'} ${action}.`;
 }
 
+/**
+ * The notice for the corrigenda of `celex` (#242): each corrigendum whose languages
+ * include `language` — the language served after any English fallback, or the one
+ * requested when no body was served (content_mode "metadata_only", or a body miss) —
+ * or, when CELLAR did not answer the read, that corrigenda is left out. None when no
+ * corrigendum corrects that language. Its advice points at the wording served only
+ * when `bodyServed`.
+ */
+function corrigendaNotice(
+  read: CorrigendaRead,
+  celex: string,
+  language: EurLexLanguage,
+  bodyServed: boolean,
+): string | undefined {
+  if (read.kind === 'unread') {
+    return `The corrigenda correcting ${celex} could not be read from CELLAR, so corrigenda is left out; retry, or list them with eurlex_get_relations and relation_types ["corrected_by"].`;
+  }
+  const named = read.corrigenda
+    .filter((corrigendum) => corrigendum.languages.includes(language))
+    .map((corrigendum) => corrigendum.celex_number);
+  if (named.length === 0) return;
+  const [lead, pronoun, wordingCorrected] =
+    named.length === 1
+      ? [`Corrigendum ${named[0]} corrects`, 'it', 'the wording it corrects']
+      : [`Corrigenda ${LIST.format(named)} correct`, 'them', 'the wording they correct'];
+  const when = bodyServed
+    ? `before relying on ${wordingCorrected}`
+    : "alongside that version's text";
+  return `${lead} the ${language} version of this act; read ${pronoun} with eurlex_get_document ${when}.`;
+}
+
 /** Sparse national-measure citation facts retain CELLAR's lexical strings. */
 const NationalMeasureSchema = z.object({
   journal: z.string().optional().describe('National official journal name supplied by CELLAR.'),
@@ -327,18 +378,84 @@ function sectionsInJoinPrefix(
 }
 
 /**
+ * The EUR-Lex languages CELLAR holds an expression of `workUri` in, sorted (#241):
+ * read after a no_representation miss, so the caller learns which language to ask
+ * for. Authority codes outside the 24 (`MUL`, `UND`, `ZXX`, …) are left out, so the
+ * list can be empty. The miss is already the result, so a CELLAR failure leaves the
+ * languages undefined rather than failing the call, as for the reads beside the
+ * metadata, and the read ends at {@link BEST_EFFORT_READ_TIMEOUT_MS}; a caller's
+ * cancellation and anything that is not a CELLAR failure propagate.
+ */
+async function fetchHeldLanguages(
+  svc: Pick<CellarSparqlService, 'query'>,
+  workUri: string,
+  ctx: Context,
+): Promise<EurLexLanguage[] | undefined> {
+  let rows: SparqlBinding[];
+  try {
+    rows = await svc.query(
+      `
+SELECT DISTINCT ?lang WHERE {
+  ?expr cdm:expression_belongs_to_work <${workUri}> ;
+    cdm:expression_uses_language ?lang .
+}`,
+      ctx,
+      { timeoutMs: BEST_EFFORT_READ_TIMEOUT_MS },
+    );
+  } catch (error) {
+    if (!isDegradableCellarError(error, ctx.signal)) throw error;
+    ctx.log.warning('Languages read failed; serving the miss without them', {
+      workUri,
+      error: error.message,
+    });
+    return;
+  }
+  const held = new Set<EurLexLanguage>();
+  for (const row of rows) {
+    const uri = CellarSparqlService.bindingValue(row, 'lang') ?? '';
+    // The authority code is the URI's last segment (`…/language/DEU`).
+    const language = EURLEX_LANGUAGE_BY_AUTHORITY_CODE.get(uri.slice(uri.lastIndexOf('/') + 1));
+    if (language) held.add(language);
+  }
+  return [...held].sort();
+}
+
+/** The formats that may serve a body the requested one lacks: markdown is html converted. */
+const OTHER_FORMATS: Record<ContentFormat, string> = {
+  html: 'format "xml"',
+  markdown: 'format "xml"',
+  xml: 'format "html" or "markdown"',
+};
+
+/**
  * The text channel's closing line for a body that did not resolve, keyed on why
  * (#108): only an absent representation is a matter of language, and the
- * English fallback was tried whenever another language was asked for.
+ * English fallback was tried whenever another language was asked for. With the
+ * languages the work is held in (#241), a no_representation line goes on to say
+ * that the format is what is missing in a language this call tried, or else names
+ * the languages to pass.
  */
 function unavailableBodyNote(
   reason: ContentUnavailabilityReason | undefined,
-  format: string,
+  format: ContentFormat,
   language: string,
+  availableLanguages: readonly string[] | undefined,
 ): string {
   switch (reason) {
-    case 'no_representation':
-      return `*No ${format} body exists for this work in the requested language${language === 'EN' ? '' : ' or in English'}.*`;
+    case 'no_representation': {
+      const miss = `No ${format} body exists for this work in the requested language${language === 'EN' ? '' : ' or in English'}.`;
+      if (!availableLanguages) return `*${miss}*`;
+      const triedHeld = (language === 'EN' ? ['EN'] : [language, 'EN']).filter((tried) =>
+        availableLanguages.includes(tried),
+      );
+      const guidance =
+        triedHeld.length > 0
+          ? `It is held in ${triedHeld.join(' and ')}, but not as ${format} there: ${OTHER_FORMATS[format]} may serve it.`
+          : availableLanguages.length > 0
+            ? `It is held in ${availableLanguages.join(', ')}: pass one as language.`
+            : 'It is held in none of the 24 EUR-Lex languages.';
+      return `*${miss} ${guidance}*`;
+    }
     case 'upstream_failure':
       return '*The content host failed to return this work’s body; retry shortly.*';
     case 'multipart_incomplete':
@@ -371,7 +488,7 @@ const NON_WORK_RECOVERY =
 export const eurlex_get_document = tool('eurlex_get_document', {
   title: 'Get EU Document',
   description:
-    'Fetch the metadata and full text of an EU act or case-law record by CELEX number, ELI URI, or work URI. Returns structured metadata (title, date, type, ELI, Official Journal reference, typed dates of effect, transposition deadlines, author institution, Advocates General, legal basis, EuroVoc subjects, in-force status and, for an act not in force, its repealing acts, end of validity, or pending entry into force; the legislative procedures the act belongs to, each with its status — adopted, withdrawn, pending, or not adopted — and the acts it produced; for case law, the ECLI, the formation, referring court, subject matter, and case reference parsed from the title, and the countries, procedure types with their outcome, subjects, and procedure languages CELLAR records) plus the body as HTML, Markdown, or Formex4 XML, defaulting to English with automatic fallback. Every body returned in one call is capped at 100,000 characters — paged and full windows page onward with offset/limit; use outline: true for a heading map and select to pull specific articles, chapters, recitals, or annexes of an act, or the headed sections and operative part of a judgment or order, reading a selected section on its own from the offset and chars in selected_sections.',
+    'Fetch the metadata and full text of an EU act or case-law record by CELEX number, ELI URI, or work URI. Returns structured metadata (title, date, type, ELI, Official Journal reference, typed dates of effect, transposition deadlines, author institution, Advocates General, legal basis, EuroVoc subjects, in-force status and, for an act not in force, its repealing acts, end of validity, or pending entry into force; the legislative procedures the act belongs to, each with its status — adopted, withdrawn, pending, or not adopted — and the acts it produced; the corrigenda correcting it, each with its date and the language versions it corrects; for case law, the ECLI, the formation, referring court, subject matter, and case reference parsed from the title, and what CELLAR records on it: countries, procedure types with their outcome, subjects, procedure languages, appeals, and the rulings that set it aside or confirmed it) plus the body as HTML, Markdown, or Formex4 XML, defaulting to English with automatic fallback, and naming the languages the work is held in when no language tried has a body. Every body returned in one call is capped at 100,000 characters — paged and full windows page onward with offset/limit; use outline: true for a heading map and select to pull specific articles, chapters, recitals, or annexes of an act, or the headed sections and operative part of a judgment or order, reading a selected section on its own from the offset and chars in selected_sections.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     celex_number: z
@@ -410,7 +527,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       })
       .optional()
       .describe(
-        'CELLAR work resource URI to fetch (e.g. http://publications.europa.eu/resource/cellar/3e485e15-11bd-11e6-ba9a-01aa75ed71a1) — the form returned by eurlex_lookup_celex, eurlex_get_relations, and eurlex_search_documents. A work carrying several CELEX numbers (a national implementing measure, one per directive it was notified against) is served under its lowest, with a notice giving the count; each names the same document, so pass celex_number to serve a specific one. An expression, manifestation, or item URI (…/cellar/{id}.0006, ….0006.03, ….0006.03/DOC_1) is served as the work it belongs to, with a notice. Provide exactly one of celex_number, eli_uri, or work_uri.',
+        'CELLAR work resource URI to fetch (e.g. http://publications.europa.eu/resource/cellar/3e485e15-11bd-11e6-ba9a-01aa75ed71a1) — the form returned by eurlex_lookup_celex, eurlex_get_relations, and eurlex_search_documents. A work carrying several CELEX numbers (a national implementing measure, one per directive it was notified against) is served under its lowest, with a notice giving the count; each names the same document, so pass celex_number to serve a specific one. An expression, manifestation, or item URI (…/cellar/{id}.0006, ….0006.03, ….0006.03/DOC_1) is served as the work it belongs to, and an owl:sameAs alias CELLAR records for a work or for one of those (http://publications.europa.eu/resource/eli/reg/2016/679/oj, …/resource/oj/JOL_2016_119_R_0001, …/resource/ecli/ECLI%3AEU%3AC%3A2015%3A650, …/resource/uriserv/OJ.L_.2016.119.01.0001.01.ENG) as the work it names, each with a notice; a …/resource/celex/{CELEX} alias is served as that CELEX, or, when no work carries that CELEX (the …_1 alias of a do_not_index copy, the …_EXT alias of a second work), as the work CELLAR records the alias for, with a notice. Provide exactly one of celex_number, eli_uri, or work_uri.',
       ),
     resolve: enumInput(
       RESOLVE_MODES,
@@ -432,7 +549,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       .pipe(z.enum(EURLEX_LANGUAGES))
       .default('EN')
       .describe(
-        'One of the 24 supported two-letter EUR-Lex language codes (e.g. EN, FR, DE), accepted case-insensitively and normalized to uppercase. Defaults to EN, and falls back to EN if the requested language is unavailable.',
+        'One of the 24 supported two-letter EUR-Lex language codes (e.g. EN, FR, DE), accepted case-insensitively and normalized to uppercase. Defaults to EN, and falls back to EN if the requested language is unavailable. When no language tried has a body in the requested format, available_languages lists the languages the work is held in.',
       ),
     format: enumInput(
       CONTENT_FORMATS,
@@ -589,6 +706,24 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       .optional()
       .describe(
         'Case law: languages of the case, as the two-letter codes language takes, sorted. Absent for legislation, and for case law with none recorded, as on about half of the Court of Justice AG opinions and records dated before 1990.',
+      ),
+    appeals: z
+      .array(z.string().describe('Case number of an appeal, e.g. "C-413/14 P".'))
+      .optional()
+      .describe(
+        'Case law: case numbers of the appeals CELLAR records against this ruling, sorted, as its case URIs name them ("C-413/14 P", "C-542/22 P(R)" in interim proceedings); pass one as case_number to eurlex_get_cases for the appeal\'s records. Whether an appeal succeeded is in declared_void_by and confirmed_by. Absent for legislation, and for case law with no appeal recorded.',
+      ),
+    declared_void_by: z
+      .array(z.string().describe('CELEX number of a ruling, e.g. "62014CJ0413".'))
+      .optional()
+      .describe(
+        "Case law: CELEX numbers of the rulings CELLAR records as declaring this one void, sorted: it was set aside or annulled, in whole or in part, and no longer stands as given — read those rulings before relying on it. The relation eurlex_get_relations names declared_void_by; a ruling with no CELEX is listed by its work URI. Absent for legislation, and for case law with none recorded. An act's annulling rulings are listed by eurlex_get_relations under declared_void_by, and those declaring it invalid under declared_invalid_by.",
+      ),
+    confirmed_by: z
+      .array(z.string().describe('CELEX number of a ruling, e.g. "62022CJ0240".'))
+      .optional()
+      .describe(
+        'Case law: CELEX numbers of the rulings CELLAR records as confirming this one, sorted: each dismissed an appeal or action against it, as unfounded or inadmissible. The relation eurlex_get_relations names confirmed_by; a ruling with no CELEX is listed by its work URI. Relayed as recorded, so a ruling can carry both confirmed_by and declared_void_by. Absent for legislation, and for case law with none recorded.',
       ),
     date: z
       .string()
@@ -767,6 +902,33 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       .describe(
         "The interinstitutional (legislative) procedures the act belongs to, sorted by reference: a proposal's own procedure, or the procedure that adopted an act. A work can belong to several. Distinct from procedure_types, which classifies a court case. For a consolidated text, its base act's. Absent when the act belongs to none, as for case law and acts that predate CELLAR's procedure records.",
       ),
+    corrigenda: z
+      .array(
+        z
+          .object({
+            celex_number: z
+              .string()
+              .describe(
+                'CELEX number of the corrigendum (e.g. "32016R0679R(02)") — fetch it with eurlex_get_document.',
+              ),
+            date: z
+              .string()
+              .optional()
+              .describe(
+                `Date of the corrigendum (YYYY-MM-DD). Absent when CELLAR records no real date — none, or one of its values for no date (${NO_DATE_VALUES}).`,
+              ),
+            languages: z
+              .array(z.string().describe('Two-letter EUR-Lex language code, e.g. "DE".'))
+              .describe(
+                'The language versions the corrigendum is published in, and so corrects, as the two-letter codes language takes, sorted (e.g. ["DE", "ET", "HU", "IT"]). A language outside the 24 EUR-Lex languages is left out, so an empty list means CELLAR records none of the 24 on it.',
+              ),
+          })
+          .describe('One corrigendum correcting the work served.'),
+      )
+      .optional()
+      .describe(
+        "The corrigenda CELLAR records as correcting the work served, sorted by CELEX, each with its date and languages; notice names those correcting the language served. The text served may not reflect a corrigendum: read it before relying on the wording it corrects. Absent when CELLAR records none; for a consolidated text, which no corrigendum corrects; for case law, whose rectification orders eurlex_get_relations lists under corrected_by; and when CELLAR did not answer the read, which notice then says. A corrigendum CELLAR links to the act by its CELEX alone is not listed: eurlex_search_documents with include_corrigenda finds it by the act's CELEX.",
+      ),
     base_act_celex: z
       .string()
       .optional()
@@ -820,7 +982,13 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       .enum(['no_representation', 'upstream_failure', 'multipart_incomplete'])
       .optional()
       .describe(
-        'Why content_status is "unavailable": no representation exists, the upstream request failed, or a multipart Formex body could not be assembled completely.',
+        'Why content_status is "unavailable": no representation exists (available_languages then names the languages the work is held in), the upstream request failed, or a multipart Formex body could not be assembled completely.',
+      ),
+    available_languages: z
+      .array(z.string().describe('Two-letter EUR-Lex language code, e.g. "DE".'))
+      .optional()
+      .describe(
+        'On a "no_representation" miss only: the languages CELLAR holds the served work in, as the two-letter codes language takes, sorted — empty when it holds the work in none of them. Holding a language does not mean holding a body in every format: when a language this call tried (the requested one, and EN after a fallback) is listed, it is the requested format that is missing there. Absent on any other outcome, and when CELLAR did not answer the lookup or refused it.',
       ),
     content_omissions: z
       .object({
@@ -993,7 +1161,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       .string()
       .optional()
       .describe(
-        'How to retrieve the remaining document content; when select.annexes asked for "ANNEX" on an act whose annexes are numbered, which numbers select one; when work_uri names an expression, manifestation, or item, the work served in its place; when a work_uri carries several CELEX numbers, how many it carries and which one was served; when no consolidated version is in effect yet, that the consolidated text served does not apply yet, or that resolve "current_consolidated" served the base act; when resolve "current_consolidated" served a consolidated version in place of a consolidated CELEX that names no work, which version, of which act; when serving current_consolidated_celex and CELLAR records later amending acts after consolidated_as_of (or fails to answer that check), each unmerged amending act\'s CELEX, effective date, and in-force or pending status; and, when an amending act changed an article setting a date listed in dates_of_effect, that act\'s CELEX and the article, since CELLAR may not have updated the date, with where to confirm it.',
+        'How to retrieve the remaining document content; when select.annexes asked for "ANNEX" on an act whose annexes are numbered, which numbers select one; when work_uri names an expression, manifestation, or item, or is an alias of a work or of one of those, the work served in its place (and any other work CELLAR records the alias for), naming the work served when the work_uri names a copy whose CELEX resolves to another; when a work_uri carries several CELEX numbers, how many it carries and which one was served; when no consolidated version is in effect yet, that the consolidated text served does not apply yet, or that resolve "current_consolidated" served the base act; when resolve "current_consolidated" served a consolidated version in place of a consolidated CELEX that names no work, which version, of which act; when serving current_consolidated_celex and CELLAR records later amending acts after consolidated_as_of (or fails to answer that check), each unmerged amending act\'s CELEX, effective date, and in-force or pending status; when an amending act changed an article setting a date listed in dates_of_effect, that act\'s CELEX and the article, since CELLAR may not have updated the date, with where to confirm it; when corrigenda correct the language served (after any English fallback, or the language requested when no body was served), each one\'s CELEX; and, when CELLAR did not answer the corrigenda read, that the corrigenda were left out.',
       ),
     limit_clamp: limitClampEnrichment,
   },
@@ -1016,7 +1184,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
     {
       reason: 'not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The CELEX, ELI, or work URI resolves to no fetchable work — the work is absent from the corpus, the work URI names a CELLAR resource that is no work (a EuroVoc concept or an authority-table entry, whose error names what to pass in its place), or the CELLAR work (for an expression, manifestation, or item URI, the work it belongs to) carries no CELEX number. A celex_number one numbering convention away from a CELEX CELLAR holds — a consolidated CELEX with no date or a date no version carries, a (nn) suffix missing or extra, a number not zero-padded to four digits, or to three for a Lisbon treaty article — fails with each held CELEX named in the message and in data.held_celex, unless resolve "current_consolidated" serves one.',
+      when: 'The CELEX, ELI, or work URI resolves to no fetchable work — the work is absent from the corpus, the work URI names a CELLAR resource that is no work (a EuroVoc concept or an authority-table entry, whose error names what to pass in its place), or the CELLAR work (for an expression, manifestation, or item URI, or an alias of a work or of one of those, the work it names) carries no CELEX number. A celex_number one numbering convention away from a CELEX CELLAR holds — a consolidated CELEX with no date or a date no version carries, a (nn) suffix missing or extra, a number not zero-padded to four digits, or to three for a Lisbon treaty article — fails with each held CELEX named in the message and in data.held_celex, unless resolve "current_consolidated" serves one.',
       recovery:
         'Verify the identifier with eurlex_lookup_celex; a CELLAR work with no CELEX cannot be fetched as a document.',
     },
@@ -1047,7 +1215,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
     {
       reason: 'request_too_large',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A query built from celex_number, eli_uri, or work_uri is over the 8,192 bytes CELLAR accepts in one request, which only a value thousands of characters long reaches. It is refused before it is sent.',
+      when: 'A query built from celex_number, eli_uri, or work_uri is over the 8,192 bytes CELLAR accepts in one request, which only a value hundreds of characters longer than any CELEX, ELI, or CELLAR URI reaches. It is refused before it is sent.',
       recovery:
         "Pass celex_number, eli_uri, or work_uri as CELLAR writes it: no CELEX, ELI, or work URI is long enough to reach CELLAR's 8,192-byte request limit, so a value this long names no work.",
       thrownBy: 'service',
@@ -1073,9 +1241,25 @@ export const eurlex_get_document = tool('eurlex_get_document', {
     const workUriInput = input.work_uri?.trim();
     const providedCount = [celexInput, eliInput, workUriInput].filter(Boolean).length;
 
+    /**
+     * CELEX → work resolution, sent once per CELEX in a call: a `resource/celex/`
+     * work_uri resolves its CELEX before the read, which reuses that answer.
+     */
+    const resolutions = new Map<string, Promise<Map<string, string>>>();
+    const resolveWork = (celex: string) => {
+      let resolution = resolutions.get(celex);
+      if (!resolution) {
+        resolution = resolveCelexWorks(sparqlSvc, [celex], ctx);
+        resolutions.set(celex, resolution);
+      }
+      return resolution;
+    };
+
     let requestedCelex: string;
     /** Set when a work_uri carries several CELEX numbers and the lowest was served. */
     let celexNotice: string | undefined;
+    /** Set when work_uri names a work only through the owning-work query (#158, #228, #233). */
+    let workOwners: { owner: WorkOwner; other?: WorkOwner | undefined } | undefined;
     if (providedCount !== 1) {
       throw ctx.fail(
         'invalid_identifier_args',
@@ -1108,55 +1292,74 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       // (#104). The lowest serves, the order eurlex_get_relations reads a work's
       // CELEX in, and the count rides the same query for the notice below.
       const safeWorkUri = workUriInput as string;
-      // A `resource/celex/{CELEX}` alias is `owl:sameAs` its work, not a work with
-      // triples of its own, so it is served as the CELEX it names (#147).
+      /**
+       * A `resource/celex/{CELEX}` alias is `owl:sameAs` its work, not a work with
+       * triples of its own, so it is served as the CELEX it names (#147) when a work
+       * carries that CELEX. A `do_not_index` copy's alias (`…_1`), a second work's
+       * (`…_EXT`), and some summaries' (`…_SUM`, `…_INF`) name a CELEX none carries,
+       * yet each of those suffixes also ends CELEX numbers CELLAR holds, as national
+       * measures' `…CZE_225030` does, so no suffix tells them apart: the CELEX
+       * resolution the read sends anyway decides, sent here before the read instead,
+       * and only its miss is looked up as an alias (#233).
+       */
       const aliasCelex = celexOfAliasUri(safeWorkUri);
-      if (aliasCelex) {
+      if (aliasCelex && (await resolveWork(aliasCelex)).has(aliasCelex)) {
         requestedCelex = aliasCelex;
       } else {
-        let [deref] = await withTimeoutAlternative(
-          ctx,
-          WORK_LOOKUP_ALTERNATIVE,
-          sparqlSvc.query(
-            `SELECT (MIN(STR(?celexValue)) AS ?celex) (COUNT(DISTINCT ?celexValue) AS ?celexCount) WHERE {\n  <${safeWorkUri}> cdm:resource_legal_id_celex ?celexValue .\n}`,
-            ctx,
-          ),
-        );
-        let ownerNotice: string | undefined;
-        if (!CellarSparqlService.bindingValue(deref, 'celex')) {
-          /**
-           * The dereference returns nothing for a URI CELLAR doesn't hold, a resource
-           * that is no work (a EuroVoc concept), a work without a CELEX, and an
-           * expression, manifestation, or item (`….0006`, `….0006.03`,
-           * `….0006.03/DOC_1`), which carries its work's CELEX only through the work.
-           * On the miss path only, one query finds the work an expression,
-           * manifestation, or item belongs to, which is then served as an alias URI
-           * is; failing that, one more tells a work without a CELEX — a resource whose
-           * type is cdm:work or a subclass of it — from every other URI (#158, #228).
-           * The arms sit in a sub-SELECT: beside the OPTIONAL in one group, CELLAR
-           * counts one CELEX of a work that carries several.
-           */
-          const [owner] = await withTimeoutAlternative(
+        let resolvedCelex: string | undefined;
+        let celexCount = 0;
+        if (!aliasCelex) {
+          const [deref] = await withTimeoutAlternative(
             ctx,
             WORK_LOOKUP_ALTERNATIVE,
             sparqlSvc.query(
-              `SELECT ?work ?kind (MIN(STR(?celexValue)) AS ?celex) (COUNT(DISTINCT ?celexValue) AS ?celexCount) WHERE {\n  {\n    SELECT ?work ?kind WHERE {\n      { <${safeWorkUri}> cdm:expression_belongs_to_work ?work . BIND("expression" AS ?kind) }\n      UNION\n      { <${safeWorkUri}> cdm:manifestation_manifests_expression ?expression . ?expression cdm:expression_belongs_to_work ?work . BIND("manifestation" AS ?kind) }\n      UNION\n      { <${safeWorkUri}> cdm:item_belongs_to_manifestation ?manifestation . ?manifestation cdm:manifestation_manifests_expression ?expression . ?expression cdm:expression_belongs_to_work ?work . BIND("item" AS ?kind) }\n    }\n  }\n  OPTIONAL { ?work cdm:resource_legal_id_celex ?celexValue . }\n} GROUP BY ?work ?kind LIMIT 1`,
+              `SELECT (MIN(STR(?celexValue)) AS ?celex) (COUNT(DISTINCT ?celexValue) AS ?celexCount) WHERE {\n  <${safeWorkUri}> cdm:resource_legal_id_celex ?celexValue .\n}`,
               ctx,
             ),
           );
-          const ownerWork = CellarSparqlService.bindingValue(owner, 'work');
-          if (ownerWork) {
-            const kind = CellarSparqlService.bindingValue(owner, 'kind');
-            const named = `work_uri names ${kind === 'manifestation' ? 'a' : 'an'} ${kind} of the CELLAR work ${ownerWork}`;
-            const ownerCelex = CellarSparqlService.bindingValue(owner, 'celex');
-            if (!ownerCelex) {
+          resolvedCelex = CellarSparqlService.bindingValue(deref, 'celex');
+          celexCount = Number(CellarSparqlService.bindingValue(deref, 'celexCount'));
+        }
+        if (!resolvedCelex) {
+          /**
+           * The dereference returns nothing for a URI CELLAR doesn't hold, a resource
+           * that is no work (a EuroVoc concept), a work without a CELEX, an
+           * expression, manifestation, or item (`….0006`, `….0006.03`,
+           * `….0006.03/DOC_1`), which carries its work's CELEX only through the work,
+           * and an `owl:sameAs` alias of a work or of one of those
+           * (`resource/eli/…/oj`, `resource/oj/JOL_…`), which holds no triples of its
+           * own. On the miss path only, one query finds the work such a URI names
+           * (#158, #228, #233); failing that, one more tells a work without a CELEX —
+           * a resource whose type is cdm:work or a subclass of it — from every other
+           * URI. A `resource/celex/` alias whose CELEX no work carries skips the
+           * dereference, which an alias never answers. No CELLAR resource has a URI
+           * longer than SOURCE_WORK_URI_MAX_LENGTH, so a longer one is not looked up as
+           * an alias or below a work, as eurlex_get_relations does not look it up.
+           */
+          const [owner, otherOwner] =
+            safeWorkUri.length <= SOURCE_WORK_URI_MAX_LENGTH
+              ? await withTimeoutAlternative(
+                  ctx,
+                  WORK_LOOKUP_ALTERNATIVE,
+                  resolveWorkOwners(sparqlSvc, safeWorkUri, ctx),
+                )
+              : [];
+          if (owner) {
+            if (!owner.celex) {
               throw ctx.fail(
                 'not_found',
-                `${named}, which carries no CELEX number and cannot be fetched as a document: ${safeWorkUri}`,
+                `work_uri names ${describeOwner(owner)}, which carries no CELEX number and cannot be fetched as a document: ${safeWorkUri}`,
               );
             }
-            ownerNotice = `${named}, not a work; served that work, CELEX ${ownerCelex}. Pass the work URI or celex_number to address it directly.`;
-            deref = owner;
+            workOwners = { owner, other: otherOwner };
+            resolvedCelex = owner.celex;
+            celexCount = owner.celexCount;
+          } else if (aliasCelex) {
+            // An alias holds no triples a probe could read: the CELEX it names is the miss.
+            const miss = celexMissError(`No CELLAR work found for CELEX: ${aliasCelex}`, {
+              kind: 'none',
+            });
+            throw ctx.fail('not_found', miss.message, miss.data, miss.options);
           } else {
             // One row for a URI CELLAR holds triples for, binding ?type when its type is
             // cdm:work or a subclass: no row is an unknown URI, a row without ?type a
@@ -1190,14 +1393,10 @@ export const eurlex_get_document = tool('eurlex_get_document', {
             );
           }
         }
-        const resolvedCelex = CellarSparqlService.bindingValue(deref, 'celex') ?? '';
         requestedCelex = resolvedCelex;
-        const celexCount = Number(CellarSparqlService.bindingValue(deref, 'celexCount'));
-        const countNotice =
-          celexCount > 1
-            ? `This work carries ${celexCount} CELEX numbers, each naming the same document; served the lowest, ${resolvedCelex}. Pass celex_number to serve it under a specific one.`
-            : undefined;
-        celexNotice = [ownerNotice, countNotice].filter(Boolean).join(' ') || undefined;
+        if (celexCount > 1) {
+          celexNotice = `This work carries ${celexCount} CELEX numbers, each naming the same document; served the lowest, ${resolvedCelex}. Pass celex_number to serve it under a specific one.`;
+        }
       }
     }
 
@@ -1230,7 +1429,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       consolidationContext: Promise<ConsolidationContext> | undefined,
     ) => {
       const [resolved, consolidationData] = await Promise.all([
-        resolveCelexWorks(sparqlSvc, [celex], ctx),
+        resolveWork(celex),
         consolidationContext,
       ]);
       const baseAct = consolidationData?.base;
@@ -1349,6 +1548,13 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
       // The article locations the act's amending acts changed (#188) are read
       // alongside, for legislation only, and matched to the articles setting its dates
       // of effect once the citation row is in.
+      //
+      // The corrigenda (#242) are read for the work served, never a consolidated text's
+      // base act: no corrigendum corrects a consolidated text (none of the 29,722
+      // corrects edges targets a sector-0 work, 2026-12-18), so one is not asked about.
+      // Case law sends no read either; eurlex_get_relations lists its rectification
+      // orders under corrected_by. Best-effort, as the unmerged-amendments read is, each
+      // ending at its own deadline inside the budget the call's queries share.
       const [
         coreBindings,
         citationBindings,
@@ -1360,6 +1566,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
         procedures,
         dateAmendmentBindings,
         unmergedAmendments,
+        corrigenda,
       ] = await Promise.all([
         sparqlSvc.query(coreQuery, ctx),
         sparqlSvc.query(citationQuery, ctx),
@@ -1367,12 +1574,17 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
         sparqlSvc.query(legalBasisQuery, ctx),
         sparqlSvc.query(eurovocQuery, ctx),
         celex.startsWith('7') ? sparqlSvc.query(nationalQuery, ctx) : Promise.resolve([]),
-        caseLaw ? fetchCaseLawFacts(sparqlSvc, [workUri], ctx) : Promise.resolve(undefined),
+        caseLaw
+          ? fetchCaseLawFacts(sparqlSvc, [workUri], CASE_LAW_FACTS, ctx)
+          : Promise.resolve(undefined),
         caseLaw ? Promise.resolve([]) : fetchLegislativeProcedures(sparqlSvc, actWork, ctx),
         caseLaw ? Promise.resolve([]) : sparqlSvc.query(dateAmendmentsQuery(actWork), ctx),
         currentConsolidated && !caseLaw
           ? fetchUnmergedAmendments(sparqlSvc, actWork, currentConsolidated.asOf, today, ctx)
           : Promise.resolve(undefined),
+        caseLaw || isConsolidatedCelex(celex)
+          ? Promise.resolve(undefined)
+          : fetchCorrigenda(sparqlSvc, workUri, ctx),
       ]);
 
       /** One entry per distinct URI, carrying the companion literal when bound. */
@@ -1443,6 +1655,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
         procedures,
         dateAmendments: readDateAmendments(dateAmendmentBindings, citationBindings[0]),
         unmergedAmendments,
+        corrigenda,
       };
     };
 
@@ -1555,6 +1768,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
       end_of_validity?: string;
       transposition_deadlines?: string[];
       procedures?: LegislativeProcedure[];
+      corrigenda?: Corrigendum[];
       base_act_celex?: string;
       is_superseded?: boolean;
       current_consolidated_celex?: string;
@@ -1564,6 +1778,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
       content_available: boolean;
       content_status: 'not_requested' | 'available' | 'unavailable';
       content_unavailability_reason?: ContentUnavailabilityReason;
+      available_languages?: EurLexLanguage[];
       content_omissions?: { tables: number };
       alternative_representations?: { format: 'pdf'; language: string; url: string }[];
       content_offset?: number;
@@ -1663,6 +1878,10 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
       result.transposition_deadlines = citation.transposition_deadlines;
     }
     if (metaResult.procedures.length > 0) result.procedures = metaResult.procedures;
+    // #242: present only when CELLAR answered the read and records a corrigendum.
+    if (metaResult.corrigenda?.kind === 'read' && metaResult.corrigenda.corrigenda.length > 0) {
+      result.corrigenda = metaResult.corrigenda.corrigenda;
+    }
 
     // #109: staleness describes the served text. It is current when it is the
     // newest consolidated version in effect, and not superseded either when it is
@@ -1679,6 +1898,21 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
     }
     if (servedCelex !== requestedCelex) {
       result.requested_celex = requestedCelex;
+    }
+
+    /**
+     * The work a work_uri names through the owning-work query. A `do_not_index` copy
+     * (aliased `…_1`) or second work (`…_EXT`) carries a CELEX that resolves to another
+     * work, the one read, so the notice names both (#233).
+     */
+    let ownerNotice: string | undefined;
+    if (workOwners) {
+      const { owner, other } = workOwners;
+      const served =
+        servedCelex === requestedCelex && metaResult.workUri !== owner.work
+          ? `the work CELEX ${requestedCelex} resolves to, ${metaResult.workUri}`
+          : `that work, CELEX ${requestedCelex}`;
+      ownerNotice = `work_uri names ${describeOwner(owner)}${namesBelowWork(owner) ? ', not a work' : ''}; served ${served}. Pass the work URI or celex_number to address it directly.${other ? ` ${otherOwnerNotice(other)}` : ''}`;
     }
 
     // With no consolidated version in effect (so the requested text is the one
@@ -1707,6 +1941,15 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
       metaResult.dateAmendments.length > 0
         ? dateAmendmentNotice(metaResult.dateAmendments, current?.celex)
         : undefined;
+    // #242: the corrigenda correcting the language served, or a read CELLAR did not answer.
+    const correctionNotice = metaResult.corrigenda
+      ? corrigendaNotice(
+          metaResult.corrigenda,
+          servedCelex,
+          servedLanguage,
+          body?.contentAvailable === true,
+        )
+      : undefined;
 
     /** Uncapped size of a structural selection, set only when the cap cut it. */
     let selectedCharsBeforeCap: number | undefined;
@@ -1728,6 +1971,12 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
       }
       if (!body.contentAvailable && body.unavailabilityReason) {
         result.content_unavailability_reason = body.unavailabilityReason;
+      }
+      // #241: only a missing representation is a matter of language, so only it reads
+      // which languages the served work is held in — after the miss, never beside the body.
+      if (body.unavailabilityReason === 'no_representation') {
+        const held = await fetchHeldLanguages(sparqlSvc, metaResult.workUri, ctx);
+        if (held) result.available_languages = held;
       }
 
       if (body.contentAvailable && body.content) {
@@ -1831,7 +2080,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
     // addresses instead (#80).
     // Both write the one notice field, so the numbered-annex (#156), served-in-place
     // (#196), consolidation (#109), served-CELEX (#104), unmerged-amendment (#217),
-    // and amended-date (#188) notices ride behind it.
+    // amended-date (#188), and corrigenda (#242) notices ride behind it.
     const omissionNotice = result.content_omissions
       ? `The source body omits ${result.content_omissions.tables} table(s), represented by table placeholders. This count covers the full source, including sections outside this view; pagination does not recover those tables. Consult an alternative representation where available.`
       : undefined;
@@ -1845,9 +2094,11 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
       annexNotice,
       resolvedNotice,
       consolidationNotice,
+      ownerNotice,
       celexNotice,
       unmergedNotice,
       amendmentNotice,
+      correctionNotice,
     ]
       .filter(Boolean)
       .join(' ');
@@ -1894,6 +2145,13 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
       `## ${esc(result.celex_number)}${result.title && !multiLineTitle ? ` — ${esc(result.title)}` : ''}\n`,
     ];
     if (multiLineTitle) lines.push(`**Title:** ${esc(result.title as string)}`);
+    // A ruling CELLAR records as declared void no longer stands as given (#237), so the
+    // rulings that did it lead the record, before any field that reads as current.
+    if (result.declared_void_by) {
+      lines.push(
+        `**Declared void (set aside or annulled) by:** ${escList(result.declared_void_by)}`,
+      );
+    }
     if (result.date) lines.push(`**Date:** ${esc(result.date)}`);
     if (result.eli) lines.push(`**ELI:** ${esc(result.eli)}`);
     if (result.oj_reference) lines.push(`**OJ reference:** ${esc(result.oj_reference)}`);
@@ -1939,6 +2197,8 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
     if (result.procedure_languages) {
       lines.push(`**Procedure languages:** ${escList(result.procedure_languages)}`);
     }
+    if (result.appeals) lines.push(`**Appeals:** ${escList(result.appeals)}`);
+    if (result.confirmed_by) lines.push(`**Confirmed by:** ${escList(result.confirmed_by)}`);
     if (typeof result.in_force === 'boolean') lines.push(`**In Force:** ${result.in_force}`);
     if (result.repealed_by && result.repealed_by.length > 0) {
       lines.push(`**Repealed by:** ${escList(result.repealed_by)}`);
@@ -1969,6 +2229,16 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
       ].filter(Boolean);
       lines.push(
         `**Procedure:** ${esc(procedure.reference)}${facts.length > 0 ? ` — ${facts.join('; ')}` : ''}`,
+      );
+    }
+    // #242: one line per corrigendum, its date when recorded and its languages.
+    for (const corrigendum of result.corrigenda ?? []) {
+      const languages =
+        corrigendum.languages.length > 0
+          ? escList(corrigendum.languages)
+          : 'none of the 24 EUR-Lex languages';
+      lines.push(
+        `**Corrigendum:** ${esc(corrigendum.celex_number)} — ${corrigendum.date ? `${esc(corrigendum.date)}; ` : ''}languages: ${languages}`,
       );
     }
     // #29/#109 staleness — each field renders in its own block so the
@@ -2024,6 +2294,9 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
     lines.push(`**Content status:** ${result.content_status}`);
     if (result.content_unavailability_reason) {
       lines.push(`**Content unavailable because:** ${result.content_unavailability_reason}`);
+    }
+    if (result.available_languages) {
+      lines.push(`**Available languages:** ${result.available_languages.join(', ') || 'none'}`);
     }
 
     // Body rendering honors the same window as structuredContent.content — the
@@ -2175,8 +2448,10 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
       lines.push(
         unavailableBodyNote(
           result.content_unavailability_reason,
-          result.content_format,
+          // The handler sets content_format from the validated format input.
+          result.content_format as ContentFormat,
           result.language,
+          result.available_languages,
         ),
       );
     }

@@ -48,8 +48,26 @@ type Row = Record<string, { type: string; value: string }>;
 const literal = (value: string) => ({ type: 'literal', value });
 
 const AUTHORITY = 'http://publications.europa.eu/resource/authority/';
-/** The case-law facts eurlex_get_document reports from CELLAR (#178). */
-const FACT_FIELDS = ['countries', 'procedure_types', 'subjects', 'procedure_languages'];
+/** The case-law facts eurlex_get_document reports from CELLAR (#178, #237). */
+const FACT_FIELDS = [
+  'countries',
+  'procedure_types',
+  'subjects',
+  'procedure_languages',
+  'appeals',
+  'declared_void_by',
+  'confirmed_by',
+];
+/** The content[] label of each of {@link FACT_FIELDS}. */
+const FACT_LABELS = [
+  'Countries',
+  'Procedure types',
+  'Subjects',
+  'Procedure languages',
+  'Appeals',
+  'Declared void (set aside or annulled) by',
+  'Confirmed by',
+];
 
 /** CELLAR's English title of `62012CJ0131`, read live. */
 const GOOGLE_SPAIN_TITLE =
@@ -348,9 +366,77 @@ describe('eurlex_get_document on case law (#117)', () => {
         content_mode: 'metadata_only',
       });
       for (const field of FACT_FIELDS) expect(result).not.toHaveProperty(field);
-      for (const label of ['Countries', 'Procedure types', 'Subjects', 'Procedure languages']) {
-        expect(text).not.toContain(`**${label}:**`);
-      }
+      for (const label of FACT_LABELS) expect(text).not.toContain(`**${label}:**`);
+    });
+
+    /** 62009TJ0286 (Intel v Commission)'s canonical work and its rows as CELLAR returned them (live, 2026-12-18). */
+    const INTEL = `${CELLAR}62009TJ0286`;
+    const INTEL_ROWS = [
+      factRow(INTEL, 'procedure_types', 'fd_100/ANNU%3DRF', 'Action for annulment - unfounded'),
+      factRow(INTEL, 'procedure_types', 'fd_100/SANC%3DRF', 'Appeal against penalty - unfounded'),
+      {
+        work: { type: 'uri', value: INTEL },
+        fact: literal('appeals'),
+        code: { type: 'uri', value: `${CELLAR}bbebe89a-ab4d-11e6-aab7-01aa75ed71a1` },
+        label: { type: 'uri', value: 'http://publications.europa.eu/resource/case/C-413%2F14%20P' },
+      },
+      {
+        work: { type: 'uri', value: INTEL },
+        fact: literal('declared_void_by'),
+        code: { type: 'uri', value: `${CELLAR}4db11f96-93b0-11e7-b92d-01aa75ed71a1` },
+        label: literal('62014CJ0413'),
+      },
+      {
+        work: { type: 'uri', value: INTEL },
+        fact: literal('confirmed_by'),
+        code: { type: 'uri', value: `${CELLAR}4d06f251-91df-11ef-a130-01aa75ed71a1` },
+        label: literal('62022CJ0240'),
+      },
+    ];
+
+    it('62009TJ0286 reports its appeal, the ruling that set it aside, and the one confirming it, on both surfaces (#237)', async () => {
+      core = { title: literal('Intel v Commission'), date: literal('2014-06-12') };
+      facts = INTEL_ROWS;
+      const { result, text } = await call({
+        celex_number: '62009TJ0286',
+        content_mode: 'metadata_only',
+      });
+
+      expect(result).toMatchObject({
+        procedure_types: ['Action for annulment - unfounded', 'Appeal against penalty - unfounded'],
+        appeals: ['C-413/14 P'],
+        declared_void_by: ['62014CJ0413'],
+        confirmed_by: ['62022CJ0240'],
+      });
+      expect(text).toContain('**Appeals:** C-413/14 P');
+      expect(text).toContain('**Confirmed by:** 62022CJ0240');
+      // The ruling that set it aside leads the record, before any field that reads as current.
+      const voidLine = '**Declared void (set aside or annulled) by:** 62014CJ0413';
+      expect(text).toContain(
+        `## 62009TJ0286 — Intel v Commission\n\n${voidLine}\n**Date:** 2014-06-12`,
+      );
+
+      // One facts query, reading every fact (#237's three arms after #178's four).
+      const queries = mockSparqlQuery.mock.calls.map(([q]) => q as string);
+      const factsQueries = queries.filter(isCaseLawFactsQuery);
+      expect(factsQueries).toHaveLength(1);
+      expect(
+        [...(factsQueries[0] ?? '').matchAll(/BIND\("(\w+)" AS \?fact\)/g)].map(([, f]) => f),
+      ).toEqual(FACT_FIELDS);
+    });
+
+    it('lists no declared_void_by line for a ruling only appealed and confirmed', async () => {
+      core = { title: literal('Intel v Commission'), date: literal('2022-01-26') };
+      facts = INTEL_ROWS.filter((row) => row.fact?.value !== 'declared_void_by');
+      const { result, text } = await call({
+        celex_number: '62009TJ0286',
+        content_mode: 'metadata_only',
+      });
+
+      expect(result).not.toHaveProperty('declared_void_by');
+      expect(result.confirmed_by).toEqual(['62022CJ0240']);
+      expect(text).not.toContain('Declared void');
+      expect(text).toContain('## 62009TJ0286 — Intel v Commission\n\n**Date:** 2022-01-26');
     });
   });
 

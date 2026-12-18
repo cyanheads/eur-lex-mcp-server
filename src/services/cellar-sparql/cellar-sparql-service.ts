@@ -69,7 +69,11 @@ export interface QueryOptions {
    * runs past 20 s, such as single-digit type-letter fragment head lookups (#215).
    */
   resendStalled?: boolean;
-  /** Client-side timeout in milliseconds; falls back to `sparqlQueryTimeoutMs` when omitted. */
+  /**
+   * This query's deadline in milliseconds: every attempt, backoff, and stall re-send
+   * together, inside the call's budget. Omitted, the query runs to the end of that
+   * budget (`sparqlQueryTimeoutMs`).
+   */
   timeoutMs?: number;
 }
 
@@ -78,13 +82,20 @@ interface ExecuteOptions {
   /**
    * Append an outer `LIMIT` when the query has none of its own (the raw escape
    * hatch), so an untrusted query is bounded even when only a subselect carries a
-   * `LIMIT`. Internal, trusted, self-bounded queries leave a LIMIT-less query untouched.
+   * `LIMIT`, and refuse one ending in a VALUES block, where no `LIMIT` can go (#239).
+   * Internal, trusted, self-bounded queries leave a LIMIT-less query untouched.
    */
   boundOuterResult: boolean;
   /** Maximum top-level LIMIT accepted; trusted pagination raises it by one for a private sentinel row. */
   limitCeiling: number;
   /** Abort a first request still silent after {@link STALL_RESEND_MS} and send it again. */
   resendStalled: boolean;
+  /**
+   * End the query's retry ladder — every attempt, backoff, and stall re-send — at its
+   * per-query timeout rather than at the end of the call's budget. Without it the
+   * timeout bounds each attempt alone.
+   */
+  timeoutEndsRetries: boolean;
 }
 
 /**
@@ -147,22 +158,67 @@ function parseResults(text: string): SparqlResultsJson | undefined {
   }
 }
 
+/** The outermost `LIMIT` clause of a query: its position, span, and value. */
+interface OuterLimit {
+  index: number;
+  length: number;
+  value: number;
+}
+
+/**
+ * A character of a SPARQL name: a prefixed name (`ex:values`, `values:p`,
+ * `ex:a-values`, `ex:a.values`, `ex:a%20values`), a variable's name, or a number.
+ * Names draw on ASCII letters, digits, `_`, `-`, `.`, `:`, `%`, and the non-ASCII
+ * ranges of PN_CHARS_BASE, which any character from U+0080 up stands for here.
+ */
+const NAME_CHARACTER = /[\w.:%\u0080-\uffff-]/;
+
+/** A character a name runs on from: a {@link NAME_CHARACTER}, or the `?` or `$` opening a variable. */
+const NAME_OR_VARIABLE_CHARACTER = /[\w.:%?$\u0080-\uffff-]/;
+
+/**
+ * Whether the `VALUES` keyword starts at `i`: the six letters in any case, with no
+ * name running into them from before (`?values`, `$values`, `ex:values`) or on after
+ * (`values:p`, where they are a prefix).
+ */
+function startsValuesKeyword(query: string, i: number): boolean {
+  return (
+    query.slice(i, i + 6).toUpperCase() === 'VALUES' &&
+    !NAME_OR_VARIABLE_CHARACTER.test(query[i - 1] ?? '') &&
+    !NAME_CHARACTER.test(query[i + 6] ?? '')
+  );
+}
+
 /**
  * Locate the outermost (brace-depth 0) `LIMIT` clause — the solution modifier
  * that bounds the top-level query's result, as opposed to a `LIMIT` inside a
- * `{ SELECT … }` subselect. Scans past `#` comments, string literals (both quote
- * styles, short and long forms), and `<iri>` refs so their contents are never
+ * `{ SELECT … }` subselect — and the first brace-depth-0 `VALUES` keyword. Scans
+ * past `#` comments, string literals (both quote styles, short and long forms),
+ * `<iri>` refs, and a local name's escaped characters so their contents are never
  * mistaken for structure, tracking `{ }` nesting to tell an outer `LIMIT` from an
- * inner one — a distinction a plain regex cannot make (#63). Returns the match's
- * position, span, and value, or `null` when the outer query has no `LIMIT`.
+ * inner one — a distinction a plain regex cannot make (#63).
+ *
+ * A `VALUES` at depth 0 can only open SPARQL's trailing ValuesClause, which follows
+ * the WHERE group and its solution modifiers: one inside a group or a subselect sits
+ * at depth 1 or more (#239). Returns the `LIMIT`'s position, span, and value, or
+ * `null`, and the keyword's position, or `null`.
  */
-function findOuterLimit(query: string): { index: number; length: number; value: number } | null {
+function scanOuterQuery(query: string): {
+  limit: OuterLimit | null;
+  valuesIndex: number | null;
+} {
   let depth = 0;
-  let found: { index: number; length: number; value: number } | null = null;
+  let found: OuterLimit | null = null;
+  let valuesIndex: number | null = null;
   const n = query.length;
   let i = 0;
   while (i < n) {
     const ch = query[i];
+    if (ch === '\\') {
+      // A local name's escaped character (`ex:a\'b`, `ex:a\#b`) opens no literal or comment.
+      i += 2;
+      continue;
+    }
     if (ch === '#') {
       const newline = query.indexOf('\n', i);
       i = newline === -1 ? n : newline + 1;
@@ -203,10 +259,17 @@ function findOuterLimit(query: string): { index: number; length: number; value: 
       const atBoundary = i === 0 || /[^A-Za-z0-9_]/.test(query[i - 1] ?? '');
       const limit = atBoundary ? /^LIMIT\s+(\d+)/i.exec(query.slice(i)) : null;
       if (limit) found = { index: i, length: limit[0].length, value: parseInt(limit[1] ?? '', 10) };
+    } else if (
+      depth === 0 &&
+      valuesIndex === null &&
+      (ch === 'V' || ch === 'v') &&
+      startsValuesKeyword(query, i)
+    ) {
+      valuesIndex = i;
     }
     i += 1;
   }
-  return found;
+  return { limit: found, valuesIndex };
 }
 
 /**
@@ -216,6 +279,15 @@ function findOuterLimit(query: string): { index: number; length: number; value: 
  * `LIMIT` at all. A `LIMIT` inside a subselect is never touched, so the caller's
  * own inner paging survives and the ceiling still bounds the rows they actually
  * receive regardless of subselect structure (#63).
+ *
+ * A query ending in a VALUES block after its WHERE group (SPARQL's trailing
+ * ValuesClause) takes no appended `LIMIT`: SPARQL places the block after every
+ * solution modifier, so CELLAR rejects a `LIMIT` behind it, and it applies a `LIMIT`
+ * ahead of it to the WHERE result before joining the block, which drops the
+ * block's rows past the cut. With `appendWhenAbsent` set, such a query with no
+ * top-level `LIMIT` is refused unsent; one whose own `LIMIT` precedes the block is
+ * sent as written, the `LIMIT` lowered in place when over `max`, and reported in
+ * `limitPrecedesValues` (#239).
  *
  * `appendWhenAbsent` splits the two callers. The raw SPARQL escape hatch
  * (`queryWithVars`) sets it: the caller's query is untrusted, so an outer bound
@@ -233,22 +305,37 @@ function findOuterLimit(query: string): { index: number; length: number; value: 
  * count equals `max`: without it, a caller `LIMIT 100` that genuinely matched 100
  * rows is indistinguishable from a `LIMIT 500` clamped to 100 with more waiting
  * upstream (#52).
+ *
+ * @throws `ValidationError` with `reason: 'trailing_values_without_limit'` when
+ *   `appendWhenAbsent` is set and the query ends in a VALUES block with no top-level
+ *   `LIMIT`. The recovery is the calling tool's.
  */
-function enforceLimitInQuery(
+export function enforceLimitInQuery(
   query: string,
   max: number,
   appendWhenAbsent: boolean,
-): { query: string; enforced: boolean } {
-  const outer = findOuterLimit(query);
-  if (!outer) {
-    if (!appendWhenAbsent) return { query, enforced: false };
-    return { query: `${query.trimEnd()}\nLIMIT ${max}`, enforced: true };
+): { query: string; enforced: boolean; limitPrecedesValues: boolean } {
+  const { limit, valuesIndex } = scanOuterQuery(query);
+  if (!limit) {
+    if (!appendWhenAbsent) return { query, enforced: false, limitPrecedesValues: false };
+    if (valuesIndex !== null) {
+      throw validationError(
+        `A VALUES block follows the query's WHERE group with no LIMIT before it, and the ${max}-row cap needs one: CELLAR rejects a LIMIT after the block, and applies one placed before it to the WHERE result before joining the block, which can drop the block's rows. The query was not sent.`,
+        { reason: 'trailing_values_without_limit', retryable: false },
+      );
+    }
+    return {
+      query: `${query.trimEnd()}\nLIMIT ${max}`,
+      enforced: true,
+      limitPrecedesValues: false,
+    };
   }
-  if (outer.value > max) {
-    const rewritten = `${query.slice(0, outer.index)}LIMIT ${max}${query.slice(outer.index + outer.length)}`;
-    return { query: rewritten, enforced: true };
+  const limitPrecedesValues = valuesIndex !== null && limit.index < valuesIndex;
+  if (limit.value > max) {
+    const rewritten = `${query.slice(0, limit.index)}LIMIT ${max}${query.slice(limit.index + limit.length)}`;
+    return { query: rewritten, enforced: true, limitPrecedesValues };
   }
-  return { query, enforced: false };
+  return { query, enforced: false, limitPrecedesValues };
 }
 
 export class CellarSparqlService {
@@ -296,9 +383,11 @@ export class CellarSparqlService {
    * budget (#193) unless `options.resendStalled` is `false` (#215); the other entry
    * points send once.
    *
-   * @param options - Optional per-query client-side timeout in milliseconds, or a
-   *   {@link QueryOptions} object. `timeoutMs` falls back to `sparqlQueryTimeoutMs`
-   *   when omitted; either way no query runs past the budget its call's queries share.
+   * @param options - Optional per-query deadline in milliseconds, or a
+   *   {@link QueryOptions} object. A `timeoutMs` ends the query, every attempt and
+   *   backoff of it, so a best-effort read settles inside it however CELLAR fails;
+   *   omitted, the query runs to the end of `sparqlQueryTimeoutMs`. Either way no
+   *   query runs past the budget its call's queries share.
    */
   async query(
     rawQuery: string,
@@ -311,6 +400,7 @@ export class CellarSparqlService {
       boundOuterResult: false,
       limitCeiling: this.maxResults,
       resendStalled,
+      timeoutEndsRetries: true,
     });
     return parsed.results.bindings;
   }
@@ -333,6 +423,7 @@ export class CellarSparqlService {
       boundOuterResult: false,
       limitCeiling: this.maxResults + 1,
       resendStalled: false,
+      timeoutEndsRetries: false,
     });
     return parsed.results.bindings;
   }
@@ -346,45 +437,64 @@ export class CellarSparqlService {
    * This is the untrusted raw-escape-hatch path: it imposes an outer LIMIT so the
    * caller's result is bounded to `maxResults` regardless of subselect structure.
    * `limitEnforced` reports whether that ceiling rewrote the query, so a caller can
-   * tell a genuinely complete result from one the server truncated. The query is
-   * sent once, whatever its timeout: the caller's own query sets its cost.
+   * tell a genuinely complete result from one the server truncated, and
+   * `limitPrecedesValues` whether the query's outer LIMIT comes before a VALUES block
+   * after its WHERE group, which CELLAR joins after applying the LIMIT (#239). The
+   * query is sent once, whatever its timeout: the caller's own query sets its cost.
+   *
+   * @throws `ValidationError` with `reason: 'trailing_values_without_limit'`, and
+   *   nothing sent, when the query ends in a VALUES block and has no outer LIMIT.
    */
   async queryWithVars(
     rawQuery: string,
     ctx: Context,
     timeoutMs?: number,
-  ): Promise<{ variables: string[]; bindings: SparqlBinding[]; limitEnforced: boolean }> {
-    const { parsed, limitEnforced } = await this.execute(rawQuery, ctx, timeoutMs, {
-      boundOuterResult: true,
-      limitCeiling: this.maxResults,
-      resendStalled: false,
-    });
+  ): Promise<{
+    variables: string[];
+    bindings: SparqlBinding[];
+    limitEnforced: boolean;
+    limitPrecedesValues: boolean;
+  }> {
+    const { parsed, limitEnforced, limitPrecedesValues } = await this.execute(
+      rawQuery,
+      ctx,
+      timeoutMs,
+      {
+        boundOuterResult: true,
+        limitCeiling: this.maxResults,
+        resendStalled: false,
+        timeoutEndsRetries: false,
+      },
+    );
     return {
       variables: parsed.head?.vars ?? [],
       bindings: parsed.results.bindings,
       limitEnforced,
+      limitPrecedesValues,
     };
   }
 
   /**
    * POST a SPARQL query to CELLAR and return the parsed SPARQL-results JSON
    * envelope (`head` + `results`) alongside whether the `maxResults` ceiling
-   * rewrote the query. Shared by `query`, `queryWithContinuation`, and `queryWithVars`.
+   * rewrote the query and whether its outer LIMIT precedes a trailing VALUES block.
+   * Shared by `query`, `queryWithContinuation`, and `queryWithVars`.
    *
    * @throws `ValidationError` with `reason: 'request_too_large'`, and nothing sent,
-   *   when the request body is over {@link CELLAR_REQUEST_LIMIT_BYTES}.
+   *   when the request body is over {@link CELLAR_REQUEST_LIMIT_BYTES}, and with
+   *   `reason: 'trailing_values_without_limit'` as {@link enforceLimitInQuery} does.
    */
   private async execute(
     rawQuery: string,
     ctx: Context,
     timeoutMs: number | undefined,
-    { boundOuterResult, limitCeiling, resendStalled }: ExecuteOptions,
-  ): Promise<{ parsed: SparqlResultsJson; limitEnforced: boolean }> {
-    const { query: cappedQuery, enforced: limitEnforced } = enforceLimitInQuery(
-      withSparqlPrefixes(rawQuery),
-      limitCeiling,
-      boundOuterResult,
-    );
+    { boundOuterResult, limitCeiling, resendStalled, timeoutEndsRetries }: ExecuteOptions,
+  ): Promise<{ parsed: SparqlResultsJson; limitEnforced: boolean; limitPrecedesValues: boolean }> {
+    const {
+      query: cappedQuery,
+      enforced: limitEnforced,
+      limitPrecedesValues,
+    } = enforceLimitInQuery(withSparqlPrefixes(rawQuery), limitCeiling, boundOuterResult);
     const requestBytes = utf8ByteLength(cappedQuery);
     /*
      * CELLAR refuses a longer body with HTTP 403 on every attempt (#206, #214), so it is
@@ -420,6 +530,24 @@ export class CellarSparqlService {
       );
     const callBudgetMs = deadline - Date.now();
     if (callBudgetMs <= 0) throw budgetSpent();
+    /*
+     * A timeout a keyed lookup is given ends its ladder — every attempt, backoff, and
+     * stall re-send — when it falls before the budget's end, so a best-effort read given
+     * a short one settles inside it however CELLAR fails. Otherwise the ladder runs to
+     * the budget's end and the per-query timeout bounds each attempt alone. Whichever
+     * clock ends the ladder is the one a timeout reports.
+     */
+    const ladderMs =
+      timeoutEndsRetries && timeoutMs !== undefined
+        ? Math.min(callBudgetMs, timeoutMs)
+        : callBudgetMs;
+    const clientTimeout = () =>
+      serviceUnavailable(
+        `CELLAR SPARQL request exceeded the ${effectiveTimeoutMs} ms client timeout`,
+        { reason: 'sparql_timeout', retryable: true },
+      );
+    const ladderSpent = (cause?: unknown) =>
+      ladderMs < callBudgetMs ? clientTimeout() : budgetSpent(cause);
 
     let firstAttempt = true;
     const parsed = await withRetry(
@@ -429,7 +557,7 @@ export class CellarSparqlService {
          * Only a lookup's first request is cut at the stall delay, and only when it
          * would otherwise wait longer, so a budget (or what is left of it) of 20 s or
          * less keeps one attempt. The re-send, and every attempt after it, has the
-         * rest of the budget. Armed with setTimeout and cleared in `finally`, so no
+         * rest of the ladder's deadline. Armed with setTimeout and cleared in `finally`, so no
          * timer outlives the request.
          */
         const stall =
@@ -463,8 +591,8 @@ export class CellarSparqlService {
         } catch (error) {
           // A caller abort propagates as itself, never relabelled as a timeout.
           if (ctx.signal.aborted) throw error;
-          // `signal` also carries the call's deadline clock.
-          if (signal.aborted) throw budgetSpent(error);
+          // `signal` also carries the ladder's deadline clock.
+          if (signal.aborted) throw ladderSpent(error);
           if (stall?.signal.aborted) {
             const stalledMs = Date.now() - sentAt;
             ctx.log.warning(
@@ -480,13 +608,17 @@ export class CellarSparqlService {
           // time, since a re-run spends the same budget again and hammers a shared
           // endpoint. The caller may still call again later.
           if (error instanceof DOMException && error.name === 'TimeoutError') {
-            if (attemptTimeoutMs < effectiveTimeoutMs) throw budgetSpent(error);
-            throw serviceUnavailable(
-              `CELLAR SPARQL request exceeded the ${effectiveTimeoutMs} ms client timeout`,
-              { reason: 'sparql_timeout', retryable: true },
-            );
+            if (attemptTimeoutMs < effectiveTimeoutMs) throw ladderSpent(error);
+            throw clientTimeout();
           }
-          throw error;
+          // A connection that failed before a complete response (refused, reset, DNS, TLS)
+          // is an outage like a gateway status: retried the same way, and typed so a
+          // best-effort read degrades on it rather than failing the call.
+          throw serviceUnavailable(
+            'CELLAR SPARQL request failed before a complete response arrived',
+            undefined,
+            { cause: error },
+          );
         } finally {
           clearTimeout(stallTimer);
         }
@@ -524,7 +656,7 @@ export class CellarSparqlService {
         operation: 'CellarSparqlService.query',
         baseDelayMs: 1500,
         signal: ctx.signal,
-        deadlineMs: callBudgetMs,
+        deadlineMs: ladderMs,
         /*
          * One attempt per query for every `sparql_timeout`: a retryable one is the
          * caller's to retry, never this ladder's (#78). One for an HTTP 403 too: it is
@@ -543,20 +675,20 @@ export class CellarSparqlService {
       },
     ).catch((error: unknown) => {
       /*
-       * The budget ended the retry ladder: a backoff would have outlasted it, or
-       * its clock fired mid-attempt or mid-backoff. The last attempt's typed failure
-       * (an outage status, or the budget timeout thrown above) says more than the
-       * ladder's own `retry_deadline_exceeded`, which no tool contract declares. A
-       * stalled request is no typed failure, so a backoff after one that the budget
-       * cuts short is the budget's `sparql_timeout`.
+       * The ladder's deadline (the budget, or a lookup's own timeout) ended it: a
+       * backoff would have outlasted it, or its clock fired mid-attempt or mid-backoff.
+       * The last attempt's typed failure (an outage status, or the timeout thrown
+       * above) says more than the ladder's own `retry_deadline_exceeded`, which no tool
+       * contract declares. A stalled request is no typed failure, so a backoff after one
+       * that the deadline cuts short is that deadline's `sparql_timeout`.
        */
       if (error instanceof McpError && error.data?.reason === 'retry_deadline_exceeded') {
-        throw error.cause instanceof McpError ? error.cause : budgetSpent(error);
+        throw error.cause instanceof McpError ? error.cause : ladderSpent(error);
       }
       throw error;
     });
 
-    return { parsed, limitEnforced };
+    return { parsed, limitEnforced, limitPrecedesValues };
   }
 
   /** Extract a string value from a binding field, returning undefined if absent. */

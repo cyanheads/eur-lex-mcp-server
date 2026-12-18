@@ -24,12 +24,22 @@ import {
   getCellarSparqlService,
 } from '@/services/cellar-sparql/cellar-sparql-service.js';
 import { escapeSparqlLiteral } from '@/services/cellar-sparql/eli-resolution.js';
-import { keywordTitlePhrase } from '@/services/cellar-sparql/keyword-match.js';
+import {
+  dashFolded,
+  isUnaccentedText,
+  keywordTitlePhrase,
+  labelText,
+  readNfc,
+} from '@/services/cellar-sparql/keyword-match.js';
 import {
   isPastSortWindow,
   readWindowedPage,
   windowedLimit,
 } from '@/services/cellar-sparql/sort-window.js';
+import {
+  CELLAR_REQUEST_LIMIT_BYTES,
+  sparqlRequestBytes,
+} from '@/services/cellar-sparql/sparql-request-body.js';
 import type { SparqlBinding } from '@/services/cellar-sparql/types.js';
 import { normalizeLanguageCode } from '@/services/eurlex-content/eurlex-content-service.js';
 
@@ -48,7 +58,7 @@ export const eurlex_browse_subjects = tool('eurlex_browse_subjects', {
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z.object({
     keyword: nonBlankText('keyword must be a search term, not empty or whitespace only.').describe(
-      'Search term matched against EuroVoc preferred and alternative concept labels (e.g. "privacy", "agriculture", "product liability").',
+      'Search term matched against EuroVoc preferred and alternative concept labels (e.g. "privacy", "agriculture", "product liability"). Case is ignored, but accents must match the label as written ("vie privée", not "vie privee"). A hyphen, en dash, em dash, or other dash in keyword matches any of them in a label ("China-Africa" finds "Forum on China–Africa Cooperation").',
     ),
     language: z
       .string()
@@ -185,7 +195,7 @@ export const eurlex_browse_subjects = tool('eurlex_browse_subjects', {
     const svc = getCellarSparqlService();
     const maxPageLimit = Math.min(MAX_PAGE_SIZE, svc.maxResults);
     const pageLimit = clampLimit(ctx, input.limit, maxPageLimit);
-    const keyword = input.keyword.toLowerCase();
+    const keyword = readNfc(input.keyword).toLowerCase();
     const lang = input.language.toLowerCase();
 
     /**
@@ -229,13 +239,29 @@ export const eurlex_browse_subjects = tool('eurlex_browse_subjects', {
      *
      * The page asks for one sentinel row past it, cut to CELLAR's sort window: a
      * sorted query may not read past row 10,000.
+     *
+     * The keyword is read in NFC, and a keyword holding a dash is compared with every
+     * dash written `-`, its own and each label's (#240): labels hold en and em dashes
+     * where a caller types a hyphen, and CELLAR titles carry the non-breaking hyphen
+     * a caller pastes. A dash-free keyword reads each label as it always did.
+     *
+     * The concurrent full-text fallback (#218): the unindexed `CONTAINS` scan over every
+     * `skos:Concept` in CELLAR can hit `sparql_timeout` under load even on exact
+     * EuroVoc labels, while Virtuoso's `bif:contains` text index answers in under a
+     * second. `VALUES ?labelProp { skos:prefLabel skos:altLabel }` matches both label
+     * paths with one index probe and avoids a Virtuoso `UNION` + `OPTIONAL` bug where
+     * `IF(BOUND(?altValue), ..., "")` emitted `"3"` for prefLabel-only hits. It asks for
+     * one sentinel row past the page, so a page that cuts full-word matches at `limit`
+     * says so (#229).
      */
-    const kw = escapeSparqlLiteral(keyword);
-    const pref = 'LCASE(STR(?label))';
-    const alt = 'LCASE(STR(?altValue))';
-    const startsOrWordStarts = (label: string) =>
-      `STRSTARTS(${label}, "${kw}") || CONTAINS(${label}, " ${kw}")`;
-    const selectProjection = `SELECT ?concept ?label
+    const phrase = keywordTitlePhrase(keyword);
+    const thesaurusQueries = (text: string, foldsDashes: boolean) => {
+      const kw = escapeSparqlLiteral(text);
+      const pref = labelText('?label', foldsDashes);
+      const alt = labelText('?altValue', foldsDashes);
+      const startsOrWordStarts = (label: string) =>
+        `STRSTARTS(${label}, "${kw}") || CONTAINS(${label}, " ${kw}")`;
+      const selectProjection = `SELECT ?concept ?label
   (MIN(IF(${pref} = "${kw}" || (BOUND(?altValue) && ${alt} = "${kw}"), 1,
        IF(${startsOrWordStarts(pref)} || (BOUND(?altValue) && (${startsOrWordStarts(alt)})), 2, 3))) AS ?tier)
   (SAMPLE(?codeValue) AS ?code)
@@ -244,7 +270,7 @@ export const eurlex_browse_subjects = tool('eurlex_browse_subjects', {
        CONCAT(IF(${alt} = "${kw}", "1", IF(${startsOrWordStarts(alt)}, "2", "3")), STR(?altValue)),
        "")) AS ?matchedKey)`;
 
-    const conceptOptionals = `  OPTIONAL { ?concept skos:notation ?codeValue . }
+      const conceptOptionals = `  OPTIONAL { ?concept skos:notation ?codeValue . }
   OPTIONAL {
     ?concept skos:broader ?broader .
     ?broader skos:prefLabel ?broaderLabelValue .
@@ -256,7 +282,8 @@ export const eurlex_browse_subjects = tool('eurlex_browse_subjects', {
     FILTER(CONTAINS(${alt}, "${kw}"))
   }`;
 
-    const substringSparql = `
+      return {
+        substringSparql: `
 ${selectProjection} WHERE {
   ?concept a skos:Concept .
   ?concept skos:prefLabel ?label .
@@ -264,43 +291,48 @@ ${conceptOptionals}
   FILTER(STRSTARTS(STR(?concept), "${EUROVOC_CONCEPT_NAMESPACE}"))
   FILTER(LANG(?label) = "${lang}")
   FILTER(CONTAINS(${pref}, "${kw}") || BOUND(?altValue))
-} GROUP BY ?concept ?label ORDER BY ?tier ?label ?concept LIMIT ${windowedLimit(input.offset, pageLimit)} OFFSET ${input.offset}`;
-
-    const phrase = keywordTitlePhrase(keyword);
-    let bindings: SparqlBinding[];
-    let usedFallback = false;
-
-    if (input.offset === 0 && phrase.length > 0) {
-      /**
-       * Concurrent full-text fallback (#218): the unindexed `CONTAINS` scan over every
-       * `skos:Concept` in CELLAR can hit `sparql_timeout` under load even on exact
-       * EuroVoc labels, while Virtuoso's `bif:contains` text index answers in under a
-       * second. `VALUES ?labelProp { skos:prefLabel skos:altLabel }` matches both
-       * label paths with one index probe and avoids a Virtuoso `UNION` + `OPTIONAL`
-       * bug where `IF(BOUND(?altValue), ..., "")` emitted `"3"` for prefLabel-only
-       * hits. Both queries run concurrently under the same timeout budget; substring
-       * wins whenever it succeeds (keeping mid-word substrings and `<4`-char prefixes)
-       * and aborts the in-flight `bif:contains` fetch immediately so a slow stopword
-       * lookup never delays a completed substring page. Fallback fires only on
-       * substring `sparql_timeout` at `offset === 0` with non-empty index hits.
-       *
-       * It asks for one sentinel row past the page, so a page that cuts full-word
-       * matches at `limit` says so (#229).
-       */
-      const bifSparql = `
+} GROUP BY ?concept ?label ORDER BY ?tier ?label ?concept LIMIT ${windowedLimit(input.offset, pageLimit)} OFFSET ${input.offset}`,
+        bifSparql: `
 ${selectProjection} WHERE {
   VALUES ?labelProp { skos:prefLabel skos:altLabel }
   ?concept ?labelProp ?hit .
   ?hit bif:contains "'${phrase}'" .
   FILTER(STRSTARTS(STR(?concept), "${EUROVOC_CONCEPT_NAMESPACE}"))
   FILTER(LANG(?hit) = "${lang}")
-  FILTER(CONTAINS(LCASE(STR(?hit)), "${kw}"))
+  FILTER(CONTAINS(${labelText('?hit', foldsDashes)}, "${kw}"))
   ?concept a skos:Concept .
   ?concept skos:prefLabel ?label .
   FILTER(LANG(?label) = "${lang}")
 ${conceptOptionals}
-} GROUP BY ?concept ?label ORDER BY ?tier ?label ?concept LIMIT ${pageLimit + 1}`;
+} GROUP BY ?concept ?label ORDER BY ?tier ?label ?concept LIMIT ${pageLimit + 1}`,
+      };
+    };
 
+    /**
+     * The dash fold adds to every label comparison, so a dash-holding keyword whose
+     * folded substring scan, the query every page sends, would pass CELLAR's request
+     * limit is sent as v0.21.2 sent it, its dashes compared as typed: the fold refuses
+     * no keyword v0.21.2 answered, and pages of one search share one form.
+     */
+    const folded = dashFolded(keyword);
+    const foldedQueries = folded === undefined ? undefined : thesaurusQueries(folded, true);
+    const { substringSparql, bifSparql } =
+      foldedQueries &&
+      sparqlRequestBytes(foldedQueries.substringSparql) <= CELLAR_REQUEST_LIMIT_BYTES
+        ? foldedQueries
+        : thesaurusQueries(keyword, false);
+
+    let bindings: SparqlBinding[];
+    let usedFallback = false;
+
+    if (input.offset === 0 && phrase.length > 0) {
+      /**
+       * The fallback runs concurrently under the same timeout budget; substring wins
+       * whenever it succeeds (keeping mid-word substrings and `<4`-char prefixes) and
+       * aborts the in-flight `bif:contains` fetch immediately so a slow stopword lookup
+       * never delays a completed substring page. Fallback fires only on substring
+       * `sparql_timeout` at `offset === 0` with non-empty index hits.
+       */
       const bifController = new AbortController();
       const bifCtx = {
         ...ctx,
@@ -379,8 +411,12 @@ ${conceptOptionals}
         lang === 'en'
           ? 'Try a broader or simpler term.'
           : 'Try a broader or simpler term, or retry with language "en" for wider coverage.';
+      // A label carries one spelling, so an unaccented keyword never reaches an accented one (#240).
+      const accents = isUnaccentedText(input.keyword)
+        ? ' An unaccented keyword misses labels spelled with accents: retry with the accented spelling if there is one (vie privée, not vie privee).'
+        : '';
       ctx.enrich.notice(
-        `No EuroVoc concepts matched "${echoValue(input.keyword)}" in language "${lang}". ${broaden}`,
+        `No EuroVoc concepts matched "${echoValue(input.keyword)}" in language "${lang}". ${broaden}${accents}`,
       );
     }
 

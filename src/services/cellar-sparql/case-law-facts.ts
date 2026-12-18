@@ -1,200 +1,201 @@
 /**
  * @fileoverview The facts CELLAR records on a case-law work — judgment, order, or AG
  * opinion: the countries it originates in, its procedure types with their outcomes,
- * its subject matter, and its procedure languages. Read for resolved works, since a
- * CELEX's `do_not_index` copy carries none of them. Shared by eurlex_get_cases (each
- * row) and eurlex_get_document (a case-law work) so both read them identically.
+ * its subject matter, its procedure languages, the appeals brought against it, and the
+ * rulings that declared it void or confirmed it (#237). Read for resolved works, since
+ * a CELEX's `do_not_index` copy carries none of them. eurlex_get_cases (each row) and
+ * eurlex_get_document (a case-law work) read every fact, and eurlex_get_relations the
+ * countries and procedure types of its sector-6 rows (#243), all through one reader.
  * @module services/cellar-sparql/case-law-facts
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
-import { LANGUAGE_TO_ISO_639_2 } from '@/services/eurlex-content/eurlex-content-service.js';
+import { EURLEX_LANGUAGE_BY_AUTHORITY_CODE } from '@/services/eurlex-content/eurlex-content-service.js';
 import { isProvisionalData } from './cdm-labels.js';
 import { CellarSparqlService } from './cellar-sparql-service.js';
 import { isSafeSparqlIri } from './eli-resolution.js';
 import { queryRequestChunks } from './request-chunks.js';
 
-/** The case-law facts of one work: each a sorted list, absent when CELLAR records none. */
-export interface CaseLawFacts {
-  /** ISO 3166-1 alpha-3 codes from `cdm:case-law_originates_in_country`. */
-  countries?: string[];
-  /** EUR-Lex two-letter language codes from `cdm:case-law_uses_procedure_language`. */
-  procedure_languages?: string[];
-  /** English `fd_100` labels, outcome included, from `cdm:case-law_has_type_procedure_concept_type_procedure`. */
-  procedure_types?: string[];
-  /** English case-law subject-matter labels from `cdm:case-law_is-about_case-law-subject-matter`. */
-  subjects?: string[];
+/** One fact's `UNION` arm and how a row of it reads. */
+interface FactArm {
+  /** The triple that binds `?code`, one recorded value of the fact, to `?work`. */
+  edge: string;
+  /** Patterns after the arm's `BIND` that bind `?label`, each opening its own line. */
+  label?: string;
+  /** The value a row reports, from its `?code` and `?label`. */
+  value(code: string, label: string | undefined): string;
 }
-
-type CaseLawFact = keyof CaseLawFacts;
-
-/** The {@link CaseLawFacts} keys, each bound as `?fact` by its arm of the query. */
-const FACTS: readonly string[] = [
-  'countries',
-  'procedure_types',
-  'subjects',
-  'procedure_languages',
-] satisfies CaseLawFact[];
-
-function isCaseLawFact(value: string): value is CaseLawFact {
-  return FACTS.includes(value);
-}
-
-/** CELLAR's language authority code (`BUL`) → the EUR-Lex code (`BG`). */
-const EURLEX_LANGUAGE_BY_AUTHORITY_CODE: ReadonlyMap<string, string> = new Map(
-  Object.entries(LANGUAGE_TO_ISO_639_2).map(([eurlex, iso]) => [iso.toUpperCase(), eurlex]),
-);
 
 /** The last path segment of an authority URI: its code as CELLAR stores it (`ANNU%3DOB`). */
 function authorityCode(uri: string): string {
   return uri.slice(uri.lastIndexOf('/') + 1);
 }
 
+/** The value's English label; with none, its authority code, so no recorded value is dropped. */
+const labelOrCode = (code: string, label: string | undefined) => label ?? authorityCode(code);
+
+const ENGLISH_LABEL =
+  '\n    OPTIONAL { ?code skos:prefLabel ?label . FILTER(LANG(?label) = "en") }';
+
+/** The namespace of CELLAR's case URIs, each named by its case number (`…/case/C-413%2F14%20P`). */
+const CASE_NAMESPACE = 'http://publications.europa.eu/resource/case/';
+
 /**
- * The value a fact row reports: a country's alpha-3 code, a procedure's or subject's
- * English label, a language's EUR-Lex code. A procedure or subject with no English
- * label, or a language with no EUR-Lex code, reports its authority code, as
- * resource types fall back to theirs, so no recorded value is dropped.
+ * The case number an appeal object names, percent-decoded: `C-413%2F14%20P` reads
+ * `C-413/14 P`. CELLAR records an appeal as a `cdm:case_court` dossier whose `owl:sameAs`
+ * alias is its case URI (the `?label` the arm joins), or as that case URI alone, which
+ * holds no triples (2026-12-18: 1,873 and 2,202 of 4,075 objects; every case number
+ * escapes "/" as %2F, and spaces and parentheses where it has them). A case number that
+ * does not decode is reported as stored, and an object outside the case namespace with
+ * no alias in it as its own URI, so no recorded appeal is dropped or guessed at.
  */
-function factValue(fact: CaseLawFact, code: string, label: string | undefined): string {
-  switch (fact) {
-    case 'countries':
-      return authorityCode(code);
-    case 'procedure_types':
-    case 'subjects':
-      return label ?? authorityCode(code);
-    case 'procedure_languages': {
-      const authority = authorityCode(code);
-      return EURLEX_LANGUAGE_BY_AUTHORITY_CODE.get(authority) ?? authority;
-    }
-    default: {
-      const unhandled: never = fact;
-      return unhandled;
-    }
+function appealCaseNumber(code: string, label: string | undefined): string {
+  const caseUri = label ?? code;
+  if (!caseUri.startsWith(CASE_NAMESPACE)) return caseUri;
+  const stored = caseUri.slice(CASE_NAMESPACE.length);
+  try {
+    return decodeURIComponent(stored);
+  } catch {
+    return stored;
   }
 }
 
-/**
- * Works one facts query names. CELLAR refuses a SPARQL POST body over 8,192 raw UTF-8
- * bytes with HTTP 403. A work URI (`<…/resource/cellar/{uuid}>` plus space) takes 85
- * bytes and the rest of the query (with prefixes) about 800, so 50 works send about
- * 5.1 KB, and a 100-row eurlex_get_cases page reads its facts in two queries.
- */
-const WORKS_PER_QUERY = 50;
+/** The ruling's CELEX, joined as `?label`; a ruling with none is listed by its work URI. */
+const RULING_CELEX = '\n    OPTIONAL { ?code cdm:resource_legal_id_celex ?label . }';
+const celexOrWork = (code: string, label: string | undefined) => label ?? code;
 
-/** The facts query for `works`, each fact a `UNION` arm. */
-function factsQuery(works: readonly string[]): string {
+/**
+ * Every fact, keyed by the field it fills, in the order a work's entry lists them and
+ * the query's arms run. A fact is added by one entry: its edge, any label patterns,
+ * and its value reader.
+ */
+const FACT_ARMS = {
+  /** ISO 3166-1 alpha-3 codes. */
+  countries: {
+    edge: '?work cdm:case-law_originates_in_country ?code .',
+    value: authorityCode,
+  },
+  /** English `fd_100` labels, outcome included. */
+  procedure_types: {
+    edge: '?work cdm:case-law_has_type_procedure_concept_type_procedure ?code .',
+    label: ENGLISH_LABEL,
+    value: labelOrCode,
+  },
+  /** English case-law subject-matter labels. */
+  subjects: {
+    edge: '?work cdm:case-law_is-about_case-law-subject-matter ?code .',
+    label: ENGLISH_LABEL,
+    value: labelOrCode,
+  },
+  /** EUR-Lex two-letter language codes; a language with none reports its authority code. */
+  procedure_languages: {
+    edge: '?work cdm:case-law_uses_procedure_language ?code .',
+    value: (code) => {
+      const authority = authorityCode(code);
+      return EURLEX_LANGUAGE_BY_AUTHORITY_CODE.get(authority) ?? authority;
+    },
+  },
+  /** Case numbers of the appeals brought against the ruling (`C-413/14 P`). */
+  appeals: {
+    edge: '?work cdm:case-law_subject_to_appeal_in_case_court ?code .',
+    label: `\n    OPTIONAL { ?code <http://www.w3.org/2002/07/owl#sameAs> ?label . FILTER(STRSTARTS(STR(?label), "${CASE_NAMESPACE}")) }`,
+    value: appealCaseNumber,
+  },
+  /**
+   * CELEX of the rulings that declared this one void, setting it aside. CELLAR records
+   * this edge and confirmed_by's from the deciding ruling alone, so each arm reads the
+   * edge backward from the work.
+   */
+  declared_void_by: {
+    edge: '?code cdm:case-law_declares_void_resource_legal ?work .',
+    label: RULING_CELEX,
+    value: celexOrWork,
+  },
+  /** CELEX of the rulings that dismissed an appeal or action against this one, leaving it standing. */
+  confirmed_by: {
+    edge: '?code cdm:case-law_confirms_resource_legal ?work .',
+    label: RULING_CELEX,
+    value: celexOrWork,
+  },
+} satisfies Record<string, FactArm>;
+
+/** A fact CELLAR records on case law, bound as `?fact` by its arm. */
+export type CaseLawFact = keyof typeof FACT_ARMS;
+
+/** The case-law facts of one work: each a sorted list, absent when CELLAR records none. */
+export type CaseLawFacts = { [F in CaseLawFact]?: string[] };
+
+/** Every {@link CaseLawFact}, in the order a work's entry lists them. */
+export const CASE_LAW_FACTS = Object.keys(FACT_ARMS) as readonly CaseLawFact[];
+
+/** The facts query for `works`: one `UNION` arm per fact of `facts`, given in table order. */
+function factsQuery(facts: readonly CaseLawFact[], works: readonly string[]): string {
+  const arms = facts.map((fact) => {
+    const arm: FactArm = FACT_ARMS[fact];
+    return `${arm.edge}\n    BIND("${fact}" AS ?fact)${arm.label ?? ''}`;
+  });
   return `
 SELECT ?work ?fact ?code ?label WHERE {
   VALUES ?work { ${works.map((uri) => `<${uri}>`).join(' ')} }
   {
-    ?work cdm:case-law_originates_in_country ?code .
-    BIND("countries" AS ?fact)
-  } UNION {
-    ?work cdm:case-law_has_type_procedure_concept_type_procedure ?code .
-    BIND("procedure_types" AS ?fact)
-    OPTIONAL { ?code skos:prefLabel ?label . FILTER(LANG(?label) = "en") }
-  } UNION {
-    ?work cdm:case-law_is-about_case-law-subject-matter ?code .
-    BIND("subjects" AS ?fact)
-    OPTIONAL { ?code skos:prefLabel ?label . FILTER(LANG(?label) = "en") }
-  } UNION {
-    ?work cdm:case-law_uses_procedure_language ?code .
-    BIND("procedure_languages" AS ?fact)
+    ${arms.join('\n  } UNION {\n    ')}
   }
 }`;
 }
 
 /**
- * Read the case-law facts of `workUris`: one row per work, fact, and value, as a
- * `UNION` arm per fact, each value's English label joined inline. The query is
- * ungrouped, so a work's values never multiply across facts, and has no `LIMIT`,
- * since the `VALUES` list bounds it. Pass resolved works: a `do_not_index` copy
- * carries none of these facts.
+ * Read `facts` of `workUris`: one row per work, fact, and value, as one `UNION` arm
+ * per fact, each value's label joined inside its own arm. The query is ungrouped, so a
+ * work's values never multiply across facts, and has no `LIMIT`, since the `VALUES`
+ * list bounds it. Pass resolved works: a `do_not_index` copy carries none of these
+ * facts.
  *
- * Up to {@link WORKS_PER_QUERY} works go in one query; more are split across
- * queries sent together, each naming its own works, within the call's shared
- * SPARQL budget.
+ * Only works {@link isSafeSparqlIri} accepts are keyed. They are split across as few
+ * requests as CELLAR's request limit allows and sent together
+ * ({@link queryRequestChunks}), within the call's shared SPARQL budget; a failed
+ * request fails the read, and the caller's cancellation ends it as itself.
  *
  * A work CELLAR records none of the facts for is absent from the map, and a fact it
- * records no value for is absent from the work's entry, never an empty list. The
- * "Provisional data" placeholder is never reported. An empty list sends no query.
+ * records no value for is absent from the work's entry, never an empty list; an entry
+ * lists its facts in {@link CASE_LAW_FACTS} order, whatever order the rows arrive in.
+ * The "Provisional data" placeholder is never reported. No facts, or no safe work,
+ * sends no query.
  */
-export async function fetchCaseLawFacts(
+export async function fetchCaseLawFacts<F extends CaseLawFact>(
   svc: Pick<CellarSparqlService, 'query'>,
   workUris: readonly string[],
+  facts: readonly F[],
   ctx: Context,
-): Promise<Map<string, CaseLawFacts>> {
-  const distinct = [...new Set(workUris)];
-  const batches = Array.from({ length: Math.ceil(distinct.length / WORKS_PER_QUERY) }, (_, i) =>
-    distinct.slice(i * WORKS_PER_QUERY, (i + 1) * WORKS_PER_QUERY),
-  );
-  const rows = await Promise.all(batches.map((works) => svc.query(factsQuery(works), ctx)));
+): Promise<Map<string, Pick<CaseLawFacts, F>>> {
+  const requested = new Set<CaseLawFact>(facts);
+  const selected = CASE_LAW_FACTS.filter((fact) => requested.has(fact));
+  if (selected.length === 0) return new Map();
+  const works = [...new Set(workUris)].filter(isSafeSparqlIri);
+  const rows = await queryRequestChunks(svc, works, (chunk) => factsQuery(selected, chunk), ctx);
 
   const values = new Map<string, Map<CaseLawFact, Set<string>>>();
-  for (const b of rows.flat()) {
+  for (const b of rows) {
     const work = CellarSparqlService.bindingValue(b, 'work');
-    const fact = CellarSparqlService.bindingValue(b, 'fact');
+    const bound = CellarSparqlService.bindingValue(b, 'fact');
+    const fact = selected.find((name) => name === bound);
     const code = CellarSparqlService.bindingValue(b, 'code');
-    if (!work || !fact || !isCaseLawFact(fact) || !code || isProvisionalData(code)) continue;
+    if (!work || !fact || !code || isProvisionalData(code)) continue;
     const byFact = values.get(work) ?? new Map<CaseLawFact, Set<string>>();
     values.set(work, byFact);
     const set = byFact.get(fact) ?? new Set<string>();
     byFact.set(fact, set);
-    set.add(factValue(fact, code, CellarSparqlService.bindingValue(b, 'label')));
+    const arm: FactArm = FACT_ARMS[fact];
+    set.add(arm.value(code, CellarSparqlService.bindingValue(b, 'label')));
   }
 
-  const facts = new Map<string, CaseLawFacts>();
+  const entries = new Map<string, Pick<CaseLawFacts, F>>();
   for (const [work, byFact] of values) {
     const entry: CaseLawFacts = {};
-    for (const [fact, set] of byFact) entry[fact] = [...set].sort();
-    facts.set(work, entry);
+    for (const fact of selected) {
+      const set = byFact.get(fact);
+      if (set) entry[fact] = [...set].sort();
+    }
+    entries.set(work, entry);
   }
-  return facts;
-}
-
-/** The countries-only query for `works`: one predicate, no label joins or UNION arms (#220). */
-function countriesQuery(works: readonly string[]): string {
-  return `SELECT DISTINCT ?work ?country WHERE {
-  VALUES ?work { ${works.map((uri) => `<${uri}>`).join(' ')} }
-  ?work cdm:case-law_originates_in_country ?country .
-}`;
-}
-
-/**
- * Read only the originating countries (`cdm:case-law_originates_in_country`) of
- * resolved case-law `workUris` (#220). Avoids the three unused `UNION` arms and
- * `skos:prefLabel` joins of {@link fetchCaseLawFacts} and splits dynamically under
- * CELLAR's 8,192-byte raw UTF-8 request limit via {@link queryRequestChunks}.
- *
- * Returns sorted, de-duplicated authority codes (ISO 3166-1 alpha-3 for member
- * states and third countries) keyed by work URI. Drops the `OP_DATPRO` placeholder
- * and omits works with no remaining country. Empty or unsafe-only input sends no query.
- */
-export async function fetchCaseLawCountries(
-  svc: Pick<CellarSparqlService, 'query'>,
-  workUris: readonly string[],
-  ctx: Context,
-): Promise<Map<string, string[]>> {
-  const distinct = [...new Set(workUris)].filter(isSafeSparqlIri);
-  if (distinct.length === 0) return new Map();
-
-  const rows = await queryRequestChunks(svc, distinct, countriesQuery, ctx);
-  const sets = new Map<string, Set<string>>();
-  for (const b of rows) {
-    const work = CellarSparqlService.bindingValue(b, 'work');
-    const country = CellarSparqlService.bindingValue(b, 'country');
-    if (!work || !country || isProvisionalData(country)) continue;
-    const code = authorityCode(country);
-    if (!code) continue;
-    const set = sets.get(work) ?? new Set<string>();
-    set.add(code);
-    sets.set(work, set);
-  }
-
-  const countries = new Map<string, string[]>();
-  for (const [work, set] of sets) {
-    countries.set(work, [...set].sort());
-  }
-  return countries;
+  return entries;
 }

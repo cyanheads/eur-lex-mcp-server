@@ -59,13 +59,7 @@ import type { ContentFormat, EurLexLanguage } from './eurlex-content-service.js'
  * operative part (#117).
  */
 export type SectionKind =
-  | 'chapter'
-  | 'section'
-  | 'article'
-  | 'annex'
-  | 'recital'
-  | 'heading'
-  | 'operative_part';
+  'chapter' | 'section' | 'article' | 'annex' | 'recital' | 'heading' | 'operative_part';
 
 /** One detected heading, addressable by character offset into the content string. */
 export interface ActHeading {

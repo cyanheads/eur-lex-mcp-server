@@ -256,7 +256,7 @@ export const eurlex_query_sparql = tool('eurlex_query_sparql', {
       .string()
       .min(10)
       .describe(
-        'A read-only SPARQL SELECT query. Leading comments and PREFIX/BASE declarations are allowed; the cdm:, skos:, and xsd: prefixes are auto-injected. LIMIT is injected at the server row cap (100 unless the deployment configures a lower one) if absent, or capped to it; to read past the cap, add ORDER BY and repeat the query with OFFSET raised by the cap (a sorted query reaches row 10,000 at most). CELLAR accepts a request of at most 8,192 UTF-8 bytes, the injected prefixes and LIMIT included, which leaves the query about 8,024 bytes (8,034 with its own LIMIT): an ASCII character takes one byte and a non-ASCII character two to four. A longer request fails as request_too_large without being sent. Key CDM predicates: cdm:resource_legal_id_celex (CELEX), cdm:work_date_document (date), cdm:work_has_resource-type (type), cdm:work_is_about_concept_eurovoc (EuroVoc subject), cdm:work_cites_work (citation). CELEX is an xsd:string literal — match it as a typed triple, ?work cdm:resource_legal_id_celex "32016R0679"^^xsd:string (an untyped literal matches nothing, in a triple or in FILTER(?celex = "…"), and a FILTER(STR(…)) comparison scans every CELEX). For text, use bif:contains with a single-quoted phrase.',
+        'A read-only SPARQL SELECT query. Leading comments and PREFIX/BASE declarations are allowed; the cdm:, skos:, and xsd: prefixes are auto-injected. LIMIT is injected at the server row cap (100 unless the deployment configures a lower one) if absent, or capped to it; to read past the cap, add ORDER BY and repeat the query with OFFSET raised by the cap (a sorted query reaches row 10,000 at most). Put a VALUES block inside the WHERE group: CELLAR applies the LIMIT before joining a VALUES block placed after the WHERE group, so such a query is refused unsent as trailing_values_without_limit when it has no LIMIT of its own, and answered with a notice when its LIMIT precedes the block. CELLAR accepts a request of at most 8,192 UTF-8 bytes, the injected prefixes and LIMIT included, which leaves the query about 8,024 bytes (8,034 with its own LIMIT): an ASCII character takes one byte and a non-ASCII character two to four. A longer request fails as request_too_large without being sent. Key CDM predicates: cdm:resource_legal_id_celex (CELEX), cdm:work_date_document (date), cdm:work_has_resource-type (type), cdm:work_is_about_concept_eurovoc (EuroVoc subject), cdm:work_cites_work (citation). CELEX is an xsd:string literal — match it as a typed triple, ?work cdm:resource_legal_id_celex "32016R0679"^^xsd:string (an untyped literal matches nothing, in a triple or in FILTER(?celex = "…"), and a FILTER(STR(…)) comparison scans every CELEX). For text, use bif:contains with a single-quoted phrase.',
       ),
     timeout_hint: z
       .number()
@@ -304,7 +304,7 @@ export const eurlex_query_sparql = tool('eurlex_query_sparql', {
       .string()
       .optional()
       .describe(
-        'On a truncated result: how to page past the row cap with ORDER BY and OFFSET, and the 10,000-row limit on a sorted query. On a zero-row result whose query has an untyped string literal as a triple object: how to type or language-tag it, since CELLAR stores identifiers as typed literals that an untyped one never matches.',
+        "When the query's LIMIT precedes a VALUES block after its WHERE group: that CELLAR applied the LIMIT before joining the block, so rows the block selects can be missing, and to move the block inside the WHERE group. On a truncated result: how to page past the row cap with ORDER BY and OFFSET, and the 10,000-row limit on a sorted query. On a zero-row result whose query has an untyped string literal as a triple object: how to type or language-tag it, since CELLAR stores identifiers as typed literals that an untyped one never matches. When several apply, the one notice carries each.",
       ),
   },
   // The notice quotes a literal from the caller's query, so it is escaped whole and reads back as written.
@@ -353,6 +353,14 @@ export const eurlex_query_sparql = tool('eurlex_query_sparql', {
         "Shorten the query until its UTF-8 request body fits CELLAR's 8,192-byte limit: drop comments and indentation, or split a long VALUES list across several queries.",
       thrownBy: 'service',
     },
+    {
+      reason: 'trailing_values_without_limit',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The query ends in a VALUES block after its WHERE group (after ORDER BY, GROUP BY, HAVING, or OFFSET, if any) and has no LIMIT of its own. The row cap needs a LIMIT, which CELLAR rejects after the block and, placed before it, applies before joining the block, so the query is refused before it is sent, and the same query is refused again.',
+      recovery:
+        'Move the VALUES block inside the WHERE group: the row cap adds a LIMIT, and CELLAR applies a LIMIT before a trailing VALUES block.',
+      thrownBy: 'service',
+    },
   ],
 
   async handler(input, ctx) {
@@ -374,16 +382,35 @@ export const eurlex_query_sparql = tool('eurlex_query_sparql', {
 
     const svc = getCellarSparqlService();
 
-    // queryWithVars exposes the projected SELECT variables (head.vars), so the
-    // result columns are reported even when no rows match — Object.keys on an
-    // empty bindings array would drop them. It also reports whether the server's
-    // LIMIT ceiling rewrote the query (limitEnforced).
-    const { variables, bindings, limitEnforced } = await withTimeoutAlternative(
-      ctx,
-      raiseTimeoutHint(input.timeout_hint ?? svc.timeoutMs),
-      svc.queryWithVars(input.sparql_query, ctx, input.timeout_hint),
-    );
+    /**
+     * queryWithVars exposes the projected SELECT variables (head.vars), so the
+     * result columns are reported even when no rows match — Object.keys on an
+     * empty bindings array would drop them. It also reports whether the server's
+     * LIMIT ceiling rewrote the query (limitEnforced), and whether the query's
+     * LIMIT precedes a VALUES block after its WHERE group (limitPrecedesValues).
+     */
+    const { variables, bindings, limitEnforced, limitPrecedesValues } =
+      await withTimeoutAlternative(
+        ctx,
+        raiseTimeoutHint(input.timeout_hint ?? svc.timeoutMs),
+        svc.queryWithVars(input.sparql_query, ctx, input.timeout_hint),
+      );
     ctx.log.info('Raw SPARQL query executed', { resultCount: bindings.length });
+
+    /**
+     * `notice` holds one string, the last one written, and `ctx.enrich.truncated` writes
+     * it too, so every notice that applies is gathered here and written once.
+     *
+     * The query is forwarded as written (#115): CELLAR answers a trailing VALUES block
+     * behind the LIMIT by cutting the WHERE result first, and no row count shows it,
+     * so every such result names it (#239).
+     */
+    const notices: string[] = [];
+    if (limitPrecedesValues) {
+      notices.push(
+        "CELLAR applies the query's LIMIT to its WHERE result before joining the VALUES block that follows the WHERE group, so this result can lack rows the block selects, or hold none of them. Move the VALUES block inside the WHERE group to join it before the LIMIT.",
+      );
+    }
 
     /**
      * Disclose truncation only when the server's ceiling both fired AND filled.
@@ -398,14 +425,13 @@ export const eurlex_query_sparql = tool('eurlex_query_sparql', {
      * self-contradicting pair `shown > cap` should that bound ever regress. Exact
      * equality is the only count a sound ceiling produces when it truncates.
      */
-    if (limitEnforced && bindings.length === svc.maxResults) {
+    const truncated = limitEnforced && bindings.length === svc.maxResults;
+    if (truncated) {
       // No input raises the ceiling; the query's own ORDER BY + OFFSET pages past
       // it, up to Virtuoso's 10,000-row sorted window (SR353 beyond, #150).
-      ctx.enrich.truncated({
-        shown: bindings.length,
-        cap: svc.maxResults,
-        guidance: `The ${svc.maxResults}-row cap is fixed. To read further, add ORDER BY to the query for a stable order and repeat it with OFFSET raised by ${svc.maxResults} each call. A sorted query reaches at most row 10,000 (OFFSET + LIMIT); narrow it with FILTERs to reach the rest.`,
-      });
+      notices.push(
+        `The ${svc.maxResults}-row cap is fixed. To read further, add ORDER BY to the query for a stable order and repeat it with OFFSET raised by ${svc.maxResults} each call. A sorted query reaches at most row 10,000 (OFFSET + LIMIT); narrow it with FILTERs to reach the rest.`,
+      );
     }
 
     /**
@@ -418,9 +444,16 @@ export const eurlex_query_sparql = tool('eurlex_query_sparql', {
     const [firstUntyped] = untyped;
     if (firstUntyped !== undefined) {
       const others = untyped.length > 1 ? ` and ${untyped.length - 1} more` : '';
-      ctx.enrich.notice(
+      notices.push(
         `No rows matched, and the query has an untyped string literal ("${echoValue(firstUntyped)}"${others}) as a triple object. CELLAR stores identifiers as typed literals that an untyped one never matches: write "…"^^xsd:string for a CELEX, ECLI, or cdm:work_id_document, "…"^^xsd:anyURI for an ELI, or "…"@en for a label.`,
       );
+    }
+
+    const notice = notices.join(' ');
+    if (truncated) {
+      ctx.enrich.truncated({ shown: bindings.length, cap: svc.maxResults, guidance: notice });
+    } else if (notice !== '') {
+      ctx.enrich.notice(notice);
     }
 
     return {

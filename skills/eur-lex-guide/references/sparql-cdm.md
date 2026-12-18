@@ -30,7 +30,9 @@ A work has one expression per language, and the title sits on the expression:
       cdm:expression_title ?title .
 ```
 
-The language URI ends in the upper-case ISO 639-2/T code (`ENG`, `FRA`, `DEU`). Many works have no English title (national implementing measures rarely do), so wrap the join in `OPTIONAL` unless the query needs a title. For a title phrase, use the full-text index: `?title bif:contains "'artificial intelligence'"`, with a single-quoted phrase inside the double quotes.
+The language URI ends in the upper-case ISO 639-2/T code (`ENG`, `FRA`, `DEU`). Many works have no English title (national implementing measures rarely do), so wrap the join in `OPTIONAL` unless the query needs a title. For a title phrase, use the full-text index: `?title bif:contains "'artificial intelligence'"`, with a single-quoted phrase inside the double quotes. `bif:contains` folds case but not diacritics, so `'Møller'` misses `Moller`; an `OR` of phrases returns the union (`"'Møller' OR 'Moller' OR 'Moeller'"`), but an `OR` with a common English word (`"'thé' OR 'the'"`) can run past the time budget. The languages a work is held in are its expressions' `cdm:expression_uses_language` values: `?expr cdm:expression_belongs_to_work ?work ; cdm:expression_uses_language ?lang`.
+
+An alias is stored as `<…/resource/cellar/{id}> owl:sameAs <alias>` and appears only as the object: the alias holds no triples, so find what it names with `?work owl:sameAs <alias>`. Aliases live under `resource/eli/`, `resource/oj/`, `resource/ecli/`, `resource/uriserv/`, `resource/comnat/`, `resource/immc/`, `resource/consolidation/`, and `resource/celex/{CELEX}.ENG`.
 
 ## Document types
 
@@ -45,7 +47,9 @@ CELLAR stores most relations one way only. The reverse-named predicates (`…ame
 | What amends `?act` | `?amender cdm:resource_legal_amends_resource_legal ?act` |
 | What `?act` repeals, explicitly or implicitly | `?act cdm:resource_legal_repeals_resource_legal ?old` · `?act cdm:resource_legal_implicitly_repeals_resource_legal ?old` |
 | Consolidated texts of `?act` | `?cons cdm:act_consolidated_based_on_resource_legal ?act ; cdm:act_consolidated_date ?asOf` |
-| Corrigenda of `?act` | `?corr cdm:resource_legal_corrects_resource_legal ?act` |
+| Corrigenda of `?act` | `?corr cdm:resource_legal_corrects_resource_legal ?act`: the corrigendum is the subject, and the inverse predicate carries no triples |
+| What a ruling set aside, annulled, invalidated, or confirmed | `?ruling cdm:case-law_declares_void_resource_legal ?target` (an act annulled or a ruling set aside) · `?ruling cdm:case-law_declares_void_by_preliminary_ruling_resource_legal ?act` (an act a preliminary ruling declares invalid) · `?ruling cdm:case-law_confirms_resource_legal ?target` (an action or appeal dismissed); forward only, the inverses carry no triples |
+| Appeals against `?ruling` | `?ruling cdm:case-law_subject_to_appeal_in_case_court ?appeal`: the object is a `cdm:case_court` dossier with an `owl:sameAs` alias under `resource/case/`, or a bare case URI; the case number is in that URI, with suffixes as recorded (`P`, `P-OST`, `P(I)`, `P-RENV-RX`, `OST`, or none) |
 | Rulings interpreting `?act` | `?ruling cdm:case-law_interpretes_resource_legal ?act`. For a treaty provision, query all four version works (`VALUES ?act { … }`), since rulings sit mostly on the 2007 and 2008 versions |
 | Legal basis of `?act` | `?act cdm:resource_legal_based_on_resource_legal ?basis` |
 | The proposal `?act` adopts | `?act cdm:resource_legal_adopts_resource_legal ?proposal` |
@@ -60,7 +64,7 @@ A consolidated text records no in-force flag, subjects, or legal basis of its ow
 
 ## Provisions an edge targets
 
-Amendment, repeal, interpretation, and adoption edges are reified as `owl:Axiom`s that name the provision of the edge's object:
+Amendment, repeal, interpretation, adoption, annulment, invalidity, and confirmation edges are reified as `owl:Axiom`s that name the provision of the edge's object:
 
 ```sparql
 ?ax owl:annotatedSource ?ruling ;
@@ -73,7 +77,7 @@ Amendment, repeal, interpretation, and adoption edges are reified as `owl:Axiom`
 
 ## EuroVoc
 
-Concepts are `skos:Concept`s with `skos:prefLabel` and `skos:altLabel` per language, `skos:notation`, and `skos:broader`. A concept can have more than one broader concept. To match a concept and every concept below it, use `?c skos:broader* <http://eurovoc.europa.eu/2828> . ?work cdm:work_is_about_concept_eurovoc ?c`.
+Concepts are `skos:Concept`s with `skos:prefLabel` and `skos:altLabel` per language, `skos:notation`, and `skos:broader`. Labels hold hyphens and some en and em dashes: to match a hyphen-typed word against them, compare `LCASE(REPLACE(STR(?label), "[‐-―−]", "-"))`, with `REPLACE` inside `LCASE`, since the other order leaves en and em dashes in place. A concept can have more than one broader concept. To match a concept and every concept below it, use `?c skos:broader* <http://eurovoc.europa.eu/2828> . ?work cdm:work_is_about_concept_eurovoc ?c`.
 
 ## Case-law facts
 
@@ -114,6 +118,8 @@ The outcomes after `%3D` are `OB` successful, `RF` unfounded, `RI` inadmissible,
 - **Take a grouped maximum of an `OPTIONAL` date as `MAX(STR(?date))`, and compare dates inside that `OPTIONAL` as strings.** A plain `MAX` over an `OPTIONAL` `xsd:date` comes back wrong. A typed comparison inside the `OPTIONAL` (`FILTER(?date <= NOW())`, or against an `xsd:date` literal) makes even `MAX(STR(?date))` return a stale date on some runs, while `FILTER(STR(?date) <= STR(NOW()))` returns the latest every time. ISO dates sort lexically, so the string forms keep date order.
 - **Group on an IRI, not a computed string.** A `GROUP BY` key built with `BIND(SUBSTR(STR(?celex), …))` can split one value into several groups, apparently by the length of the string it came from: counting NIS2's national measures per member state that way returns Czechia twice (27 and 56 measures) and Hungary twice (4 and 36). Build the key as an IRI instead, `BIND(IRI(CONCAT("urn:member-state:", SUBSTR(STRAFTER(STR(?celex), "72022L2555"), 1, 3))) AS ?memberState)`, and read the code back from its end.
 - **Anchor on an indexed value.** Start from a typed CELEX, ECLI, or ELI triple, a `bif:contains` phrase, or a type plus a bounded date range. `FILTER(STR(?celex) = …)` or `CONTAINS` over every CELEX scans the whole corpus.
+- **Put `VALUES` inside the `WHERE` group.** CELLAR applies a `LIMIT` to the `WHERE` result before joining a `VALUES` block placed after the group, so `… } LIMIT 100 VALUES ?celex { … }` can return none of the block's rows, and a `LIMIT` after the block is `SP030`. `eurlex_query_sparql` refuses the form with no `LIMIT` of its own (`trailing_values_without_limit`) and answers the `LIMIT`-first form with a notice.
+- **Write a NUL inside a literal as the escape `\u0000`.** A raw U+0000 in a literal fails with `SQ074`.
 - **A request can be at most 8,192 bytes, raw UTF-8 (`application/sparql-query`).** The limit counts the whole body, the injected 158-byte prefixes and `LIMIT` included, which leaves about 8,024 bytes for the query (8,034 bytes when the query already carries its own `LIMIT`). An ASCII character takes 1 byte and a non-ASCII character 2–4 bytes. A longer request fails as `request_too_large` without being sent. Drop comments and indentation, or split a long `VALUES` list across several queries.
 - **A sorted query can only read 10,000 rows.** A sorted query whose `OFFSET` + `LIMIT` passes row 10,000 fails with `SR353`. Narrow the query with a date window instead of paging further.
 - **Read a `sparql_timeout` by its `retryable` flag.** Not retryable means Virtuoso refused the query as over its estimated-cost limit: it is refused on every run until you narrow it. Retryable means the query ran past its client timeout (`timeout_hint`, 55 s by default): CELLAR's response time varies, so a later run can finish, but a query slower than its timeout fails every run. Narrow one that keeps timing out, or raise a `timeout_hint` set below 55000.
@@ -196,4 +202,16 @@ SELECT ?celex (SAMPLE(?date) AS ?decided) WHERE {
          || STRSTARTS(STR(?procedure), "http://publications.europa.eu/resource/authority/fd_100/PREJ%3D"))
   OPTIONAL { ?work cdm:work_date_document ?date }
 } GROUP BY ?celex ORDER BY DESC(?decided) LIMIT 5
+```
+
+The rulings that set a ruling aside or dismissed an action or appeal against it (the Intel General Court judgment is both):
+
+```sparql
+SELECT DISTINCT ?outcome ?celex WHERE {
+  ?work cdm:resource_legal_id_celex "62009TJ0286"^^xsd:string .
+  { ?by cdm:case-law_declares_void_resource_legal ?work . BIND("declared void by" AS ?outcome) }
+  UNION
+  { ?by cdm:case-law_confirms_resource_legal ?work . BIND("confirmed by" AS ?outcome) }
+  ?by cdm:resource_legal_id_celex ?celex
+}
 ```

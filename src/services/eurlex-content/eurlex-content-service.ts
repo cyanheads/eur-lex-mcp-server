@@ -90,9 +90,7 @@ export type EurLexLanguage = (typeof EURLEX_LANGUAGES)[number];
 
 /** Why an ordinary content fetch completed without a usable body. */
 export type ContentUnavailabilityReason =
-  | 'no_representation'
-  | 'upstream_failure'
-  | 'multipart_incomplete';
+  'no_representation' | 'upstream_failure' | 'multipart_incomplete';
 
 /**
  * Map EUR-Lex two-letter language codes to the ISO 639-2/T (terminological,
@@ -134,20 +132,23 @@ export const LANGUAGE_TO_ISO_639_2: Record<EurLexLanguage, string> = {
  * that language alone (#195). Slovak's `slo` is left out: it reads as Slovenian
  * (`slv`) as readily, so it has no single reading.
  */
-const ISO_639_2B_LANGUAGES: Readonly<Record<string, EurLexLanguage>> = {
-  fre: 'FR',
-  ger: 'DE',
-  gre: 'EL',
-  dut: 'NL',
-  cze: 'CS',
-  rum: 'RO',
-};
-
-/** Each three-letter code a language input reads, lowercased, to its EUR-Lex code. */
-const LANGUAGE_OF_ISO_639_2: ReadonlyMap<string, EurLexLanguage> = new Map([
-  ...EURLEX_LANGUAGES.map((code) => [LANGUAGE_TO_ISO_639_2[code], code] as const),
-  ...Object.entries(ISO_639_2B_LANGUAGES),
+const ISO_639_2B_LANGUAGES: ReadonlyMap<string, EurLexLanguage> = new Map([
+  ['fre', 'FR'],
+  ['ger', 'DE'],
+  ['gre', 'EL'],
+  ['dut', 'NL'],
+  ['cze', 'CS'],
+  ['rum', 'RO'],
 ]);
+
+/**
+ * CELLAR's language authority code (`BUL`, the upper-cased terminological code) →
+ * the EUR-Lex code (`BG`). Codes outside the 24 EUR-Lex languages (`MUL`, `UND`,
+ * `ZXX`, and the rest of the authority table) are absent.
+ */
+export const EURLEX_LANGUAGE_BY_AUTHORITY_CODE: ReadonlyMap<string, EurLexLanguage> = new Map(
+  EURLEX_LANGUAGES.map((code) => [LANGUAGE_TO_ISO_639_2[code].toUpperCase(), code] as const),
+);
 
 /**
  * A language input, trimmed (#231), with a three-letter ISO 639-2 code — one of the
@@ -158,7 +159,12 @@ const LANGUAGE_OF_ISO_639_2: ReadonlyMap<string, EurLexLanguage> = new Map([
  */
 export function normalizeLanguageCode(value: string): string {
   const code = value.trim();
-  return (code.length === 3 && LANGUAGE_OF_ISO_639_2.get(code.toLowerCase())) || code;
+  if (code.length !== 3) return code;
+  return (
+    EURLEX_LANGUAGE_BY_AUTHORITY_CODE.get(code.toUpperCase()) ??
+    ISO_639_2B_LANGUAGES.get(code.toLowerCase()) ??
+    code
+  );
 }
 
 /**
@@ -439,8 +445,7 @@ type FetchOutcome =
   | { kind: 'package'; bytes: Uint8Array };
 
 type LanguageFetchOutcome =
-  | { kind: 'content'; text: string }
-  | { kind: 'unavailable'; reason: ContentUnavailabilityReason };
+  { kind: 'content'; text: string } | { kind: 'unavailable'; reason: ContentUnavailabilityReason };
 
 const UNAVAILABILITY_PRIORITY: Record<ContentUnavailabilityReason, number> = {
   no_representation: 0,

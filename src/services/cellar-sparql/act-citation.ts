@@ -10,9 +10,9 @@
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { LANGUAGE_AUTHORITY_URI } from './cdm-labels.js';
 import { CellarSparqlService } from './cellar-sparql-service.js';
+import { BEST_EFFORT_READ_TIMEOUT_MS, isDegradableCellarError } from './relation-traversal.js';
 import { cellarDate } from './sort-window.js';
 import type { SparqlBinding } from './types.js';
 
@@ -533,8 +533,7 @@ export interface UnmergedAmendment {
 
 /** Outcome of checking CELLAR for amending acts not yet merged into the current consolidated text (#217). */
 export type UnmergedAmendmentsResult =
-  | { amendments: UnmergedAmendment[]; kind: 'checked' }
-  | { kind: 'unchecked' };
+  { amendments: UnmergedAmendment[]; kind: 'checked' } | { kind: 'unchecked' };
 
 /** An ISO calendar day (`YYYY-MM-DD`), excluding CELLAR's undated placeholders. */
 function realIsoDate(value: string | undefined): string | undefined {
@@ -623,8 +622,9 @@ export function readUnmergedAmendments(
 /**
  * Read the amending acts on `actWork` not yet merged as of `consolidatedAsOf` (#217).
  * Best-effort: a CELLAR failure logs a warning and returns `{ kind: 'unchecked' }` so a
- * document fetch still succeeds and discloses the gap. Caller cancellation and anything
- * that is not a CELLAR failure propagate.
+ * document fetch still succeeds and discloses the gap. The read ends at
+ * {@link BEST_EFFORT_READ_TIMEOUT_MS}, every attempt and backoff together. Caller
+ * cancellation and anything that is not a CELLAR failure propagate.
  */
 export async function fetchUnmergedAmendments(
   svc: Pick<CellarSparqlService, 'query'>,
@@ -635,15 +635,11 @@ export async function fetchUnmergedAmendments(
 ): Promise<UnmergedAmendmentsResult> {
   let bindings: SparqlBinding[];
   try {
-    bindings = await svc.query(actAmendmentsQuery(actWork), ctx);
+    bindings = await svc.query(actAmendmentsQuery(actWork), ctx, {
+      timeoutMs: BEST_EFFORT_READ_TIMEOUT_MS,
+    });
   } catch (error) {
-    if (
-      ctx.signal.aborted ||
-      !(error instanceof McpError) ||
-      error.code === JsonRpcErrorCode.RequestCancelled
-    ) {
-      throw error;
-    }
+    if (!isDegradableCellarError(error, ctx.signal)) throw error;
     ctx.log.warning('Unmerged-amendments check failed; serving consolidated text without it', {
       actWork,
       error: error.message,

@@ -9,7 +9,7 @@
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { isCaseLawCelex } from '@/services/eurlex-content/act-structure.js';
-import { fetchCaseLawCountries } from './case-law-facts.js';
+import { type CaseLawFacts, fetchCaseLawFacts } from './case-law-facts.js';
 import { ENG_LANGUAGE_URI, parseCaseLawTitle } from './cdm-labels.js';
 import { CellarSparqlService } from './cellar-sparql-service.js';
 import { celexLiteral, escapeSparqlLiteral, isSafeSparqlIri } from './eli-resolution.js';
@@ -41,6 +41,14 @@ export const RELATION_TYPES = [
   'national_transposition',
   'adopts',
   'adopted_by',
+  'declares_void',
+  'declared_void_by',
+  'declares_invalid',
+  'declared_invalid_by',
+  'confirms',
+  'confirmed_by',
+  'corrects',
+  'corrected_by',
 ] as const;
 
 export type RelationType = (typeof RELATION_TYPES)[number];
@@ -92,14 +100,37 @@ const CONSOLIDATION_BASE_PREDICATE = 'cdm:act_consolidated_based_on_resource_leg
  *    implements; `adopted_by` is its incoming side, the act that adopted this work.
  *    Like `basis_for`, both are unfiltered: callers tell targets apart by CELEX.
  *
+ * Three case-law outcomes pair the same way (#237), each predicate's subject a ruling
+ * and none of their inverse predicates carrying a triple:
+ *  - `declares_void` is the outgoing side of `…case-law_declares_void…`: the act a
+ *    ruling annuls or the ruling it sets aside; `declared_void_by` is its incoming side.
+ *  - `declares_invalid` is the outgoing side of
+ *    `…case-law_declares_void_by_preliminary_ruling…`: the act a preliminary ruling
+ *    declares invalid, an edge CELLAR records under this predicate alone (none of its
+ *    170 is also a `declares_void` edge, 2026-12-18); `declared_invalid_by` is its
+ *    incoming side. Annulment and invalidity stay distinguishable, as explicit and
+ *    implicit repeal do.
+ *  - `confirms` is the outgoing side of `…case-law_confirms…`: the work a ruling leaves
+ *    standing by dismissing an action or appeal against it, as unfounded or
+ *    inadmissible; `confirmed_by` is its incoming side.
+ *
+ * Correction pairs the same way (#242): `corrects` is the outgoing side of
+ * `…resource_legal_corrects_resource_legal`, whose subject is the corrigendum, so it
+ * names the act a corrigendum corrects; `corrected_by` is its incoming side, an act's
+ * corrigenda, and a judgment's rectification orders. Its inverse predicate
+ * `…corrected_by…` carries no triple (2026-12-18).
+ *
  * Each of these types is one direction only; `cites` is symmetric ("citation
  * graph"), so both directions are surfaced and tagged via `?direction`.
  *
  * `annotated` marks the types whose predicate CELLAR reifies with location axioms
  * ({@link locationAxiom}) naming a provision of the edge's object: amendment,
  * explicit and implicit repeal, interpretation, and adoption (2026-10-24: 203,244,
- * 978, 1,156, 19,539, and 4 axioms). Citation, legal basis, consolidation, and
- * national transposition carry none, so their rows never read provisions.
+ * 978, 1,156, 19,539, and 4 axioms), and annulment, invalidity, and confirmation
+ * (2026-12-18: 300, 151, and 864). Citation, legal basis, consolidation, and national
+ * transposition carry none, so their rows never read provisions. Correction is not
+ * annotated either: 78 of its 29,722 axioms record a location, and that location is in
+ * the corrigendum (`RCART.1 VERS.ES`), not the act it corrects (2026-12-18).
  */
 const RELATION_SPECS: Record<
   RelationType,
@@ -163,9 +194,41 @@ const RELATION_SPECS: Record<
     direction: 'incoming',
     annotated: true,
   },
+  declares_void: {
+    predicate: 'cdm:case-law_declares_void_resource_legal',
+    direction: 'outgoing',
+    annotated: true,
+  },
+  declared_void_by: {
+    predicate: 'cdm:case-law_declares_void_resource_legal',
+    direction: 'incoming',
+    annotated: true,
+  },
+  declares_invalid: {
+    predicate: 'cdm:case-law_declares_void_by_preliminary_ruling_resource_legal',
+    direction: 'outgoing',
+    annotated: true,
+  },
+  declared_invalid_by: {
+    predicate: 'cdm:case-law_declares_void_by_preliminary_ruling_resource_legal',
+    direction: 'incoming',
+    annotated: true,
+  },
+  confirms: {
+    predicate: 'cdm:case-law_confirms_resource_legal',
+    direction: 'outgoing',
+    annotated: true,
+  },
+  confirmed_by: {
+    predicate: 'cdm:case-law_confirms_resource_legal',
+    direction: 'incoming',
+    annotated: true,
+  },
+  corrects: { predicate: 'cdm:resource_legal_corrects_resource_legal', direction: 'outgoing' },
+  corrected_by: { predicate: 'cdm:resource_legal_corrects_resource_legal', direction: 'incoming' },
 };
 
-/** True when `type` reads edges that point at the source work: every type but the outgoing six. */
+/** True when `type` reads edges that point at the source work: every type but the outgoing ten. */
 export function readsIncoming(type: RelationType): boolean {
   return RELATION_SPECS[type].direction !== 'outgoing';
 }
@@ -982,11 +1045,25 @@ function continuationQuery(
  * degrade cleanly rather than ending the call (never a caller abort, `RequestCancelled`,
  * or non-`McpError`).
  */
-function isDegradableCellarError(error: unknown, signal: AbortSignal): error is McpError {
+export function isDegradableCellarError(error: unknown, signal: AbortSignal): error is McpError {
   return (
     !signal.aborted && error instanceof McpError && error.code !== JsonRpcErrorCode.RequestCancelled
   );
 }
+
+/**
+ * The deadline of a best-effort keyed read eurlex_get_document sends beside or after its
+ * main answer (the corrigenda, the unmerged amending acts, the languages on a body
+ * miss), every attempt and backoff together, inside the call's budget. Each is one
+ * keyed lookup that answers in well under a second (REACH's and the CRR's corrigenda and
+ * amending acts in 0.16–0.27 s), so a CELLAR that has not answered by then leaves the
+ * read's gap disclosed rather than holding a ready answer for the whole budget, and a
+ * read that follows it keeps the rest of that budget.
+ */
+export const BEST_EFFORT_READ_TIMEOUT_MS = 10_000;
+
+/** The case-law facts a sector-6 relation row carries: two arms and one label join (#220, #243). */
+const RELATION_CASE_LAW_FACTS = ['countries', 'procedure_types'] as const;
 
 /**
  * Traverse the requested CDM relation types for a work — one query per type, run
@@ -1058,11 +1135,13 @@ function isDegradableCellarError(error: unknown, signal: AbortSignal): error is 
  *
  * With `caseLaw` set (#220), every kept page row whose `relatedCelexNumber` is sector
  * 6 (`isCaseLawCelex`) parses `referringCourt` and `caseReference` from `relatedTitle`
- * (keeping `relatedTitle` intact) and reads originating countries via one batched
- * {@link fetchCaseLawCountries} follow-up running alongside `readProvisions`. Non-sector-6
- * rows stay untouched and send no countries query. A CELLAR failure on the countries
- * follow-up (excluding caller abort and `RequestCancelled`) sets `countriesUnavailable`
- * and keeps all rows with their parsed title fields.
+ * (keeping `relatedTitle` intact) and reads its {@link RELATION_CASE_LAW_FACTS}, the
+ * originating countries and procedure types (#243), in one {@link fetchCaseLawFacts}
+ * follow-up keyed on those rows' works and running alongside `readProvisions`.
+ * Non-sector-6 rows stay untouched and send no facts query. A CELLAR failure on the
+ * facts follow-up (excluding caller abort and `RequestCancelled`) sets
+ * `caseLawFactsUnavailable` and keeps all rows with their parsed title fields, without
+ * `countries` or `procedureTypes`.
  *
  * `versions`, for a Lisbon treaty article or text (#199), are its versions, the source
  * work among them: every incoming arm but `national_transposition` (a measure's CELEX
@@ -1091,7 +1170,7 @@ export async function traverseRelations(
     versions?: readonly TreatyVersion[] | undefined;
   },
 ): Promise<{
-  countriesUnavailable: boolean;
+  caseLawFactsUnavailable: boolean;
   hasMore: boolean;
   provisionsUnavailable: RelationType[];
   relations: WorkRelation[];
@@ -1269,7 +1348,7 @@ export async function traverseRelations(
   }
 
   const provisionsUnavailable: RelationType[] = [];
-  let countriesUnavailable = false;
+  let caseLawFactsUnavailable = false;
   const followUps: Promise<void>[] = [];
 
   if (options.provisions) {
@@ -1301,9 +1380,9 @@ export async function traverseRelations(
   }
 
   if (options.caseLaw) {
-    // Sector-6 case-law enrichment (#220): parse referring_court and case_reference
-    // from related_title and read originating countries in one batched follow-up
-    // alongside provisions, leaving non-sector-6 rows and related_title untouched.
+    // Sector-6 case-law enrichment (#220, #243): parse referring_court and
+    // case_reference from related_title and read countries and procedure types in one
+    // follow-up alongside provisions, leaving non-sector-6 rows and related_title untouched.
     const caseLawRows = relations.filter(
       (row) => row.relatedCelexNumber !== undefined && isCaseLawCelex(row.relatedCelexNumber),
     );
@@ -1316,26 +1395,30 @@ export async function traverseRelations(
     if (caseLawRows.length > 0) {
       followUps.push(
         (async () => {
-          let byWork: Map<string, string[]>;
+          let byWork: Map<string, Pick<CaseLawFacts, (typeof RELATION_CASE_LAW_FACTS)[number]>>;
           try {
-            byWork = await fetchCaseLawCountries(
+            byWork = await fetchCaseLawFacts(
               svc,
               caseLawRows.map((row) => row.relatedWorkUri),
+              RELATION_CASE_LAW_FACTS,
               ctx,
             );
           } catch (error) {
-            // Best effort: rows stay with parsed title fields, without countries.
-            // Caller abort, RequestCancelled, and non-CELLAR failures still end the call.
+            // Best effort: rows stay with parsed title fields, without countries or
+            // procedure types. Caller abort, RequestCancelled, and non-CELLAR failures
+            // still end the call.
             if (!isDegradableCellarError(error, ctx.signal)) throw error;
-            ctx.log.warning('Case-law countries follow-up failed; rows returned without them', {
+            ctx.log.warning('Case-law facts follow-up failed; rows returned without them', {
+              facts: RELATION_CASE_LAW_FACTS,
               error: error.message,
             });
-            countriesUnavailable = true;
+            caseLawFactsUnavailable = true;
             return;
           }
           for (const row of caseLawRows) {
-            const countries = byWork.get(row.relatedWorkUri);
-            if (countries) row.countries = countries;
+            const facts = byWork.get(row.relatedWorkUri);
+            if (facts?.countries) row.countries = facts.countries;
+            if (facts?.procedure_types) row.procedureTypes = facts.procedure_types;
           }
         })(),
       );
@@ -1343,7 +1426,7 @@ export async function traverseRelations(
   }
 
   if (followUps.length > 0) await Promise.all(followUps);
-  return { relations, hasMore, windowEnds, provisionsUnavailable, countriesUnavailable };
+  return { relations, hasMore, windowEnds, provisionsUnavailable, caseLawFactsUnavailable };
 }
 
 /** One member state's national implementing measures of an act. */

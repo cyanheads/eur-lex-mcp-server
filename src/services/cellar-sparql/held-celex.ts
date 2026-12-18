@@ -12,7 +12,7 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { CellarSparqlService } from './cellar-sparql-service.js';
 import { celexLiteral, escapeSparqlLiteral, isValidCalendarDate } from './eli-resolution.js';
-import { CELEX_TYPE_CODES, type CelexSector, FIRST_CELEX_YEAR } from './keyword-match.js';
+import { CELEX_TYPE_CODES, type CelexSector, isCelexYear } from './keyword-match.js';
 import { type ConsolidationBase, treatyVersionCelex } from './relation-traversal.js';
 import type { SparqlBinding } from './types.js';
 
@@ -57,7 +57,7 @@ export type CelexMissReading =
 
 /**
  * How a CELEX that names no work is looked up (#196), or undefined when it does not
- * read as a sector, a year from {@link FIRST_CELEX_YEAR} through next year, a type
+ * read as a sector, a year {@link isCelexYear} accepts, a type
  * code of that sector, and a number, and so sends no query.
  *
  * - **Sector 0** (`02014R0833`, `02006R1907-20260101`): the same characters after the
@@ -74,8 +74,7 @@ export function readCelexMiss(celex: string): CelexMissReading | undefined {
   const parts = CELEX_PARTS.exec(celex);
   if (!parts) return;
   const [, sector = '', year = '', type = '', number = '', ordinal = '', date] = parts;
-  const lastYear = new Date().getUTCFullYear() + 1;
-  if (Number(year) < FIRST_CELEX_YEAR || Number(year) > lastYear) return;
+  if (!isCelexYear(Number(year))) return;
   const holdsType = (s: CelexSector) => (CELEX_TYPE_CODES[s] as readonly string[]).includes(type);
   if (!holdsType(sector as CelexSector)) return;
 

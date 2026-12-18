@@ -211,6 +211,58 @@ describe('request_too_large on every definition whose query grows with its input
     },
   );
 
+  /**
+   * The keyword length eurlex_browse_subjects' `when` states: its thesaurus queries fit
+   * up to 616 ASCII characters, whether or not the keyword holds a dash. A dash keyword
+   * whose folded query would not fit is sent as v0.21.2 sent it (#240).
+   */
+  it.each([
+    ['with no dash', 616, (n: number) => 'a'.repeat(n)],
+    ['holding a hyphen', 616, (n: number) => `a-${'a'.repeat(n - 2)}`],
+  ])(
+    'eurlex_browse_subjects searches a keyword %s of %i ASCII characters and refuses one more, unsent',
+    async (_label, longest, keywordOf) => {
+      const fits = await runToolContract(eurlex_browse_subjects, { keyword: keywordOf(longest) });
+
+      expect(fits.isError).toBeFalsy();
+
+      bodies = [];
+      const refused = await runToolContract(eurlex_browse_subjects, {
+        keyword: keywordOf(longest + 1),
+      });
+
+      expect(refused.isError).toBe(true);
+      expect(refused.structuredContent).toMatchObject({
+        error: { data: { reason: 'request_too_large', limitBytes: 8_192 } },
+      });
+      expect(bodies).toEqual([]);
+    },
+  );
+
+  it('eurlex_browse_subjects sends a 586-character dash keyword, whose folded query fits, with the dash fold', async () => {
+    const result = await runToolContract(eurlex_browse_subjects, {
+      keyword: `a-${'a'.repeat(584)}`,
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).toContain('REPLACE(STR(?label)');
+    expect(Buffer.byteLength(bodies[0] ?? '', 'utf8')).toBeLessThanOrEqual(8_192);
+  });
+
+  it('eurlex_browse_subjects answers a 600-character dash keyword v0.21.2 answered, with the dashes compared as typed', async () => {
+    const keyword = `anti-dumping ${'a'.repeat(587)}`;
+
+    const result = await runToolContract(eurlex_browse_subjects, { keyword });
+
+    expect(result.isError).toBeFalsy();
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).toContain(
+      `FILTER(CONTAINS(LCASE(STR(?label)), "${keyword}") || BOUND(?altValue))`,
+    );
+    expect(bodies[0]).not.toContain('REPLACE(');
+  });
+
   it('eurlex://document/{celexNumber} answers an oversized CELEX with request_too_large and its own recovery', async () => {
     const recovery = declaredRecovery(eurlex_document_resource);
 

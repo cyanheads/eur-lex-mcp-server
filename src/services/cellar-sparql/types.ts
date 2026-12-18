@@ -43,6 +43,13 @@ export interface WorkRelation {
    */
   notificationDate?: string;
   /**
+   * Sorted English `fd_100` labels, outcome included, from
+   * `cdm:case-law_has_type_procedure_concept_type_procedure` (#243), as eurlex_get_cases
+   * reports them. Set on sector-6 case-law relations only, when the traversal reads
+   * case-law facts and CELLAR records at least one non-provisional procedure type.
+   */
+  procedureTypes?: string[];
+  /**
    * The distinct, compacted designators of the provisions the edge's location axioms
    * record, sorted; they name provisions of the edge's object. Set only when the
    * traversal reads provisions and the edge records at least one.

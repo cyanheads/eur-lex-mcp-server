@@ -23,7 +23,7 @@ import {
   unsetFiltersHint,
   withTimeoutAlternative,
 } from '@/mcp-server/tools/timeout-alternative.js';
-import { fetchCaseLawFacts } from '@/services/cellar-sparql/case-law-facts.js';
+import { CASE_LAW_FACTS, fetchCaseLawFacts } from '@/services/cellar-sparql/case-law-facts.js';
 import {
   CASE_LAW_SUBJECT_MATTER_SCHEME,
   COUNTRY_AUTHORITY_URI,
@@ -58,6 +58,7 @@ import {
   celexFragmentRoute,
   celexPrefixMatch,
   celexPrefixTerms,
+  isUnaccentedText,
   keywordMatchPattern,
   keywordTitlePhrase,
 } from '@/services/cellar-sparql/keyword-match.js';
@@ -451,7 +452,7 @@ const NARROWING_FILTERS = [
 export const eurlex_get_cases = tool('eurlex_get_cases', {
   title: 'Search CJEU/GC Case Law',
   description:
-    'Search CJEU and General Court case law — judgments, orders, and Advocate General opinions and views — by case number, court, case type, member state, procedure type and outcome, subject, keyword, and date range. A case number reaches every judgment, order, AG opinion, and AG view filed under it, as well as joined-case rulings and AG opinions that joined it under another lead case number. By default only these primary records are returned; derivative judicial information notices, case abstracts, summaries, and corrigenda are excluded so distinct cases fill the page (set include_derivative to include them). A case number searched alone, or beside its own court, that CELLAR files no primary record under — a case still pending, or one closed by an order published only as a notice — returns the derivative records filed under it instead, with a notice saying so. Keyword matches English case titles (which carry party names) and CELEX strings; there is no full-text body search. member_state, procedure_type, outcome, and subject match the facts CELLAR records on each case, so a case it records none of a filtered fact for never matches. Returns each case with its CELEX number (whose sixth character names the court: C, T, or F), work URI, ECLI, date, and type; where CELLAR records them, its countries, procedure types with outcome, subjects, and procedure languages; and — parsed from the title where present — the formation, Advocate General, parties, referring court, subject matter, and case reference. The raw CELLAR title is returned only when those fields do not capture all of it.',
+    'Search CJEU and General Court case law — judgments, orders, and Advocate General opinions and views — by case number, court, case type, member state, procedure type and outcome, subject, keyword, and date range. A case number reaches every judgment, order, AG opinion, and AG view filed under it, as well as joined-case rulings and AG opinions that joined it under another lead case number. By default only these primary records are returned; derivative judicial information notices, case abstracts, summaries, and corrigenda are excluded so distinct cases fill the page (set include_derivative to include them). A case number searched alone, or beside its own court, that CELLAR files no primary record under — a case still pending, or one closed by an order published only as a notice — returns the derivative records filed under it instead, with a notice saying so. Keyword matches English case titles (which carry party names) and CELEX strings; there is no full-text body search. member_state, procedure_type, outcome, and subject match the facts CELLAR records on each case, so a case it records none of a filtered fact for never matches. Returns each case with its CELEX number (whose sixth character names the court: C, T, or F), work URI, ECLI, date, and type; where CELLAR records them, its countries, procedure types with outcome, subjects, procedure languages, the appeals brought against it, and the rulings that set it aside or confirmed it; and — parsed from the title where present — the formation, Advocate General, parties, referring court, subject matter, and case reference. The raw CELLAR title is returned only when those fields do not capture all of it.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     case_number: z
@@ -464,7 +465,7 @@ export const eurlex_get_cases = tool('eurlex_get_cases', {
       .string()
       .optional()
       .describe(
-        'Keyword matched against English case titles via the full-text index (multi-word input is treated as a phrase), and against CELEX numbers. A keyword that is a whole CELEX (e.g. 62023CO0097) matches that record, its numbered siblings (…(01) to …(20)), its _INF, _RES, _SUM, and _EXT records, and its corrigenda, with notices, abstracts, summaries, and corrigenda still joining only under include_derivative; for every record filed under a case, use case_number. A partial CELEX that opens with the sector and year (62013CJ), the year and type letters (2013CJ0131), or type letters followed by the number (CJ0131, J0131) matches every CELEX that holds it at that position; one opening with letters not followed by a digit (R(01)) tests every CELEX and can take tens of seconds; a bare year (2013) or a fragment opening mid-year or mid-number (013CJ0131, 0131) matches titles only. A keyword with no digit, or with a character no CELEX holds (a space, a period), matches titles only. A keyword with no letter or digit is rejected.',
+        'Keyword matched against English case titles via the full-text index (multi-word input is treated as a phrase), and against CELEX numbers. Title matching ignores case. A keyword with accented Latin letters also matches the titles spelling it without accents — marks dropped, ß as ss, æ as ae, œ as oe, ø as o or oe, ł as l, đ as d, ħ as h, and ä, ö, ü, å also as ae, oe, ue, aa ("Møller" also finds Moller and Moeller) — unless it is one word of three letters or fewer, or its spellings together pass 2,048 bytes or would take the search past the 8,192 bytes CELLAR accepts in one request; an unaccented keyword matches only unaccented titles, so give a party name its accents ("Österreichische Post", not "Osterreichische Post"). A keyword that is a whole CELEX (e.g. 62023CO0097) matches that record, its numbered siblings (…(01) to …(20)), its _INF, _RES, _SUM, and _EXT records, and its corrigenda, with notices, abstracts, summaries, and corrigenda still joining only under include_derivative; for every record filed under a case, use case_number. A partial CELEX that opens with the sector and year (62013CJ), the year and type letters (2013CJ0131), or type letters followed by the number (CJ0131, J0131) matches every CELEX that holds it at that position; one opening with letters not followed by a digit (R(01)) tests every CELEX and can take tens of seconds; a bare year (2013) or a fragment opening mid-year or mid-number (013CJ0131, 0131) matches titles only. A keyword with no digit, or with a character no CELEX holds (a space, a period), matches titles only. A keyword with no letter or digit is rejected.',
       ),
     court: enumInput(
       COURTS,
@@ -697,6 +698,24 @@ export const eurlex_get_cases = tool('eurlex_get_cases', {
               .optional()
               .describe(
                 'Languages of the case, as the two-letter codes eurlex_get_document takes as language, sorted. Absent when CELLAR records none, as on about half of the Court of Justice AG opinions and records dated before 1990.',
+              ),
+            appeals: z
+              .array(z.string().describe('Case number of an appeal, e.g. "C-413/14 P".'))
+              .optional()
+              .describe(
+                'Case numbers of the appeals CELLAR records against this record, sorted, as its case URIs name them ("C-413/14 P", "C-542/22 P(R)" in interim proceedings); each is a case_number this tool takes. Whether an appeal succeeded is in declared_void_by and confirmed_by. Absent when CELLAR records none.',
+              ),
+            declared_void_by: z
+              .array(z.string().describe('CELEX number of a ruling, e.g. "62014CJ0413".'))
+              .optional()
+              .describe(
+                'CELEX numbers of the rulings CELLAR records as declaring this record void, sorted: it was set aside or annulled, in whole or in part, and no longer stands as given. A ruling with no CELEX is listed by its work URI. Absent when CELLAR records none.',
+              ),
+            confirmed_by: z
+              .array(z.string().describe('CELEX number of a ruling, e.g. "62022CJ0240".'))
+              .optional()
+              .describe(
+                'CELEX numbers of the rulings CELLAR records as confirming this record, sorted: each dismissed an appeal or action against it, as unfounded or inadmissible. Relayed as recorded, so a record can carry both confirmed_by and declared_void_by. A ruling with no CELEX is listed by its work URI. Absent when CELLAR records none.',
               ),
           })
           .describe('A single CJEU or General Court case law record.'),
@@ -1025,10 +1044,6 @@ export const eurlex_get_cases = tool('eurlex_get_cases', {
       return { cases: [], total: 0, offset: input.offset, has_more: false, query_echo: queryEcho };
     }
 
-    // Title arm on the full-text index, CELEX arm by the keyword's shape (#17, #105).
-    // Its CELLAR lookups run only once the input has passed validation.
-    const keywordClause = keywordInput ? await keywordMatchPattern(svc, keywordInput, ctx) : '';
-
     /**
      * The search pages CELEX keys and dates alone; each row's title, types, and ECLI
      * come from the work its CELEX resolves to, read in the page's follow-up (#146).
@@ -1061,13 +1076,15 @@ export const eurlex_get_cases = tool('eurlex_get_cases', {
      * (#154): a sorted query may not read past row 10,000.
      *
      * Built for derivative records admitted or not, so the case-number re-query below
-     * is the page an include_derivative call sends.
+     * is the page an include_derivative call sends, and around a keyword clause, so the
+     * keyword's title arm is sized in the page query it is sent in.
      */
     const joinedCaseNumber = caseNumber && caseNumber.year >= 1000 ? caseNumber : undefined;
     const buildPageQuery = (
       prefixes: readonly string[],
       workPattern: string,
       filters: readonly string[],
+      keywordClause: string,
     ): string => `${prefixes.join('\n')}
 SELECT
   (SAMPLE(?celexNumber) AS ?celex)
@@ -1080,7 +1097,7 @@ SELECT
   ${filters.join('\n  ')}
 } GROUP BY ?celexNumber ORDER BY DESC(?docDate) ?celexNumber LIMIT ${windowedLimit(input.offset, pageLimit)} OFFSET ${input.offset}`;
 
-    const pageSparql = (derivative: boolean) => {
+    const pageSparql = (derivative: boolean, keywordClause: string) => {
       const prefixes = [
         ...(subjects?.concepts.length ? [`PREFIX subject: <${SUBJECT_NAMESPACE}>`] : []),
         ...(joinedCaseNumber
@@ -1102,10 +1119,10 @@ SELECT
         ...(input.case_type || derivative ? [] : [DERIVATIVE_EXCLUSION]),
         ...dateRangeFilters(dateFrom, dateTo),
       ];
-      return buildPageQuery(prefixes, workCelexPattern, filters);
+      return buildPageQuery(prefixes, workCelexPattern, filters, keywordClause);
     };
 
-    const joinedTitleFallbackSparql = (parsed: ParsedCase): string =>
+    const joinedTitleFallbackSparql = (parsed: ParsedCase, keywordClause: string): string =>
       buildPageQuery(
         [],
         `?work cdm:resource_legal_id_celex ?celexNumber .\n  ${joinedTitleFallbackPattern(parsed)}`,
@@ -1114,12 +1131,25 @@ SELECT
           `FILTER(SUBSTR(STR(?celexNumber), 6, 1) = "${parsed.court}")`,
           DERIVATIVE_EXCLUSION,
         ],
+        keywordClause,
       );
+
+    /**
+     * Title arm on the full-text index, CELEX arm by the keyword's shape (#17, #105).
+     * Its CELLAR lookups run only once the input has passed validation. The title arm
+     * drops the unaccented spellings when they would take the page query past CELLAR's
+     * request limit (#240).
+     */
+    const keywordClause = keywordInput
+      ? await keywordMatchPattern(svc, keywordInput, ctx, (pattern) =>
+          pageSparql(input.include_derivative, pattern),
+        )
+      : '';
 
     const bindings = await withTimeoutAlternative(
       ctx,
       narrowingHint,
-      svc.queryWithContinuation(pageSparql(input.include_derivative), ctx),
+      svc.queryWithContinuation(pageSparql(input.include_derivative, keywordClause), ctx),
     );
 
     /**
@@ -1148,13 +1178,17 @@ SELECT
       !dateTo;
     const titleRecheck =
       bindings.length === 0 && fallsBack && joinedCaseNumber
-        ? await runOptionalFallback(svc, joinedTitleFallbackSparql(joinedCaseNumber), ctx)
+        ? await runOptionalFallback(
+            svc,
+            joinedTitleFallbackSparql(joinedCaseNumber, keywordClause),
+            ctx,
+          )
         : undefined;
     const joinedTitleRows =
       titleRecheck?.kind === 'rows' && titleRecheck.rows.length > 0 ? titleRecheck.rows : undefined;
     const recheck =
       bindings.length === 0 && !joinedTitleRows && fallsBack
-        ? await runOptionalFallback(svc, pageSparql(true), ctx)
+        ? await runOptionalFallback(svc, pageSparql(true, keywordClause), ctx)
         : undefined;
     const derivativeRows =
       recheck?.kind === 'rows' && recheck.rows.length > 0 ? recheck.rows : undefined;
@@ -1222,8 +1256,13 @@ SELECT
           : onlyFactFilter
             ? `${drop} ${onlyFactFilter}: it matches only the cases CELLAR records that fact for.`
             : '';
+      // An unaccented keyword never folds up to an accented title (#240).
+      const accents =
+        keywordInput && isUnaccentedText(keywordInput)
+          ? ' An unaccented keyword misses names spelled with accents: retry with the accented spelling if there is one (Österreichische Post, not Osterreichische Post).'
+          : '';
       ctx.enrich.notice(
-        `No case law records matched the search criteria (${filterSummary}).${joinedTitleCheck}${derivativeCheck}${broaden}${factHint}`,
+        `No case law records matched the search criteria (${filterSummary}).${joinedTitleCheck}${derivativeCheck}${broaden}${factHint}${accents}`,
       );
     }
 
@@ -1256,6 +1295,7 @@ SELECT
     const facts = await fetchCaseLawFacts(
       svc,
       [...resolvedWorks.values()].map(({ work }) => work),
+      CASE_LAW_FACTS,
       ctx,
     );
     const cases = page.map((b) => {
@@ -1390,6 +1430,13 @@ SELECT
       lines.push(
         `### ${escapeMarkdownHeading(c.celex_number)}${heading ? ` — ${escapeMarkdownHeading(heading)}` : ''}`,
       );
+      // A record CELLAR records as declared void no longer stands as given (#237), so the
+      // rulings that did it lead the row.
+      if (c.declared_void_by) {
+        lines.push(
+          field('Declared void (set aside or annulled) by', c.declared_void_by.join(', ')),
+        );
+      }
       if (c.date) lines.push(field('Date', c.date));
       if (c.ecli) lines.push(field('ECLI', c.ecli));
       if (c.resource_type) lines.push(field('Type', c.resource_type));
@@ -1406,6 +1453,8 @@ SELECT
       if (c.procedure_languages) {
         lines.push(field('Procedure languages', c.procedure_languages.join(', ')));
       }
+      if (c.appeals) lines.push(field('Appeals', c.appeals.join(', ')));
+      if (c.confirmed_by) lines.push(field('Confirmed by', c.confirmed_by.join(', ')));
       // Raw CELLAR title, present only when the parsed fields miss part of it.
       if (c.title) lines.push(field('Full title', c.title));
       lines.push(field('Work URI', c.work_uri));

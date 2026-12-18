@@ -19,6 +19,7 @@ import { eurlex_lookup_celex } from '@/mcp-server/tools/definitions/eurlex-looku
 import { eurlex_query_sparql } from '@/mcp-server/tools/definitions/eurlex-query-sparql.tool.js';
 import {
   CellarSparqlService,
+  enforceLimitInQuery,
   initCellarSparqlService,
 } from '@/services/cellar-sparql/cellar-sparql-service.js';
 
@@ -411,6 +412,368 @@ describe('CellarSparqlService #63 outer-LIMIT enforcement', () => {
     // Both per-arm LIMITs survive intact.
     expect(sentQuery().match(/LIMIT 100/g)).toHaveLength(2);
   });
+});
+
+// --- #239: a VALUES block after the WHERE group (SPARQL's trailing ValuesClause) ---
+//
+// SPARQL writes the trailing block after the solution modifiers, LIMIT included, and
+// joins it before them. The raw path cannot append its LIMIT after the block (a syntax
+// error) and CELLAR applies a LIMIT placed before it to the WHERE result first, so the
+// block's rows can be missing. Every other place the word VALUES can sit is sent as it
+// always was.
+
+describe('CellarSparqlService trailing VALUES block (#239)', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  /** The PREFIX block every query without its own `PREFIX cdm:` is sent behind. */
+  const PREFIXES =
+    'PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>\nPREFIX skos: <http://www.w3.org/2004/02/skos/core#>\nPREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\n';
+  const W =
+    'SELECT ?celex ?date WHERE { ?w cdm:resource_legal_id_celex ?celex . ?w cdm:work_date_document ?date }';
+  const BLOCK = 'VALUES ?celex { "32016R0679"^^xsd:string "31995L0046"^^xsd:string }';
+  const ROW_GROUP = '?w cdm:resource_legal_id_celex ?c';
+
+  /** A fetch answering every request with no rows; `bodies` holds each body sent. */
+  function stubSent(): { fetchMock: ReturnType<typeof vi.fn>; bodies: string[] } {
+    const bodies: string[] = [];
+    const fetchMock = vi.fn(async (_url: string, init: { body: string }) => {
+      bodies.push(init.body);
+      return { ok: true, status: 200, text: async () => JSON.stringify(rowsPayload(0)) };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    return { fetchMock, bodies };
+  }
+
+  /*
+   * The word VALUES, in any case, where it is no trailing block: inside a group or a
+   * subselect (one behind a local name's escaped `#` included), or at brace depth 0
+   * inside a literal, an IRI, a comment, a prefixed name, or a variable. Each is sent
+   * as v0.21.2 sends it, the row cap appended.
+   */
+  const NO_TRAILING_BLOCK: [string, string][] = [
+    ['no VALUES', W],
+    [
+      'a block inside the WHERE group',
+      `SELECT ?celex ?date WHERE { ${BLOCK} ?w cdm:resource_legal_id_celex ?celex . ?w cdm:work_date_document ?date }`,
+    ],
+    [
+      'a subselect’s own trailing block',
+      `SELECT ?celex ?date WHERE { { SELECT ?celex WHERE { ?w cdm:resource_legal_id_celex ?celex } ${BLOCK} } ?w cdm:resource_legal_id_celex ?celex . ?w cdm:work_date_document ?date }`,
+    ],
+    [
+      'a block nested in an OPTIONAL',
+      `SELECT ?w ?t WHERE { ${ROW_GROUP} . OPTIONAL { VALUES ?t { <urn:a> } ?w cdm:work_has_resource-type ?t } }`,
+    ],
+    [
+      'a double-quoted literal at depth 0',
+      `SELECT ?w (STR("VALUES ?w {}") AS ?s) WHERE { ${ROW_GROUP} }`,
+    ],
+    [
+      'a single-quoted literal at depth 0',
+      `SELECT ?w (STR('values ?w {}') AS ?s) WHERE { ${ROW_GROUP} }`,
+    ],
+    [
+      'a long double-quoted literal at depth 0',
+      `SELECT ?w (STR("""\nVALUES ?w {}\n""") AS ?s) WHERE { ${ROW_GROUP} }`,
+    ],
+    [
+      'a long single-quoted literal at depth 0',
+      `SELECT ?w (STR('''\nValues ?w {}\n''') AS ?s) WHERE { ${ROW_GROUP} }`,
+    ],
+    [
+      'a literal whose escaped quote precedes the word',
+      `SELECT ?w (STR("a\\" VALUES ?w {}") AS ?s) WHERE { ${ROW_GROUP} }`,
+    ],
+    ['an IRI at depth 0', `SELECT ?w FROM <http://example.org/VALUES> WHERE { ${ROW_GROUP} }`],
+    ['a comment after the group', `SELECT ?w WHERE { ${ROW_GROUP} }\n# VALUES ?w { <urn:a> }`],
+    [
+      'a prefixed name ending in values',
+      `PREFIX ex: <http://example.org/>\nSELECT ?w WHERE { ${ROW_GROUP} } ORDER BY ex:values(?w)`,
+    ],
+    [
+      'a prefix named values',
+      `PREFIX values: <http://example.org/>\nSELECT ?w WHERE { ?w values:p ?c } ORDER BY values:rank(?w)`,
+    ],
+    [
+      'local names holding values after a hyphen and a dot',
+      `PREFIX ex: <http://example.org/>\nSELECT ?w WHERE { ${ROW_GROUP} } ORDER BY ex:a-values(?w) ex:a.values(?w)`,
+    ],
+    [
+      'variables named values',
+      'SELECT ?values $VALUES WHERE { ?values cdm:resource_legal_id_celex $VALUES } ORDER BY ?values $VALUES',
+    ],
+    [
+      'a local name’s escaped # ahead of a block inside the group',
+      'PREFIX ex: <http://example.org/>\nSELECT (ex:f\\#x(?w) AS ?s) WHERE {\nVALUES ?w { <urn:a> } ?w ex:p ?o }',
+    ],
+  ];
+
+  it.each(NO_TRAILING_BLOCK)(
+    'sends a query with %s as v0.21.2 did, the row cap appended',
+    async (_label, query) => {
+      const { bodies } = stubSent();
+
+      const result = await makeService().queryWithVars(query, createMockContext());
+
+      expect(bodies).toEqual([`${PREFIXES}${query}\nLIMIT 100`]);
+      expect(result.limitEnforced).toBe(true);
+    },
+  );
+
+  /*
+   * A trailing block behind an outer LIMIT, or ahead of one (invalid, and CELLAR's to
+   * reject), is sent as v0.21.2 sent it: unchanged, or with a LIMIT over the cap
+   * lowered in place.
+   */
+  const OUTER_LIMIT_AND_BLOCK: [string, string, string, boolean][] = [
+    ['LIMIT 100 before the block', `${W} LIMIT 100\n${BLOCK}`, `${W} LIMIT 100\n${BLOCK}`, false],
+    ['LIMIT 500 before the block', `${W} LIMIT 500\n${BLOCK}`, `${W} LIMIT 100\n${BLOCK}`, true],
+    [
+      'ORDER BY, LIMIT, then OFFSET before the block',
+      `${W} ORDER BY ?celex LIMIT 10 OFFSET 5\n${BLOCK}`,
+      `${W} ORDER BY ?celex LIMIT 10 OFFSET 5\n${BLOCK}`,
+      false,
+    ],
+    [
+      'OFFSET then LIMIT before the block',
+      `${W} OFFSET 5 LIMIT 10 ${BLOCK}`,
+      `${W} OFFSET 5 LIMIT 10 ${BLOCK}`,
+      false,
+    ],
+    ['LIMIT after the block', `${W}\n${BLOCK}\nLIMIT 100`, `${W}\n${BLOCK}\nLIMIT 100`, false],
+  ];
+
+  it.each(OUTER_LIMIT_AND_BLOCK)(
+    'sends a query with %s as v0.21.2 did',
+    async (_label, query, sent, enforced) => {
+      const { bodies } = stubSent();
+
+      const result = await makeService().queryWithVars(query, createMockContext());
+
+      expect(bodies).toEqual([`${PREFIXES}${sent}`]);
+      expect(result.limitEnforced).toBe(enforced);
+    },
+  );
+
+  it.each(OUTER_LIMIT_AND_BLOCK)(
+    'reports whether the outer LIMIT precedes the trailing block for %s',
+    async (label, query) => {
+      stubSent();
+
+      const result = await makeService().queryWithVars(query, createMockContext());
+
+      expect(result.limitPrecedesValues).toBe(label !== 'LIMIT after the block');
+    },
+  );
+
+  it.each(NO_TRAILING_BLOCK)(
+    'reports no LIMIT before a trailing block for %s',
+    async (_label, query) => {
+      stubSent();
+
+      const result = await makeService().queryWithVars(query, createMockContext());
+
+      expect(result.limitPrecedesValues).toBe(false);
+    },
+  );
+
+  /*
+   * Every form SPARQL 1.1's ValuesClause takes ([28] ValuesClause, [62]–[64] DataBlock:
+   * one variable, a parenthesized variable list, the empty list), after every solution
+   * modifier that can precede it, with no LIMIT at depth 0 — and braces, `#`, and the
+   * word itself inside literals, IRIs, and comments ahead of it, and a local name's
+   * escaped quote or `#`.
+   */
+  const REFUSED: [string, string][] = [
+    ['the issue’s two-row block', `${W}\n${BLOCK}`],
+    ['a one-row block', `${W}\nVALUES ?celex { "32016R0679"^^xsd:string }`],
+    ['the keyword in lower case', `${W}\nvalues ?celex { "32016R0679"^^xsd:string }`],
+    ['an empty block', `${W}\nVALUES ?celex {}`],
+    [
+      'a multi-variable block with UNDEF',
+      `${W}\nVALUES (?celex ?date) { ("32016R0679"^^xsd:string UNDEF) ("31995L0046"^^xsd:string UNDEF) }`,
+    ],
+    ['an empty variable list', `${W}\nVALUES () { () }`],
+    ['no whitespace around the keyword', `${W}VALUES?celex{"32016R0679"^^xsd:string}`],
+    ['no whitespace before a variable list', `${W} Values(?celex){("32016R0679"^^xsd:string)}`],
+    ['ORDER BY', `${W} ORDER BY ?celex\n${BLOCK}`],
+    ['ORDER BY DESC()', `${W} ORDER BY DESC(?celex)\n${BLOCK}`],
+    [
+      'GROUP BY',
+      `SELECT ?celex (SAMPLE(?date) AS ?d) WHERE { ?w cdm:resource_legal_id_celex ?celex . ?w cdm:work_date_document ?date } GROUP BY ?celex\n${BLOCK}`,
+    ],
+    [
+      'GROUP BY and HAVING',
+      `SELECT ?celex (COUNT(?date) AS ?n) WHERE { ?w cdm:resource_legal_id_celex ?celex . ?w cdm:work_date_document ?date } GROUP BY ?celex HAVING (COUNT(?date) > 0)\n${BLOCK}`,
+    ],
+    ['OFFSET 0', `${W} OFFSET 0\n${BLOCK}`],
+    [
+      'a LIMIT only inside a subselect',
+      `SELECT ?celex WHERE { { SELECT ?celex WHERE { ?w cdm:resource_legal_id_celex ?celex } LIMIT 5 } }\n${BLOCK}`,
+    ],
+    ['a } inside a literal ahead of it', 'SELECT ?w WHERE { ?w cdm:p "}" } VALUES ?w { <urn:a> }'],
+    [
+      'a { inside a single-quoted literal ahead of it',
+      "SELECT ?w WHERE { ?w cdm:p '{' } VALUES ?w { <urn:a> }",
+    ],
+    [
+      'braces inside a long literal ahead of it',
+      'SELECT ?w WHERE { ?w cdm:p """{\n{""" } VALUES ?w { <urn:a> }',
+    ],
+    [
+      'a # inside an IRI ahead of it',
+      'SELECT ?w WHERE { ?w <http://example.org/p#q> ?o } VALUES ?w { <urn:a> }',
+    ],
+    [
+      'a # inside a literal ahead of it',
+      'SELECT ?w WHERE { ?w cdm:p "a#b" } VALUES ?w { <urn:a> }',
+    ],
+    [
+      'a { inside a comment ahead of it',
+      'SELECT ?w WHERE { ?w cdm:p ?o # {\n} VALUES ?w { <urn:a> }',
+    ],
+    [
+      'the word in a variable, a literal, and a comment ahead of it',
+      'SELECT ?values WHERE { ?values cdm:p "VALUES" } # VALUES\nVALUES ?values { <urn:a> }',
+    ],
+    [
+      'a local name’s escaped quote ahead of it',
+      "PREFIX ex: <http://example.org/>\nSELECT ?w WHERE { ?w ex:a\\'b ?o }\nVALUES ?w { <urn:a> }",
+    ],
+    [
+      'a local name’s escaped # ahead of it',
+      'PREFIX ex: <http://example.org/>\nSELECT ?w WHERE { ?w ex:a\\#b ?o } VALUES ?w { <urn:a> }',
+    ],
+  ];
+
+  it.each(REFUSED)(
+    'refuses a trailing block with no outer LIMIT, sending nothing: %s',
+    async (_label, query) => {
+      const { fetchMock } = stubSent();
+
+      const error = (await makeService()
+        .queryWithVars(query, createMockContext())
+        .catch((e: unknown) => e)) as { code?: number; message?: string; data?: unknown };
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(error).toMatchObject({ code: JsonRpcErrorCode.ValidationError });
+      // Exactly these fields: the calling tool's contract supplies the recovery hint.
+      expect(error.data).toEqual({ reason: 'trailing_values_without_limit', retryable: false });
+      expect(error.message).toContain('was not sent');
+    },
+  );
+
+  it.each([
+    ['query', (svc: CellarSparqlService, q: string, ctx: Context) => svc.query(q, ctx)],
+    [
+      'queryWithContinuation',
+      (svc: CellarSparqlService, q: string, ctx: Context) => svc.queryWithContinuation(q, ctx),
+    ],
+  ] as const)(
+    'leaves a trailing block with no LIMIT untouched on the internal %s path',
+    async (_name, send) => {
+      const { bodies } = stubSent();
+
+      await send(makeService(), `${W}\n${BLOCK}`, createMockContext());
+
+      expect(bodies).toEqual([`${PREFIXES}${W}\n${BLOCK}`]);
+    },
+  );
+});
+
+/**
+ * The raw path scans the caller's whole query for its outer LIMIT and a trailing
+ * VALUES keyword before anything bounds the query's size. Each shape below drives
+ * one branch of the scan over a run it must not rescan: a literal, an IRI, or a
+ * comment that never closes, braces, the keyword or a name holding its letters
+ * repeated, a LIMIT with no number, and the two line-break shapes.
+ *
+ * The input doubles from 5,000 to 320,000 characters. At each size its thread CPU
+ * per call must stay under an absolute bound before the next size runs, so a
+ * quadratic fails within seconds instead of stalling on the largest input. The
+ * 5,000-character baseline is timed again beside each size, one round of each
+ * after the other, and both are timed over a batch of about 320,000 characters of
+ * calls, since one 5,000-character scan takes microseconds. Each size keeps the
+ * least of five rounds; the full span, 64 times the input, must grow under 256
+ * times, read as the least ratio across its rounds' adjacent pairs.
+ */
+describe('enforceLimitInQuery scans a caller-sized query in linear time (#239)', () => {
+  const BASE = 5_000;
+  const LARGEST = 320_000;
+  /** CPU per character no linear scan approaches: 0.25 µs, against about 0.01 measured. */
+  const MS_PER_CHARACTER = 0.000_25;
+  const GROUP = 'SELECT ?w WHERE { ?w ?p ?o } ';
+
+  /** One raw-path rewrite of `query`; the trailing-block refusal is one of its outcomes. */
+  function rewrite(query: string): void {
+    try {
+      enforceLimitInQuery(query, 100, true);
+    } catch (error) {
+      const reason = (error as { data?: { reason?: string } }).data?.reason;
+      if (reason !== 'trailing_values_without_limit') throw error;
+    }
+  }
+
+  /** Thread CPU per call of `rewrite(query)` over a batch of about 320,000 characters, in ms. */
+  function cpuPerCall(query: string): number {
+    const calls = Math.max(1, Math.round((64 * BASE) / query.length));
+    const start = process.threadCpuUsage();
+    for (let call = 0; call < calls; call++) rewrite(query);
+    const { user, system } = process.threadCpuUsage(start);
+    return (user + system) / 1000 / calls;
+  }
+
+  const SHAPES: [string, (n: number) => string][] = [
+    ['an unclosed literal', (n) => `SELECT ?w WHERE { ?w ?p "${'a'.repeat(n)}`],
+    [
+      'an unclosed long literal of quote pairs',
+      (n) => `SELECT ?w WHERE { ?w ?p """${'""a'.repeat(n / 3)}`,
+    ],
+    ['an unclosed literal of escapes', (n) => `SELECT ?w WHERE { ?w ?p '${"\\'".repeat(n / 2)}`],
+    ['an unclosed IRI', (n) => `SELECT ?w WHERE { ?w ?p <${'a'.repeat(n)}`],
+    ['repeated IRI openers', (n) => '<a'.repeat(n / 2)],
+    ['a long comment line', (n) => `#${'x'.repeat(n)}\n${GROUP}`],
+    [
+      'nested braces before a trailing block',
+      (n) => `SELECT ?w WHERE ${'{'.repeat(n / 2)}${'}'.repeat(n / 2)} VALUES ?w {}`,
+    ],
+    ['repeated VALUES keywords with no block', (n) => GROUP + 'VALUES '.repeat(n / 7)],
+    [
+      'repeated names holding the keyword',
+      (n) => GROUP + '?values ex:values values:p '.repeat(n / 27),
+    ],
+    ['repeated LIMIT keywords with no number', (n) => GROUP + 'LIMIT '.repeat(n / 6)],
+    ['a LIMIT keyword then a whitespace run', (n) => `${GROUP}LIMIT${' '.repeat(n)}x`],
+    ['one long line ending in a break', (n) => `${'§1 x'.repeat(n / 4)}\ny`],
+    ['line breaks throughout', (n) => '  \r\n'.repeat(n / 4)],
+    ['a run of escapes outside any literal', (n) => GROUP + '\\'.repeat(n)],
+  ];
+
+  it.each(SHAPES)(
+    '%s',
+    (_label, build) => {
+      const base = build(BASE);
+      for (let n = 2 * BASE; n <= LARGEST; n *= 2) {
+        const query = build(n);
+        let tBase = Number.POSITIVE_INFINITY;
+        let tSize = Number.POSITIVE_INFINITY;
+        let leastGrowth = Number.POSITIVE_INFINITY;
+        for (let round = 0; round < 5; round++) {
+          const roundBase = cpuPerCall(base);
+          const roundSize = cpuPerCall(query);
+          tBase = Math.min(tBase, roundBase);
+          tSize = Math.min(tSize, roundSize);
+          leastGrowth = Math.min(leastGrowth, roundSize / roundBase);
+        }
+        const timings = `${tSize.toFixed(4)} ms per call at ${n} characters, ${tBase.toFixed(4)} ms at ${BASE}`;
+        expect(tSize, timings).toBeLessThan(n * MS_PER_CHARACTER);
+        if (n === LARGEST) {
+          expect(Math.min(leastGrowth, tSize / tBase), timings).toBeLessThan(256);
+        }
+      }
+    },
+    0,
+  );
 });
 
 // --- #26: typed sparql_error / sparql_timeout throws; the calling tool's contract
@@ -851,6 +1214,21 @@ describe('CellarSparqlService non-200 bodies (#145)', () => {
     expect(error.data).toEqual({ status: 501, retryable: false });
   });
 
+  it('reports a request that fails before any response as an outage, after the retry ladder', async () => {
+    const fetchMock = vi.fn(async () => {
+      throw new TypeError('fetch failed');
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const error = await rejectionOfQuery();
+
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(error.message).toBe(
+      'CELLAR SPARQL request failed before a complete response arrived (failed after 4 attempts)',
+    );
+  });
+
   it('stops retrying an outage once the next backoff would outlast the budget, reporting the outage', async () => {
     const fetchMock = stubStatus(502, GATEWAY_PAGE);
 
@@ -1136,11 +1514,12 @@ describe('CellarSparqlService stalled lookup re-send (#193)', () => {
   /**
    * How CELLAR answers each request, in order: `stall` never answers, `stall-body`
    * sends headers and never the body, `rows` answers at once with one row, `502` a
-   * gateway page, and `{ rowsAfterMs }` one row after that long. A request past the
-   * plan stalls. An unanswered request rejects with its signal's reason when that
-   * signal aborts, as a real fetch does.
+   * gateway page, `{ rowsAfterMs }` one row after that long, and `{ gatewayAfterMs }`
+   * the gateway page after that long. A request past the plan stalls. An unanswered
+   * request rejects with its signal's reason when that signal aborts, as a real fetch does.
    */
-  type Answer = 'stall' | 'stall-body' | 'rows' | 502 | { rowsAfterMs: number };
+  type Answer =
+    'stall' | 'stall-body' | 'rows' | 502 | { rowsAfterMs: number } | { gatewayAfterMs: number };
 
   function stubCellar(plan: readonly Answer[]) {
     const untilAborted = (signal: AbortSignal) =>
@@ -1149,17 +1528,20 @@ describe('CellarSparqlService stalled lookup re-send (#193)', () => {
         signal.addEventListener('abort', () => reject(signal.reason), { once: true });
       });
     const rows = { ok: true, status: 200, text: async () => JSON.stringify(rowsPayload(1)) };
+    const gateway = { ok: false, status: 502, text: async () => GATEWAY_PAGE };
     let sent = 0;
     const fetchMock = vi.fn(async (_url: string, init: { signal: AbortSignal }) => {
       const answer = plan[sent++] ?? 'stall';
       if (answer === 'rows') return rows;
-      if (answer === 502) return { ok: false, status: 502, text: async () => GATEWAY_PAGE };
+      if (answer === 502) return gateway;
       if (answer === 'stall-body') {
         return { ok: true, status: 200, text: () => untilAborted(init.signal) };
       }
       if (answer === 'stall') return untilAborted(init.signal);
+      const [response, afterMs] =
+        'rowsAfterMs' in answer ? [rows, answer.rowsAfterMs] : [gateway, answer.gatewayAfterMs];
       return Promise.race([
-        new Promise((resolve) => setTimeout(() => resolve(rows), answer.rowsAfterMs)),
+        new Promise((resolve) => setTimeout(() => resolve(response), afterMs)),
         untilAborted(init.signal),
       ]);
     });
@@ -1523,6 +1905,145 @@ describe('CellarSparqlService stalled lookup re-send (#193)', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(outcome.settled).toBe(true);
     expect(outcome.value).toHaveLength(1);
+  });
+
+  /**
+   * A keyed lookup given its own `timeoutMs` — the best-effort reads beside a
+   * document's main answer — ends at it, every attempt and backoff together, inside
+   * the call's budget. Each gateway page here arrives 6 s after its request, so the
+   * ladder's attempts start at 0, 7.5 s, 16.5 s, and 28.5 s and its fourth answer
+   * arrives at 34.5 s.
+   */
+  describe('a lookup given its own timeout', () => {
+    const SLOW_OUTAGE = { gatewayAfterMs: 6_000 } as const;
+    const OWN_TIMEOUT = {
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      message: 'CELLAR SPARQL request exceeded the 10000 ms client timeout',
+      data: { reason: 'sparql_timeout', retryable: true },
+    };
+
+    it('ends a ladder of slow outages at its timeout, every attempt and backoff together', async () => {
+      const fetchMock = stubCellar([SLOW_OUTAGE, SLOW_OUTAGE, SLOW_OUTAGE, SLOW_OUTAGE]);
+      const pending = service().query(QUERY, createMockContext(), { timeoutMs: 10_000 });
+      const outcome = track(pending);
+
+      await clockAt(9_999);
+      expect(outcome.settled).toBe(false);
+
+      await clockAt(10_000);
+      expect(outcome.settled).toBe(true);
+      await expect(pending).rejects.toMatchObject(OWN_TIMEOUT);
+      // The second attempt was cut mid-request; no third was sent.
+      expect(signalOf(fetchMock, 2).aborted).toBe(true);
+      await clockAt(60_000);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('ends a request that never answers at its timeout, sending it once', async () => {
+      const fetchMock = stubCellar(['stall']);
+      const pending = service().query(QUERY, createMockContext(), { timeoutMs: 10_000 });
+      const outcome = track(pending);
+
+      await clockAt(9_999);
+      expect(outcome.settled).toBe(false);
+
+      await clockAt(10_000);
+      expect(outcome.settled).toBe(true);
+      await expect(pending).rejects.toMatchObject(OWN_TIMEOUT);
+      await clockAt(60_000);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the rows of a retry that answers inside its timeout', async () => {
+      const fetchMock = stubCellar([SLOW_OUTAGE, { rowsAfterMs: 2_000 }]);
+      const pending = service().query(QUERY, createMockContext(), { timeoutMs: 10_000 });
+
+      await clockAt(9_500);
+      await expect(pending).resolves.toHaveLength(1);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('reports the budget’s sparql_timeout when the call’s budget ends before its timeout', async () => {
+      const fetchMock = stubCellar(['rows', 'stall']);
+      const s = service();
+      const ctx = createMockContext();
+
+      await s.query(QUERY, ctx);
+      await clockAt(48_000);
+      // 7 s of the budget are left, under the 10 s timeout: the budget ends the lookup.
+      const pending = s.query(QUERY, ctx, { timeoutMs: 10_000 });
+      const outcome = track(pending);
+
+      await clockAt(54_999);
+      expect(outcome.settled).toBe(false);
+      await clockAt(55_000);
+      await expect(pending).rejects.toMatchObject(BUDGET_SPENT);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('runs a later lookup given no timeout to the budget’s end, though the budget outlasts the configured timeout', async () => {
+      const fetchMock = stubCellar(['rows', { gatewayAfterMs: 3_000 }, { rowsAfterMs: 2_000 }]);
+      const s = service(5_000);
+      const ctx = createMockContext();
+
+      // A per-query timeout above the configured one sizes the call's budget at 8 s.
+      await s.query(QUERY, ctx, { timeoutMs: 8_000 });
+      const pending = s.query(QUERY, ctx);
+      const outcome = track(pending);
+
+      // Its retry answers at 6.5 s, past the configured 5 s and inside the budget.
+      await clockAt(6_499);
+      expect(outcome.settled).toBe(false);
+      await clockAt(6_500);
+      await expect(pending).resolves.toHaveLength(1);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    });
+
+    it('rejects with the caller’s abort during a backoff inside its timeout', async () => {
+      const fetchMock = stubCellar([SLOW_OUTAGE]);
+      const controller = new AbortController();
+      const outcome = track(
+        service().query(QUERY, createMockContext({ signal: controller.signal }), {
+          timeoutMs: 10_000,
+        }),
+      );
+
+      await clockAt(7_000);
+      controller.abort();
+      await clockAt(7_000);
+      expect(outcome).toEqual({ settled: true, error: controller.signal.reason });
+
+      await clockAt(60_000);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      [
+        'a lookup given no timeout of its own',
+        (s: CellarSparqlService, ctx: Context) => s.query(QUERY, ctx),
+      ],
+      [
+        'an eurlex_query_sparql query, whose timeout_hint bounds each attempt',
+        (s: CellarSparqlService, ctx: Context) => s.queryWithVars(QUERY, ctx, 10_000),
+      ],
+    ])(
+      'runs the same ladder to its fourth answer inside the budget for %s',
+      async (_label, run) => {
+        const fetchMock = stubCellar([SLOW_OUTAGE, SLOW_OUTAGE, SLOW_OUTAGE, SLOW_OUTAGE]);
+        const pending = run(service(), createMockContext());
+        const outcome = track(pending);
+
+        await clockAt(34_499);
+        expect(outcome.settled).toBe(false);
+        expect(fetchMock).toHaveBeenCalledTimes(4);
+
+        await clockAt(34_500);
+        await expect(pending).rejects.toMatchObject({
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: { status: 502 },
+        });
+      },
+    );
   });
 });
 

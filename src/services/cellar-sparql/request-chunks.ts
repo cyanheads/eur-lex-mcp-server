@@ -1,7 +1,8 @@
 /**
  * @fileoverview Splits a keyed CELLAR lookup across as few requests as CELLAR's
  * request limit allows, and sends them: the keyword's whole-CELEX family and
- * type-letter fragment lookups, and the relation provisions follow-up.
+ * type-letter fragment lookups, the relation provisions follow-up, and the case-law
+ * facts reader.
  * @module services/cellar-sparql/request-chunks
  */
 

@@ -10,7 +10,7 @@ import {
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { eurlex_lookup_celex } from '@/mcp-server/tools/definitions/eurlex-lookup-celex.tool.js';
 import { escapeSparqlLiteral } from '@/services/cellar-sparql/eli-resolution.js';
 import {
@@ -1152,6 +1152,25 @@ describe('eurlex_lookup_celex', () => {
       );
     }
 
+    /** CELLAR holds each CELEX in `celex`: a lookup answers one row for each held CELEX it names. */
+    function holdsEach(...celex: string[]): void {
+      mockQuery.mockImplementation(async (q: string) =>
+        celex
+          .filter((c) => q.includes(`"${c}"^^xsd:string`))
+          .map((c) => makeBinding(c, { type: `${RESOURCE_TYPE}DEC`, canonical: true })),
+      );
+    }
+
+    /**
+     * The CELEX match a lookup sends: the typed literal alone, or a `VALUES` list of
+     * every candidate in the order read (#224, #232).
+     */
+    function celexMatch(...candidates: string[]): string {
+      return candidates.length === 1
+        ? `?work cdm:resource_legal_id_celex "${candidates[0]}"^^xsd:string .`
+        : `VALUES ?celexNumber { ${candidates.map((c) => `"${c}"^^xsd:string`).join(' ')} }`;
+    }
+
     async function resolve(identifier: string, identifierType?: 'auto' | 'celex') {
       const ctx = createMockContext({ errors: eurlex_lookup_celex.errors });
       const result = await eurlex_lookup_celex.handler(
@@ -1165,7 +1184,8 @@ describe('eurlex_lookup_celex', () => {
       return { result, ctx, queries };
     }
 
-    it.each([
+    /** A year-first Decision also sends its type-B CELEX, last (#232). */
+    it.each<[string, string, string[]?]>([
       ['Regulation (EU) 2016/679', '32016R0679'],
       ['Regulation (EC) No 1049/2001', '32001R1049'],
       ['Council Regulation (EEC) No 1612/68', '31968R1612'],
@@ -1173,20 +1193,20 @@ describe('eurlex_lookup_celex', () => {
       ['Directive 2011/83/EU', '32011L0083'],
       ['Directive (EU) 2016/680', '32016L0680'],
       ['Council Directive 2013/59/Euratom', '32013L0059'],
-      ['Decision (EU) 2015/1814', '32015D1814'],
+      ['Decision (EU) 2015/1814', '32015D1814', ['32015D1814', '32015B1814']],
       ['Decision No 1313/2013/EU', '32013D1313'],
-      ['Council Decision 2010/413/CFSP', '32010D0413'],
+      ['Council Decision 2010/413/CFSP', '32010D0413', ['32010D0413', '32010B0413']],
       ['Framework Decision 2002/584/JHA', '32002F0584'],
       ['Joint Action 2008/124/CFSP', '32008E0124'],
       ['Common Position 2003/444/CFSP', '32003E0444'],
       ['Decision No 3632/93/ECSC', '31993S3632'],
-    ])('resolves %j to %s under auto', async (citation, celex) => {
+    ])('resolves %j to %s under auto', async (citation, celex, sent = [celex]) => {
       holds(celex);
       const { result, queries } = await resolve(citation);
 
       expect(result).toMatchObject({ found: true, celex_number: celex });
       expect(queries).toHaveLength(1);
-      expect(queries[0]).toContain(`?work cdm:resource_legal_id_celex "${celex}"^^xsd:string .`);
+      expect(queries[0]).toContain(celexMatch(...sent));
     });
 
     it.each([
@@ -1448,36 +1468,31 @@ describe('eurlex_lookup_celex', () => {
     // --- #224: compound domain lists and the ECSC rule ---
 
     describe('compound domain lists and the ECSC rule (#224)', () => {
-      /** CELLAR holds each CELEX in `celex`: a lookup answers one row for each held CELEX it names. */
-      function holdsEach(...celex: string[]): void {
-        mockQuery.mockImplementation(async (q: string) =>
-          celex
-            .filter((c) => q.includes(`"${c}"^^xsd:string`))
-            .map((c) => makeBinding(c, { type: `${RESOURCE_TYPE}DEC`, canonical: true })),
-        );
-      }
-
-      it.each([
+      /** A year-first Decision also sends its type-B CELEX, last (#232). */
+      it.each<[string, string, string[]?]>([
         ['Regulation (EU, Euratom) 2024/2509', '32024R2509'],
-        ['Decision (EU, Euratom) 2020/2053', '32020D2053'],
-        ['Council Decision 2014/335/EU, Euratom', '32014D0335'],
+        ['Decision (EU, Euratom) 2020/2053', '32020D2053', ['32020D2053', '32020B2053']],
+        ['Council Decision 2014/335/EU, Euratom', '32014D0335', ['32014D0335', '32014B0335']],
         ['Regulation (EEC, Euratom, ECSC) No 259/68', '31968R0259'],
         ['Council Regulation (EC, Euratom) No 2988/95', '31995R2988'],
         ['Regulation (EURATOM, EEC) No 1588/90', '31990R1588'],
         ['Directive 96/4/EC, Euratom', '31996L0004'],
-        ['Decision 94/1/EC, ECSC', '31994D0001'],
-        ['Council Decision 94/149/ECSC, EC', '31994D0149'],
-        ['Decision 2002/262/EC,ECSC,Euratom', '32002D0262'],
-        ['Council Decision 1999/291/EC, ECSC, Euratom', '31999D0291'],
-        ['Decision 2005/296/CFSP, JHA', '32005D0296'],
-      ])('resolves the compound citation %j to %s in one CELEX query', async (citation, celex) => {
-        holdsEach(celex);
-        const { result, queries } = await resolve(citation);
+        ['Decision 94/1/EC, ECSC', '31994D0001', ['31994D0001', '31994B0001']],
+        ['Council Decision 94/149/ECSC, EC', '31994D0149', ['31994D0149', '31994B0149']],
+        ['Decision 2002/262/EC,ECSC,Euratom', '32002D0262', ['32002D0262', '32002B0262']],
+        ['Council Decision 1999/291/EC, ECSC, Euratom', '31999D0291', ['31999D0291', '31999B0291']],
+        ['Decision 2005/296/CFSP, JHA', '32005D0296', ['32005D0296', '32005B0296']],
+      ])(
+        'resolves the compound citation %j to %s in one CELEX query',
+        async (citation, celex, sent = [celex]) => {
+          holdsEach(celex);
+          const { result, queries } = await resolve(citation);
 
-        expect(result).toMatchObject({ found: true, celex_number: celex });
-        expect(queries).toHaveLength(1);
-        expect(queries[0]).toContain(`?work cdm:resource_legal_id_celex "${celex}"^^xsd:string .`);
-      });
+          expect(result).toMatchObject({ found: true, celex_number: celex });
+          expect(queries).toHaveLength(1);
+          expect(queries[0]).toContain(celexMatch(...sent));
+        },
+      );
 
       it.each([
         'Decision (EU, Euratom) 2020/2053',
@@ -1531,7 +1546,8 @@ describe('eurlex_lookup_celex', () => {
 
       /**
        * A Decision whose sole domain is ECSC: `No` first is `S`; year first is `D` when
-       * CELLAR holds it and `S` otherwise, both sent in the one lookup the citation costs.
+       * CELLAR holds it and `S` otherwise, both sent in the one lookup the citation costs,
+       * with the type-B CELEX last (#232).
        */
       it.each<[string, string[], string]>([
         ['Commission Decision 2002/938/ECSC', ['32002D0938'], '32002D0938'],
@@ -1549,7 +1565,7 @@ describe('eurlex_lookup_celex', () => {
           expect(queries).toHaveLength(1);
           const [year, number] = [celex.slice(1, 5), celex.slice(6)];
           expect(queries[0]).toContain(
-            `VALUES ?celexNumber { "3${year}D${number}"^^xsd:string "3${year}S${number}"^^xsd:string }`,
+            celexMatch(`3${year}D${number}`, `3${year}S${number}`, `3${year}B${number}`),
           );
         },
       );
@@ -1591,13 +1607,13 @@ describe('eurlex_lookup_celex', () => {
         expect(queries[0]).not.toContain('31978D1981');
       });
 
-      it('names both CELEX tried when CELLAR holds neither, then checks the D form one convention away', async () => {
+      it('names each CELEX tried when CELLAR holds none, then checks the D form one convention away', async () => {
         holdsEach();
         const { result, ctx, queries } = await resolve('Decision 1980/9999/ECSC');
 
         expect(result).toEqual({ found: false });
         expect(getEnrichment(ctx).notice).toContain(
-          'No CELLAR work matches CELEX 31980D9999 or 31980S9999 (parsed from "Decision 1980/9999/ECSC").',
+          'No CELLAR work matches CELEX 31980D9999, 31980S9999, or 31980B9999 (parsed from "Decision 1980/9999/ECSC").',
         );
         expect(queries).toHaveLength(2);
         expect(queries[1]).toContain('"31980D9999(01)"^^xsd:string');
@@ -1618,7 +1634,7 @@ describe('eurlex_lookup_celex', () => {
         expect(text).not.toContain('31980S0257');
       });
 
-      it('names both CELEX tried on both surfaces of a miss', async () => {
+      it('names each CELEX tried on both surfaces of a miss', async () => {
         holdsEach();
         const result = await runToolContract(eurlex_lookup_celex, {
           identifier: 'Decision 1980/9999/ECSC',
@@ -1628,9 +1644,9 @@ describe('eurlex_lookup_celex', () => {
         expect(result.isError).toBeFalsy();
         expect(result.structuredContent).toMatchObject({ found: false });
         expect(String((result.structuredContent as { notice?: string }).notice)).toContain(
-          'CELEX 31980D9999 or 31980S9999',
+          'CELEX 31980D9999, 31980S9999, or 31980B9999',
         );
-        expect(text).toContain('31980D9999 or 31980S9999');
+        expect(text).toContain('31980D9999, 31980S9999, or 31980B9999');
       });
 
       /**
@@ -1704,6 +1720,548 @@ describe('eurlex_lookup_celex', () => {
         },
         0,
       );
+    });
+
+    // --- #234: the order the two numbers are read in ---
+
+    describe('number order: the marker, unless its year slot names no year (#234)', () => {
+      /** Pinned, so next year, the last year a CELEX carries, is 2027 in every run. */
+      beforeEach(() => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(new Date('2026-07-01T12:00:00Z'));
+      });
+      afterEach(() => {
+        vi.useRealTimers();
+      });
+
+      const MISS_ADVICE = 'A CELEX reads {sector}{year}{type}{number}';
+
+      /** Both numbers can be years, or only the marker's year slot can: read as written, no notice. */
+      it.each<[string, string[], string]>([
+        ['Regulation (EC) No 1049/2001', ['32001R1049'], '32001R1049'],
+        ['Regulation (EU) No 596/2014', ['32014R0596'], '32014R0596'],
+        ['Regulation (EU) 2015/596', ['32015R0596'], '32015R0596'],
+        ['Regulation (EC) No 46/95', ['31995R0046'], '31995R0046'],
+        ['Commission Regulation (EC) No 1967/2006', ['32006R1967'], '32006R1967'],
+        ['Decision 80/257/ECSC', ['31980D0257', '31980S0257'], '31980D0257'],
+      ])(
+        'reads %j as its marker orders it, CELLAR holding %j, as %s with no notice',
+        async (citation, held, celex) => {
+          holdsEach(...held);
+          const { result, ctx, queries } = await resolve(citation);
+
+          expect(result).toMatchObject({ found: true, celex_number: celex });
+          expect(queries).toHaveLength(1);
+          expect(queries[0]).toContain(`"${celex}"^^xsd:string`);
+          expect(getEnrichment(ctx).notice).toBeUndefined();
+        },
+      );
+
+      /**
+       * Both numbers can be years, so the marker's reading stands even where CELLAR holds
+       * only the other: that reading names an act CELLAR could hold, so serving the other
+       * one would contradict the citation (#114).
+       */
+      it.each([
+        ['Regulation (EU) No 2019/2020', '32020R2019', '32019R2020'],
+        ['Regulation (EU) No 2017/1952', '31952R2017', '32017R1952'],
+        ['Regulation (EU) 2020/2019', '32020R2019', '32019R2020'],
+      ])(
+        'reads %j, both numbers years, as %s and never as the %s CELLAR holds',
+        async (citation, read, other) => {
+          holdsEach(other);
+          const { result, ctx, queries } = await resolve(citation);
+
+          expect(result).toEqual({ found: false });
+          expect(queries[0]).toContain(`"${read}"^^xsd:string`);
+          expect(queries.join('\n')).not.toContain(other);
+          expect(getEnrichment(ctx).notice).toContain(
+            `No CELLAR work matches CELEX ${read} (parsed from "${citation}"). ${MISS_ADVICE}`,
+          );
+        },
+      );
+
+      /** Neither number can be a year, so nothing swaps: the citation misses as written. */
+      it.each([
+        ['Regulation 2514/2100', '32514R2100'],
+        ['Regulation 17/49', '31917R0049'],
+      ])('reads %j, neither number a year, as written: %s, a miss', async (citation, celex) => {
+        holdsEach();
+        const { result, ctx, queries } = await resolve(citation);
+
+        expect(result).toEqual({ found: false });
+        expect(queries).toEqual([expect.stringContaining(`"${celex}"^^xsd:string`)]);
+        expect(getEnrichment(ctx).notice).toContain(
+          `No CELLAR work matches CELEX ${celex} (parsed from "${citation}"). ${MISS_ADVICE}`,
+        );
+      });
+
+      it.each([
+        'Regulation (EU) No 123/456',
+        'Directive 199/46/EC',
+        'Regulation (EC) 1/5',
+        'Decision No 3/2/ECSC',
+      ])(
+        'raises ambiguous_identifier for %j, neither number a year, with no CELLAR call',
+        async (identifier) => {
+          await expect(resolve(identifier)).rejects.toMatchObject({
+            code: JsonRpcErrorCode.ValidationError,
+            data: { reason: 'ambiguous_identifier' },
+          });
+          expect(mockQuery).not.toHaveBeenCalled();
+        },
+      );
+
+      const swapNotice = (year: string, number: string, slot = number) =>
+        `Read ${year} as the year and ${number} as the number: ${slot} names no year from 1951 to 2027.`;
+
+      /**
+       * The marker's year slot names no year and the other number names one, so the two
+       * swap: ECSC Decisions cited number first without `No`, acts after 2015 cited with
+       * it, and older acts cited without it, in every act type and domain form.
+       */
+      it.each<[string, string, string]>([
+        ['Commission Decision 2514/76/ECSC', '31976S2514', swapNotice('76 (1976)', '2514')],
+        ['Commission Decision 257/80/ECSC', '31980S0257', swapNotice('80 (1980)', '257')],
+        ['Commission Decision 2030/82/ECSC', '31982S2030', swapNotice('82 (1982)', '2030')],
+        ['Regulation (EU) No 2019/2088', '32019R2088', swapNotice('2019', '2088')],
+        ['Regulation (EU) No 2022/2554', '32022R2554', swapNotice('2022', '2554')],
+        ['Directive (EU) No 2022/2555', '32022L2555', swapNotice('2022', '2555')],
+        ['Regulation (EU) No 2024/1689', '32024R1689', swapNotice('2024', '1689')],
+        ['Regulation (EU) No 2016/679', '32016R0679', swapNotice('2016', '679')],
+        ['Regulation (EC) 1/2003', '32003R0001', swapNotice('2003', '1')],
+        ['Regulation 17/62', '31962R0017', swapNotice('62 (1962)', '17', '17 (1917)')],
+        ['Council Regulation (EEC) 1408/71', '31971R1408', swapNotice('71 (1971)', '1408')],
+        ['Council Regulation (EEC) 2913/92', '31992R2913', swapNotice('92 (1992)', '2913')],
+        ['Regulation (EU, Euratom) No 2024/2509', '32024R2509', swapNotice('2024', '2509')],
+        ['Council Framework Decision No 2002/584/JHA', '32002F0584', swapNotice('2002', '584')],
+        ['Common Position No 2003/444/CFSP', '32003E0444', swapNotice('2003', '444')],
+        ['Council Joint Action No 2008/124/CFSP', '32008E0124', swapNotice('2008', '124')],
+      ])(
+        'reads %j swapped, as %s in one request, with the notice',
+        async (citation, celex, notice) => {
+          holdsEach(celex);
+          const { result, ctx, queries } = await resolve(citation);
+
+          expect(result).toMatchObject({ found: true, celex_number: celex });
+          expect(queries).toEqual([expect.stringContaining(`"${celex}"^^xsd:string`)]);
+          expect(getEnrichment(ctx).notice).toBe(notice);
+        },
+      );
+
+      /**
+       * The ECSC Decision letter follows the order the numbers are read in: number first
+       * is `S`, as after `No`; year first, naming ECSC alone, `D` then `S` (#224).
+       */
+      it('reads a sole-ECSC Decision read number first as S alone, never sending D', async () => {
+        holdsEach('31976S2514', '31976D2514');
+        const { result, queries } = await resolve('Commission Decision 2514/76/ECSC');
+
+        expect(result).toMatchObject({ found: true, celex_number: '31976S2514' });
+        expect(queries).toHaveLength(1);
+        expect(queries[0]).not.toContain('31976D2514');
+      });
+
+      it('reads a Decision naming ECSC beside another domain, read number first, as S alone', async () => {
+        holdsEach('31976S2514', '31976D2514');
+        const { result, queries } = await resolve('Council Decision 2514/76/ECSC, EEC');
+
+        expect(result).toMatchObject({ found: true, celex_number: '31976S2514' });
+        expect(queries).toHaveLength(1);
+        expect(queries[0]).not.toContain('31976D2514');
+      });
+
+      it.each<[string[], string]>([
+        [['32002D0938', '32002S0938'], '32002D0938'],
+        [['32002S0938'], '32002S0938'],
+      ])(
+        'reads "Commission Decision No 2002/938/ECSC", read year first, as D then S, CELLAR holding %j, as %s',
+        async (held, celex) => {
+          holdsEach(...held);
+          const { result, ctx, queries } = await resolve('Commission Decision No 2002/938/ECSC');
+
+          expect(result).toMatchObject({ found: true, celex_number: celex });
+          expect(queries).toHaveLength(1);
+          expect(queries[0]).toContain(celexMatch('32002D0938', '32002S0938', '32002B0938'));
+          expect(getEnrichment(ctx).notice).toBe(swapNotice('2002', '938'));
+        },
+      );
+
+      /**
+       * Each bound on both sides: a year slot of 1950 or 1951, of next year or the year
+       * after, of 50 or 51 (19YY), or of one or three digits; and the same bounds on the
+       * other number, which must name a year for the two to swap.
+       */
+      it.each<[string, string, string | undefined]>([
+        ['Regulation 1950/62', '31962R1950', swapNotice('62 (1962)', '1950')],
+        ['Regulation 1951/62', '31951R0062', undefined],
+        ['Regulation (EU) No 2019/2028', '32019R2028', swapNotice('2019', '2028')],
+        ['Regulation (EU) No 2019/2027', '32027R2019', undefined],
+        ['Regulation (EU) No 2019/50', '32019R0050', swapNotice('2019', '50', '50 (1950)')],
+        ['Regulation (EU) No 2019/51', '31951R2019', undefined],
+        ['Regulation (EU) No 2019/7', '32019R0007', swapNotice('2019', '7')],
+        ['Regulation (EU) No 2019/123', '32019R0123', swapNotice('2019', '123')],
+        ['Regulation 2514/51', '31951R2514', swapNotice('51 (1951)', '2514')],
+        ['Regulation 2514/50', '32514R0050', undefined],
+        ['Regulation (EU) No 1951/2028', '31951R2028', swapNotice('1951', '2028')],
+        ['Regulation (EU) No 1950/2028', '32028R1950', undefined],
+        ['Regulation 2514/2027', '32027R2514', swapNotice('2027', '2514')],
+        ['Regulation 2514/2028', '32514R2028', undefined],
+        ['Regulation 2514/7', '32514R0007', undefined],
+        ['Regulation 2514/257', '32514R0257', undefined],
+      ])('reads %j as %s, with notice %j', async (citation, celex, notice) => {
+        holdsEach(celex);
+        const { result, ctx, queries } = await resolve(citation);
+
+        expect(result).toMatchObject({ found: true, celex_number: celex });
+        expect(queries).toEqual([expect.stringContaining(`"${celex}"^^xsd:string`)]);
+        expect(getEnrichment(ctx).notice).toBe(notice);
+      });
+
+      /** Next year is counted from the current UTC date, so a citation's reading moves with it. */
+      it.each<[string, string, string | undefined]>([
+        ['2026-12-31T23:59:59Z', '32019R2028', swapNotice('2019', '2028')],
+        ['2027-01-01T00:00:00Z', '32028R2019', undefined],
+      ])('reads "Regulation (EU) No 2019/2028" at %s as %s', async (now, celex, notice) => {
+        vi.setSystemTime(new Date(now));
+        holdsEach(celex);
+        const { result, ctx } = await resolve('Regulation (EU) No 2019/2028');
+
+        expect(result).toMatchObject({ found: true, celex_number: celex });
+        expect(getEnrichment(ctx).notice).toBe(notice);
+      });
+
+      it('names the swap in the notice of a swapped reading CELLAR does not hold', async () => {
+        holdsEach();
+        const { result, ctx, queries } = await resolve('Regulation (EU) No 2019/9999');
+
+        expect(result).toEqual({ found: false });
+        expect(getEnrichment(ctx).notice).toContain(
+          `No CELLAR work matches CELEX 32019R9999 (parsed from "Regulation (EU) No 2019/9999"). ${swapNotice('2019', '9999')} ${MISS_ADVICE}`,
+        );
+        expect(queries).toHaveLength(2);
+        expect(queries[1]).toContain('"32019R9999(01)"^^xsd:string');
+      });
+
+      it('names each CELEX tried and the swap when a swapped year-first ECSC Decision misses', async () => {
+        holdsEach();
+        const { result, ctx } = await resolve('Commission Decision No 2002/9999/ECSC');
+
+        expect(result).toEqual({ found: false });
+        expect(getEnrichment(ctx).notice).toContain(
+          `No CELLAR work matches CELEX 32002D9999, 32002S9999, or 32002B9999 (parsed from "Commission Decision No 2002/9999/ECSC"). ${swapNotice('2002', '9999')} ${MISS_ADVICE}`,
+        );
+      });
+
+      it('names the swap before the CELEX CELLAR holds one numbering convention away', async () => {
+        mockQuery.mockImplementation(async (q: string) =>
+          q.includes('VALUES ?heldCelex') && q.includes('"32019R0123(01)"^^xsd:string')
+            ? [{ heldCelex: { type: 'literal', value: '32019R0123(01)' } }]
+            : [],
+        );
+        const { result, ctx } = await resolve('Regulation (EU) No 2019/123');
+
+        expect(result).toEqual({ found: false });
+        expect(getEnrichment(ctx).notice).toBe(
+          `No CELLAR work matches CELEX 32019R0123 (parsed from "Regulation (EU) No 2019/123"). ${swapNotice('2019', '123')} CELLAR holds 32019R0123(01). Pass that CELEX here or to eurlex_get_document.`,
+        );
+      });
+
+      it.each<[string, string[], boolean]>([
+        ['Regulation (EU) No 2019/2088', ['32019R2088'], true],
+        ['Regulation 17/62', ['31962R0017'], true],
+        ['Regulation (EU) No 2019/9999', [], false],
+      ])('carries the swap notice of %j through both surfaces', async (identifier, held, found) => {
+        holdsEach(...held);
+        const result = await runToolContract(eurlex_lookup_celex, { identifier });
+        const structured = result.structuredContent as { found?: boolean; notice?: string };
+        const trailer = (result.content.at(-1) as { text?: string }).text ?? '';
+
+        expect(result.isError).toBeFalsy();
+        expect(structured.found).toBe(found);
+        expect(structured.notice).toMatch(
+          /Read \d+( \(\d{4}\))? as the year and \d+ as the number/,
+        );
+        expect(readCommonMark(trailer)).toBe(
+          `⟨blockquote_open⟩\n\n${structured.notice}\n\n⟨blockquote_close⟩`,
+        );
+      });
+    });
+
+    // --- #232: Decisions CELLAR files under type B ---
+
+    describe('Decisions CELLAR files under type B, its type for budget acts (#232)', () => {
+      /** Pinned, as in the #234 block, so a swap notice names 2027 as next year. */
+      beforeEach(() => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(new Date('2026-07-01T12:00:00Z'));
+      });
+      afterEach(() => {
+        vi.useRealTimers();
+      });
+
+      /**
+       * Characterization: a year-first Decision CELLAR holds under `D` resolves to it in
+       * one request with no notice, on both surfaces.
+       */
+      it.each<[string, string[], string]>([
+        ['Decision (EU) 2015/1814', ['32015D1814'], '32015D1814'],
+        ['Decision 80/257/ECSC', ['31980D0257', '31980S0257'], '31980D0257'],
+      ])(
+        'resolves %j, CELLAR holding %j, to %s in one request with no notice',
+        async (citation, held, celex) => {
+          holdsEach(...held);
+          const result = await callTool({ identifier: citation });
+          const structured = result.structuredContent as Record<string, unknown>;
+
+          expect(result.isError).toBeFalsy();
+          expect(structured).toMatchObject({ found: true, celex_number: celex });
+          expect(structured).not.toHaveProperty('notice');
+          expect(sentQueries()).toHaveLength(1);
+          expect(contentText(result)).toContain(`**CELEX:** ${celex}`);
+          expect(contentText(result)).not.toContain('CELLAR holds no');
+        },
+      );
+
+      /** The rows CELLAR answers for three type-B works, read live on 2026-12-18 (titles cut after their subject). */
+      const TYPE_B_WORKS: Record<
+        string,
+        { work: string; type: string; date: string; title: string }
+      > = {
+        '32017B1615': {
+          work: `${CELLAR}0b3a8493-a4f0-11e7-837e-01aa75ed71a1`,
+          type: 'DEC',
+          date: '2017-04-27',
+          title:
+            'Decision (EU, Euratom) 2017/1615 of the European Parliament of 27 April 2017 on the closure of the accounts of the general budget of the European Union for the financial year 2015, Section III — Commission',
+        },
+        '32006B0831': {
+          work: `${CELLAR}74ad3697-4de7-4dde-ad1e-1c2bfd278749`,
+          type: 'DEC',
+          date: '2006-04-27',
+          title:
+            '2006/831/EC: Decision of the European Parliament of 27 April 2006 on the closure of the accounts of the European Environment Agency for the financial year 2004',
+        },
+        '32002B0448': {
+          work: `${CELLAR}604a3ace-f882-4891-bf6d-6348d5722f57`,
+          type: 'BUDGET',
+          date: '2002-04-10',
+          title:
+            '2002/448/ECSC: Decision of the European Parliament of 10 April 2002 concerning discharge in respect of the implementation of the budget of the European Coal and Steel Community (ECSC) for the 2000 financial year',
+        },
+      };
+
+      /** CELLAR holding the works above and nothing else: a lookup answers the row of each it names. */
+      function holdsTypeB(): void {
+        mockQuery.mockImplementation(async (q: string) =>
+          Object.entries(TYPE_B_WORKS)
+            .filter(([celex]) => q.includes(`"${celex}"^^xsd:string`))
+            .map(([celex, { work, type, date, title }]) => ({
+              celexNumber: { type: 'literal', value: celex },
+              work: { type: 'uri', value: work },
+              type: { type: 'uri', value: `${RESOURCE_TYPE}${type}` },
+              date: { type: 'literal', value: date },
+              title: { type: 'literal', value: title },
+              canonicalAlias: {
+                type: 'uri',
+                value: `http://publications.europa.eu/resource/celex/${celex}`,
+              },
+            })),
+        );
+      }
+
+      const filedUnderB = (tried: string, celex: string) =>
+        `CELLAR holds no ${tried}; it files this Decision under type B, its type for budget acts, as ${celex}.`;
+
+      it.each<[string, string, string[], string, string]>([
+        [
+          'Decision (EU, Euratom) 2017/1615',
+          '32017B1615',
+          ['32017D1615', '32017B1615'],
+          'Decision',
+          filedUnderB('32017D1615', '32017B1615'),
+        ],
+        [
+          'Decision 2006/831/EC',
+          '32006B0831',
+          ['32006D0831', '32006B0831'],
+          'Decision',
+          filedUnderB('32006D0831', '32006B0831'),
+        ],
+        [
+          'Decision 2002/448/ECSC',
+          '32002B0448',
+          ['32002D0448', '32002S0448', '32002B0448'],
+          'Budget',
+          filedUnderB('32002D0448 or 32002S0448', '32002B0448'),
+        ],
+      ])(
+        'resolves %j to the type-B work %s in one request, with the notice, on both surfaces',
+        async (citation, celex, sent, resourceType, notice) => {
+          holdsTypeB();
+          const result = await callTool({ identifier: citation });
+          const blocks = result.content.map((b) => (b as { text?: string }).text ?? '');
+          const work = TYPE_B_WORKS[celex];
+
+          expect(result.isError).toBeFalsy();
+          expect(result.structuredContent).toEqual({
+            found: true,
+            work_uri: work?.work,
+            celex_number: celex,
+            resource_type: resourceType,
+            date: work?.date,
+            title: work?.title,
+            notice,
+          });
+          expect(sentQueries()).toEqual([expect.stringContaining(celexMatch(...sent))]);
+          const read = readCommonMark(blocks.at(0) ?? '');
+          expect(read).toContain(`⟨strong⟩CELEX:⟨/strong⟩ ${celex}\n`);
+          expect(read).toContain(`⟨strong⟩Type:⟨/strong⟩ ${resourceType}\n`);
+          expect(read).toContain(`⟨strong⟩Title:⟨/strong⟩ ${work?.title}`);
+          expect(readCommonMark(blocks.at(-1) ?? '')).toBe(
+            `⟨blockquote_open⟩\n\n${notice}\n\n⟨blockquote_close⟩`,
+          );
+        },
+      );
+
+      it('names the swap, then the type-B filing, for "Decision (EU, Euratom) No 2017/1615", on both surfaces', async () => {
+        holdsTypeB();
+        const result = await callTool({ identifier: 'Decision (EU, Euratom) No 2017/1615' });
+        const structured = result.structuredContent as { notice?: string };
+        const notice = `Read 2017 as the year and 1615 as the number: 1615 names no year from 1951 to 2027. ${filedUnderB('32017D1615', '32017B1615')}`;
+
+        expect(structured).toMatchObject({ found: true, celex_number: '32017B1615', notice });
+        expect(sentQueries()).toEqual([
+          expect.stringContaining(celexMatch('32017D1615', '32017B1615')),
+        ]);
+        const trailer = (result.content.at(-1) as { text?: string }).text ?? '';
+        expect(readCommonMark(trailer)).toBe(
+          `⟨blockquote_open⟩\n\n${notice}\n\n⟨blockquote_close⟩`,
+        );
+      });
+
+      /**
+       * `B` is the last candidate of a Decision read year first, after a swap too, and of
+       * no other citation: a Decision read number first, and every other act type, sends
+       * what it did before.
+       */
+      it.each<[string, string[]]>([
+        ['Decision (EU) 2015/1814', ['32015D1814', '32015B1814']],
+        ['Commission Decision 2010/413/CFSP', ['32010D0413', '32010B0413']],
+        ['Decision 2002/262/EC,ECSC,Euratom', ['32002D0262', '32002B0262']],
+        ['Decision 2002/448/ECSC', ['32002D0448', '32002S0448', '32002B0448']],
+        ['Decision 77/807/ECSC', ['31977D0807', '31977S0807', '31977B0807']],
+        ['Decision (EU, Euratom) No 2017/1615', ['32017D1615', '32017B1615']],
+        ['Commission Decision No 2002/938/ECSC', ['32002D0938', '32002S0938', '32002B0938']],
+        ['Decision No 1313/2013/EU', ['32013D1313']],
+        ['Decision No 3632/93/ECSC', ['31993S3632']],
+        ['Commission Decision (EEC) No 1981/78/ECSC', ['31978S1981']],
+        ['Commission Decision 2514/76/ECSC', ['31976S2514']],
+        ['Regulation (EU) 2016/679', ['32016R0679']],
+        ['Directive 95/46/EC', ['31995L0046']],
+        ['Council Framework Decision 2002/584/JHA', ['32002F0584']],
+        ['Joint Action 2008/124/CFSP', ['32008E0124']],
+        ['Common Position 2003/444/CFSP', ['32003E0444']],
+      ])('sends %j as %j, in that order', async (citation, sent) => {
+        holdsEach();
+        await resolve(citation);
+        const query = sentQueries()[0] ?? '';
+
+        expect(query).toContain(celexMatch(...sent));
+        expect([...new Set(query.match(/3\d{4}B\d{4}/g))]).toEqual(
+          sent.filter((celex) => celex.includes('B')),
+        );
+      });
+
+      /**
+       * A held `D` or `S` resolves as it did before `B` joined the candidates (#232), even
+       * where CELLAR also holds a type-B work under the same numbers.
+       */
+      it.each<[string, string[], string[], string]>([
+        [
+          'Decision 2014/556/EU',
+          ['32014D0556', '32014B0556'],
+          ['32014D0556', '32014B0556'],
+          '32014D0556',
+        ],
+        [
+          'Decision 80/257/ECSC',
+          ['31980D0257', '31980S0257', '31980B0257'],
+          ['31980D0257', '31980S0257', '31980B0257'],
+          '31980D0257',
+        ],
+        [
+          'Decision 73/287/ECSC',
+          ['31973S0287', '31973B0287'],
+          ['31973D0287', '31973S0287', '31973B0287'],
+          '31973S0287',
+        ],
+      ])(
+        'serves %j, CELLAR holding %j, from its first held candidate with no notice',
+        async (citation, held, sent, celex) => {
+          holdsEach(...held);
+          const result = await callTool({ identifier: citation });
+          const structured = result.structuredContent as Record<string, unknown>;
+
+          expect(structured).toMatchObject({ found: true, celex_number: celex });
+          expect(structured).not.toHaveProperty('notice');
+          expect(sentQueries()).toEqual([expect.stringContaining(celexMatch(...sent))]);
+          expect(contentText(result)).not.toContain('type B');
+        },
+      );
+
+      it('names every CELEX tried on both surfaces of a miss, then checks the first one convention away', async () => {
+        holdsEach();
+        const result = await callTool({ identifier: 'Decision 2017/9999/EU' });
+        const notice = String((result.structuredContent as { notice?: string }).notice);
+        const queries = sentQueries();
+
+        expect(result.structuredContent).toMatchObject({ found: false });
+        expect(notice).toBe(
+          'No CELLAR work matches CELEX 32017D9999 or 32017B9999 (parsed from "Decision 2017/9999/EU"). A CELEX reads {sector}{year}{type}{number} (e.g. 32016R0679); an OJ citation resolves when it names its act type and year (e.g. "Regulation (EU) 2016/679"). To find the act by title words or a partial CELEX, use eurlex_search_documents with keyword.',
+        );
+        expect(contentText(result)).toContain('CELEX 32017D9999 or 32017B9999');
+        expect(queries).toHaveLength(2);
+        expect(queries[0]).toContain(celexMatch('32017D9999', '32017B9999'));
+        expect(queries[1]).toContain('"32017D9999(01)"^^xsd:string');
+        expect(queries[1]).not.toContain('32017B9999');
+      });
+
+      /**
+       * A type-B work's rows vary: CELLAR can hold its CELEX under a copy beside the
+       * canonical work, and either may lack a type, date, or English title. Every row of
+       * the CELEX is kept, so the canonical work is served whatever order CELLAR sends.
+       */
+      it('serves the canonical work of a type-B CELEX held by several, a sparse copy first', async () => {
+        const canonical = `${CELLAR}0b3a8493-a4f0-11e7-837e-01aa75ed71a1`;
+        mockQuery.mockImplementation(async (q: string) =>
+          q.includes('"32017B1615"^^xsd:string')
+            ? [
+                {
+                  celexNumber: { type: 'literal', value: '32017B1615' },
+                  work: { type: 'uri', value: `${CELLAR}ffffffff-0000-0000-0000-000000000000` },
+                },
+                {
+                  celexNumber: { type: 'literal', value: '32017B1615' },
+                  work: { type: 'uri', value: canonical },
+                  canonicalAlias: {
+                    type: 'uri',
+                    value: 'http://publications.europa.eu/resource/celex/32017B1615',
+                  },
+                },
+              ]
+            : [],
+        );
+        const result = await callTool({ identifier: 'Decision (EU, Euratom) 2017/1615' });
+
+        expect(result.structuredContent).toEqual({
+          found: true,
+          work_uri: canonical,
+          celex_number: '32017B1615',
+          notice: filedUnderB('32017D1615', '32017B1615'),
+        });
+        expect(sentQueries()).toHaveLength(1);
+      });
     });
   });
 

@@ -6,9 +6,11 @@
  * @module tests/services/act-citation.test
  */
 
+import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode, McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   actAmendmentsQuery,
   actCitationQuery,
@@ -20,6 +22,7 @@ import {
   readDateAmendments,
   readUnmergedAmendments,
 } from '@/services/cellar-sparql/act-citation.js';
+import { CellarSparqlService } from '@/services/cellar-sparql/cellar-sparql-service.js';
 import { encodedComment } from '../fixtures/cellar-consolidations.js';
 import { bestCpuMs, CPU_TIMED_TEST_TIMEOUT_MS } from '../helpers/cpu-time.js';
 
@@ -796,6 +799,121 @@ describe('unmerged amending acts on a current consolidated text (#217)', () => {
         bugCtx,
       ),
     ).rejects.toThrow(TypeError);
+  });
+
+  /**
+   * Through the actual service at the default 55 s budget, posting to a stubbed
+   * CELLAR: the check ends at its own 10 s deadline, every attempt and backoff
+   * together, so a CELLAR that does not answer it holds the document no longer.
+   */
+  describe('fetchUnmergedAmendments’s own deadline', () => {
+    const START = new Date('2026-12-05T12:00:00Z').getTime();
+    const AMENDED = [row('32026R1743', { eifDate: '2026-08-16', effectCode: 'EV' })];
+
+    /** How CELLAR answers each request: rows or a gateway status after `afterMs`, or never. */
+    type Answer = 'stall' | { rowsAfterMs: number } | { gatewayAfterMs: number };
+
+    function stubCellar(plan: readonly Answer[]) {
+      const fetchMock = vi.fn(
+        (_url: string, init: { signal: AbortSignal }) =>
+          new Promise((resolve, reject) => {
+            init.signal.addEventListener('abort', () => reject(init.signal.reason), {
+              once: true,
+            });
+            const answer = plan[fetchMock.mock.calls.length - 1] ?? 'stall';
+            if (answer === 'stall') return;
+            const [response, afterMs] =
+              'rowsAfterMs' in answer
+                ? [
+                    new Response(
+                      JSON.stringify({ head: { vars: [] }, results: { bindings: AMENDED } }),
+                    ),
+                    answer.rowsAfterMs,
+                  ]
+                : [new Response('', { status: 502 }), answer.gatewayAfterMs];
+            setTimeout(() => resolve(response), afterMs);
+          }),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+      return fetchMock;
+    }
+
+    /** `pending`'s outcome, readable while the faked clock is still being advanced. */
+    function track(pending: Promise<unknown>) {
+      const outcome: { settled: boolean; value?: unknown } = { settled: false };
+      pending.then(
+        (value) => Object.assign(outcome, { settled: true, value }),
+        (error: unknown) => Object.assign(outcome, { settled: true, error }),
+      );
+      return outcome;
+    }
+
+    const check = () =>
+      fetchUnmergedAmendments(
+        new CellarSparqlService({} as AppConfig, {} as StorageService, {
+          cellarSparqlEndpoint: 'http://cellar.test/sparql',
+          eurLexContentBaseUrl: 'http://content.test',
+          sparqlQueryTimeoutMs: 55_000,
+          maxSparqlResults: 100,
+        }),
+        ACT,
+        '2025-04-14',
+        '2026-12-05',
+        createMockContext(),
+      );
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      vi.setSystemTime(START);
+      // Pins the retry ladder's jitter: backoffs of 1.5 s, 3 s, and 6 s.
+      vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    });
+
+    it.each([
+      ['sends no response', ['stall'], 1],
+      ['fails every attempt slowly', [{ gatewayAfterMs: 6_000 }, { gatewayAfterMs: 6_000 }], 2],
+    ] as const)(
+      'reports the check unchecked at 10 s when CELLAR %s',
+      async (_label, plan, requests) => {
+        const fetchMock = stubCellar(plan);
+        const outcome = track(check());
+
+        await vi.advanceTimersByTimeAsync(9_999);
+        expect(outcome.settled).toBe(false);
+
+        await vi.advanceTimersByTimeAsync(1);
+        expect(outcome).toEqual({ settled: true, value: { kind: 'unchecked' } });
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(fetchMock).toHaveBeenCalledTimes(requests);
+      },
+    );
+
+    it.each([
+      ['answered just inside its deadline', [{ rowsAfterMs: 9_999 }], 9_999],
+      [
+        'answered by a retry inside its deadline',
+        [{ gatewayAfterMs: 6_000 }, { rowsAfterMs: 2_000 }],
+        9_500,
+      ],
+    ] as const)('reads the amending acts %s', async (_label, plan, settlesAtMs) => {
+      stubCellar(plan);
+      const outcome = track(check());
+
+      await vi.advanceTimersByTimeAsync(settlesAtMs);
+
+      expect(outcome).toEqual({
+        settled: true,
+        value: {
+          kind: 'checked',
+          amendments: [{ celex: '32026R1743', date: '2026-08-16', status: 'in_force' }],
+        },
+      });
+    });
   });
 });
 

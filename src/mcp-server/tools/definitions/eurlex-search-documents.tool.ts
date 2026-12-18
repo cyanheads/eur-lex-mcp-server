@@ -35,6 +35,7 @@ import {
 import { isSafeSparqlIri, isValidCalendarDate } from '@/services/cellar-sparql/eli-resolution.js';
 import {
   type CelexSector,
+  isUnaccentedText,
   keywordMatchPattern,
   keywordTitlePhrase,
 } from '@/services/cellar-sparql/keyword-match.js';
@@ -327,7 +328,7 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
       .string()
       .optional()
       .describe(
-        'Keyword matched against English document titles via the full-text index (multi-word input is treated as a phrase), and against CELEX numbers. A keyword that is a whole CELEX (e.g. 32016R0679) matches that document, its numbered siblings (…(01) to …(20) and non-corrigendum …R(01) to …R(20) parts, which return as is_corrigendum: false), and for case law its _INF, _RES, _SUM, and _EXT records; works typed CORRIGENDUM (typically …R(01) to …R(20), plus any work recorded as correcting it) join when include_corrigenda is set. A partial CELEX that opens with the sector and year (02016R0679), the year and type letters (2016R0679), or type letters followed by the number (R0679, J0131) matches every CELEX that holds it at that position, consolidated versions included; an OJ C fragment of a year, a slash, and at least four characters of the number (2024/01469, C/2024/0146) matches every CELEX holding it; one with a shorter number (2017/111) or opening with letters not followed by a digit (R(01), ROU_2024) tests every CELEX and can take tens of seconds; a bare year (2016) or a fragment opening mid-year or mid-number (016R0679, 0679, 0679R) matches titles only. A keyword with no digit, or with a character no CELEX holds (a space, a period), matches titles only. A keyword with no letter or digit is rejected.',
+        'Keyword matched against English document titles via the full-text index (multi-word input is treated as a phrase), and against CELEX numbers. Title matching ignores case. A keyword with accented Latin letters also matches the titles spelling it without accents — marks dropped, ß as ss, æ as ae, œ as oe, ø as o or oe, ł as l, đ as d, ħ as h, and ä, ö, ü, å also as ae, oe, ue, aa ("Møller" also finds Moller and Moeller) — unless it is one word of three letters or fewer, or its spellings together pass 2,048 bytes or would take the search past the 8,192 bytes CELLAR accepts in one request; an unaccented keyword matches only unaccented titles, so give a name its accents ("Société", not "Societe"). A keyword that is a whole CELEX (e.g. 32016R0679) matches that document, its numbered siblings (…(01) to …(20) and non-corrigendum …R(01) to …R(20) parts, which return as is_corrigendum: false), and for case law its _INF, _RES, _SUM, and _EXT records; works typed CORRIGENDUM (typically …R(01) to …R(20), plus any work recorded as correcting it) join when include_corrigenda is set. A partial CELEX that opens with the sector and year (02016R0679), the year and type letters (2016R0679), or type letters followed by the number (R0679, J0131) matches every CELEX that holds it at that position, consolidated versions included; an OJ C fragment of a year, a slash, and at least four characters of the number (2024/01469, C/2024/0146) matches every CELEX holding it; one with a shorter number (2017/111) or opening with letters not followed by a digit (R(01), ROU_2024) tests every CELEX and can take tens of seconds; a bare year (2016) or a fragment opening mid-year or mid-number (016R0679, 0679, 0679R) matches titles only. A keyword with no digit, or with a character no CELEX holds (a space, a period), matches titles only. A keyword with no letter or digit is rejected.',
       ),
     document_type: enumInput(
       DOCUMENT_TYPES,
@@ -412,7 +413,7 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
       .string()
       .optional()
       .describe(
-        'Author name (e.g. "European Parliament", "Council", "European Commission", "Supremo Tribunal de Justiça"), matched as a phrase against English authority labels or national-court names — the labels eurlex_get_document reports in author_institution(s), member states and MEPs included.',
+        'Author name (e.g. "European Parliament", "Council", "European Commission", "Supremo Tribunal de Justiça"), matched as a phrase against English authority labels or national-court names — the labels eurlex_get_document reports in author_institution(s), member states and MEPs included. Case is ignored, but accents must match the label as written ("Justiça", not "Justica").',
       ),
     in_force: z
       .boolean()
@@ -838,9 +839,6 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
     // One sentinel row past the page, cut to CELLAR's sort window.
     const paging = `LIMIT ${windowedLimit(input.offset, pageLimit)} OFFSET ${input.offset}`;
 
-    // The keyword's CELLAR lookups run only once the input has passed validation.
-    const keywordClause = keywordInput ? await keywordMatchPattern(svc, keywordInput, ctx) : '';
-
     /**
      * Page-first form for a search with any date bound — the form #98 gave
      * eurlex_get_cases, for the same reason (#105). The flat query groups and
@@ -865,7 +863,7 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
      * costs about as much as the whole query, and a keyword-only search ran faster
      * flat than paged first.
      */
-    const sparql =
+    const searchSparql = (keywordClause: string) =>
       dateFrom || dateTo
         ? `
 ${projection('?pageDate')} WHERE {
@@ -898,6 +896,15 @@ ${projection('?date')} WHERE {
   ${inForceClause}
   ${filters.join('\n  ')}
 } GROUP BY ?celexNumber ORDER BY DESC(?docDate) ?celexNumber ${paging}`;
+
+    /**
+     * The keyword's CELLAR lookups run only once the input has passed validation. Its
+     * title arm drops the unaccented spellings when they would take this search past
+     * CELLAR's request limit (#240).
+     */
+    const sparql = searchSparql(
+      keywordInput ? await keywordMatchPattern(svc, keywordInput, ctx, searchSparql) : '',
+    );
 
     const queryEcho = {
       ...(keywordInput ? { keyword: keywordInput } : {}),
@@ -966,7 +973,18 @@ ${projection('?date')} WHERE {
         eurovocConcept && (input.document_type === 'JUDG' || input.document_type === 'OPIN_AG')
           ? CASE_LAW_EUROVOC_GUIDANCE
           : `Broaden the search by ${OR_LIST.format(steps)}.`;
-      ctx.enrich.notice(`No documents matched the search criteria (${filterSummary}). ${guidance}`);
+      // An unaccented keyword or author never folds up to an accented title or label (#240).
+      const unaccented = [
+        ...(keywordInput && isUnaccentedText(keywordInput) ? ['keyword'] : []),
+        ...(authorInput && isUnaccentedText(authorInput) ? ['author_institution'] : []),
+      ];
+      const accents =
+        unaccented.length > 0
+          ? ` An unaccented ${OR_LIST.format(unaccented)} misses names spelled with accents: retry with the accented spelling if there is one (Société, not Societe).`
+          : '';
+      ctx.enrich.notice(
+        `No documents matched the search criteria (${filterSummary}). ${guidance}${accents}`,
+      );
     }
 
     const { hasMore, atWindowEnd } = readWindowedPage(bindings.length, input.offset, pageLimit);

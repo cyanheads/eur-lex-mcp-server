@@ -58,6 +58,11 @@ export function isBareWorkLevelEli(eli: string): boolean {
 /**
  * Escape a value for interpolation into a SPARQL short string literal (`"…"`).
  *
+ * Six characters are escaped: backslash, double quote, LF, CR, and tab as their
+ * `\\`, `\"`, `\n`, `\r`, and `\t` escapes, and U+0000 as its `\u0000` escape.
+ * Every other character, other controls included, passes through as given: CELLAR
+ * accepts and keeps each one raw inside a literal.
+ *
  * The passes are order-dependent: the backslash pass must run first, because every
  * later pass introduces a backslash of its own. Escaping a newline before the
  * backslash pass would double it, turning the escape back into a literal backslash
@@ -65,17 +70,20 @@ export function isBareWorkLevelEli(eli: string): boolean {
  *
  * A short literal cannot span lines, so an unescaped newline makes the whole query
  * unparseable and Virtuoso's raw compiler error surfaces in place of the tool's own
- * not-found (#53). Virtuoso happens to accept a raw CR or tab in this position, but
- * both are escaped anyway — the SPARQL grammar excludes them, and correctness here
- * should not rest on one endpoint's leniency.
+ * not-found (#53). Virtuoso also ends a literal at a raw U+0000, which the grammar
+ * admits, and its `\u0000` escape keeps the NUL in the value, so the query answers
+ * for the value the caller sent (#235). Virtuoso happens to accept a raw CR or tab
+ * in this position, but both are escaped anyway — the SPARQL grammar excludes them,
+ * and correctness here should not rest on one endpoint's leniency.
  */
 export function escapeSparqlLiteral(value: string): string {
   return value
-    .replace(/\\/g, '\\\\')
-    .replace(/"/g, '\\"')
-    .replace(/\n/g, '\\n')
-    .replace(/\r/g, '\\r')
-    .replace(/\t/g, '\\t');
+    .replaceAll('\\', '\\\\')
+    .replaceAll('"', '\\"')
+    .replaceAll('\n', '\\n')
+    .replaceAll('\r', '\\r')
+    .replaceAll('\t', '\\t')
+    .replaceAll('\u0000', '\\u0000');
 }
 
 /**
@@ -151,7 +159,11 @@ export function normalizeWorkUri(value: string): string {
 /**
  * The CELEX a `…/resource/celex/{CELEX}` alias URI names, uppercased, or undefined
  * for any other URI. CELLAR records the alias as `owl:sameAs` the work rather than
- * as a work of its own, so a caller passing one as a work URI means that CELEX.
+ * as a work of its own, so a caller passing one as a work URI means that CELEX. The
+ * value is read, not checked: a `do_not_index` copy's alias (`…_1`), a second work's
+ * (`…_EXT`), and some summaries' (`…_SUM`) name a CELEX no work carries, though CELLAR
+ * holds CELEX numbers ending in each of those suffixes too; the work_uri paths resolve
+ * such an alias through the owning-work query (`work-owner.ts`) once its CELEX misses.
  */
 export function celexOfAliasUri(uri: string): string | undefined {
   const normalized = normalizeWorkUri(uri);
@@ -241,16 +253,16 @@ export function normalizeEli(value: string): string {
  * backtracks through a single digit run at most, so cost stays linear in the input
  * length.
  */
-const HYPHEN = '[-\\u2010-\\u2015\\u2212]';
+export const DASH_CLASS = '[-\\u2010-\\u2015\\u2212]';
 const PREFIXED_CASE_NUMBER = new RegExp(
-  `^(?:case\\s+)?([CTF])${HYPHEN}(\\d+)/(\\d{2,4})(?!\\d)`,
+  `^(?:case\\s+)?([CTF])${DASH_CLASS}(\\d+)/(\\d{2,4})(?!\\d)`,
   'i',
 );
 const PREFIXLESS_CASE_NUMBER = new RegExp(
-  `^(?:case\\s+)?(\\d+)(?:/|${HYPHEN})(\\d{2,4})(?!\\d)`,
+  `^(?:case\\s+)?(\\d+)(?:/|${DASH_CLASS})(\\d{2,4})(?!\\d)`,
   'i',
 );
-const ANOTHER_CASE_NUMBER = new RegExp(`\\d(?:/|${HYPHEN})\\d`);
+const ANOTHER_CASE_NUMBER = new RegExp(`\\d(?:/|${DASH_CLASS})\\d`);
 
 /** Unprefixed Court of Justice case numbers were issued from 1953 until the General Court opened in 1989. */
 const PREFIXLESS_FIRST_YEAR = 1953;

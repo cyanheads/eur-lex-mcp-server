@@ -80,7 +80,7 @@ vi.mock('@/services/eurlex-content/eurlex-content-service.js', async (importOrig
   getEurLexContentService: () => ({ fetchContent: mockFetchContent }),
 }));
 
-/** The queries a metadata read of a legislative CELEX sends (#109, #173, #180, #188). */
+/** The queries a metadata read of a legislative CELEX sends (#109, #173, #180, #188, #242). */
 const METADATA_ROLES = roles(
   'resolution',
   'consolidation',
@@ -91,6 +91,7 @@ const METADATA_ROLES = roles(
   'eurovoc',
   'procedures',
   'date_amendments',
+  'corrigenda',
 );
 
 /** Build a metadata binding for a document. */
@@ -3249,8 +3250,11 @@ describe('eurlex_get_document', () => {
      * dimension (#33), a work_uri deref (#34), and a consolidation lookup (#109), so a
      * single blanket return can't exercise them independently.
      */
-    /** What marks the miss path's probe for a resource of a CDM work class (#158, #228). */
-    const WORK_PROBE = 'subClassOf>* cdm:work';
+    /**
+     * What marks the miss path's probe for a resource of a CDM work class (#158, #228):
+     * its `?type` test, which the owner lookup's work-alias arm (#233) words as `?workType`.
+     */
+    const WORK_PROBE = '?type <http://www.w3.org/2000/01/rdf-schema#subClassOf>* cdm:work';
     const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
     /** The probe's row for a URI CELLAR holds and types as a CDM work. */
     const WORK_PROBE_ROW = {
@@ -3270,9 +3274,15 @@ describe('eurlex_get_document', () => {
       legalBasis?: SparqlRows;
       eurovoc?: SparqlRows;
       consolidation?: SparqlRows;
+      /** The work a CELEX resolves to, where it is not `…/cellar/{CELEX}`. */
+      celexWorks?: Record<string, string>;
     }) => {
       mockSparqlQuery.mockImplementation((query: string) => {
-        if (isResolutionQuery(query)) return Promise.resolve(resolutionRows(query));
+        if (isResolutionQuery(query)) {
+          return Promise.resolve(
+            resolutionRows(query, (celex) => routes.celexWorks?.[celex] ?? `${CELLAR}${celex}`),
+          );
+        }
         // The citation query (#173) reads the ELI and the OJ pages' manifestations,
         // so it is told apart by its dates-of-effect aggregate before those routes.
         if (query.includes('AS ?datesOfEffect)')) return Promise.resolve(routes.citation ?? []);
@@ -3565,6 +3575,7 @@ describe('eurlex_get_document', () => {
           owner: [ownerRow(kind, '32016R0679')],
           workExists: [row('p', 'http://publications.europa.eu/ontology/cdm#expression_title')],
           core: [makeMetaBinding({ celex: '32016R0679', title: 'GDPR' })],
+          celexWorks: { '32016R0679': GDPR_WORK },
         });
 
         const result = await runToolContract(eurlex_get_document, {
@@ -3665,7 +3676,15 @@ describe('eurlex_get_document', () => {
      * served work's metadata.
      */
     const missPath = (uri: string, resource: MissPathResource, core: SparqlRows = []) => {
-      routeSparql({ workUriDeref: [], core });
+      const { owner: resourceOwner } = resource;
+      routeSparql({
+        workUriDeref: [],
+        core,
+        // Each CELEX of the owning work resolves to that work.
+        celexWorks: resourceOwner
+          ? Object.fromEntries(resourceOwner.celexes.map((celex) => [celex, resourceOwner.work]))
+          : {},
+      });
       const routed = mockSparqlQuery.getMockImplementation() as (q: string) => Promise<SparqlRows>;
       mockSparqlQuery.mockImplementation((query: string) => {
         if (query.includes('BIND("expression" AS ?kind)')) {
@@ -4313,6 +4332,7 @@ describe('eurlex_get_document', () => {
           'eurovoc',
           'procedures',
           'date_amendments',
+          'corrigenda',
         ),
       );
       expect(queries.join('\n')).not.toMatch(/STR\(\?\w+\)\s*=/);
@@ -4889,8 +4909,9 @@ describe('eurlex_get_document', () => {
         content_mode: 'metadata_only',
       });
       expect(result.isError).toBeFalsy();
+      // A consolidated text is corrected by no corrigendum, so none is read (#242).
       expect(queryRoles(mockSparqlQuery.mock.calls.map((c) => c[0] as string))).toEqual(
-        METADATA_ROLES,
+        METADATA_ROLES.filter((role) => role !== 'corrigenda'),
       );
     });
 
@@ -5476,6 +5497,7 @@ describe('eurlex_get_document', () => {
           'eurovoc',
           'procedures',
           'date_amendments',
+          'corrigenda',
         ),
       );
       expect(sent().find(isDateAmendmentsQuery)).toContain(
@@ -6895,7 +6917,7 @@ describe('eurlex_get_document', () => {
       expect(schema.properties.language).toStrictEqual({
         default: 'EN',
         description:
-          'One of the 24 supported two-letter EUR-Lex language codes (e.g. EN, FR, DE), accepted case-insensitively and normalized to uppercase. Defaults to EN, and falls back to EN if the requested language is unavailable.',
+          'One of the 24 supported two-letter EUR-Lex language codes (e.g. EN, FR, DE), accepted case-insensitively and normalized to uppercase. Defaults to EN, and falls back to EN if the requested language is unavailable. When no language tried has a body in the requested format, available_languages lists the languages the work is held in.',
         type: 'string',
         pattern:
           '^(?:[Ee][Nn]|[Ff][Rr]|[Dd][Ee]|[Ee][Ss]|[Ii][Tt]|[Pp][Ll]|[Pp][Tt]|[Nn][Ll]|[Cc][Ss]|[Dd][Aa]|[Ee][Ll]|[Ee][Tt]|[Ff][Ii]|[Hh][Uu]|[Ll][Tt]|[Ll][Vv]|[Mm][Tt]|[Rr][Oo]|[Ss][Kk]|[Ss][Ll]|[Ss][Vv]|[Bb][Gg]|[Hh][Rr]|[Gg][Aa])$',
@@ -7738,7 +7760,8 @@ describe('eurlex_get_document states each piece of notice guidance once in conte
       expect(body).toContain('**Journal pages:** 04321');
       expect(body).toContain('**Journal publication date:** 2026-05-04');
       expect(body).toContain('**Notification date:** 2026-05-12');
-      expect(body).toContain('*No html body exists for this work in the requested language.*');
+      // The closing line goes on to name the languages the measure is held in (#241).
+      expect(body).toContain('*No html body exists for this work in the requested language.');
     });
 
     it('states the retrieval guidance once, in the trailer', async () => {

@@ -3,7 +3,8 @@
  * fragment takes (full-text prefix terms, substring scan, or titles only), parity of
  * the index route with the substring scan over live CELEX values, and the guarantee
  * that nothing a caller types reaches the `bif:contains` expression outside a
- * `[0-9A-Z]` run.
+ * `[0-9A-Z]` run. Also the caller-text readings the searches share (#240): NFC, the
+ * title arm's unaccented spellings, the empty-page accent test, and the dash fold.
  * @module tests/services/keyword-match.test
  */
 
@@ -17,8 +18,15 @@ import {
   CELEX_TYPE_CODES,
   type CelexFragmentRoute,
   celexFragmentRoute,
+  dashFolded,
+  isUnaccentedText,
   keywordMatchPattern,
+  keywordTitleExpression,
+  keywordTitlePhrase,
+  labelText,
+  readNfc,
 } from '@/services/cellar-sparql/keyword-match.js';
+import { bestCpuMs } from '../helpers/cpu-time.js';
 
 type Sector = keyof typeof CELEX_TYPE_CODES;
 const SECTORS: Sector[] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'C', 'E'];
@@ -1206,4 +1214,450 @@ describe('single-digit type-letter fragment head lookups skip the 20 s stall cut
     expect(attempts).toBe(2);
     expect(pattern).toContain('"32016R0679"^^xsd:string');
   });
+});
+
+/** The English-title arm of a keyword with no CELEX arm, on full-text expression `expression`. */
+function titleArm(expression: string): string {
+  return `{
+    ?kwExpr cdm:expression_title ?kwTitle .
+    ?kwTitle bif:contains "${expression}" .
+    ?kwExpr cdm:expression_uses_language <http://publications.europa.eu/resource/authority/language/ENG> .
+    ?kwExpr cdm:expression_belongs_to_work ?work .
+  }`;
+}
+
+/** A service whose lookups no title-only keyword may reach. */
+function noLookups() {
+  return { query: vi.fn() };
+}
+
+describe('title keywords v0.21.2 matched, sent as they were (#240)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ['an ASCII phrase', 'data protection', "'data protection'"],
+    ['an unaccented name', 'Osterreichische Post', "'Osterreichische Post'"],
+    ['punctuation, read as word breaks', 'C-131/12 Google Spain', "'C 131 12 Google Spain'"],
+    ['Greek, its tonos kept', 'προστασία δεδομένων', "'προστασία δεδομένων'"],
+    ['Cyrillic, its breve kept', 'Европейски съюз й', "'Европейски съюз й'"],
+    ['a Latin letter NFD keeps whole outside the fold', 'Yıldız', "'Yıldız'"],
+  ])('keeps the one phrase of %s', async (_label, keyword, expression) => {
+    const svc = noLookups();
+
+    expect(await keywordMatchPattern(svc, keyword, createMockContext())).toBe(titleArm(expression));
+    expect(svc.query).not.toHaveBeenCalled();
+  });
+
+  it('keeps the phrase and the exact CELEX arm of a whole CELEX', async () => {
+    stubCellar(() => ['32016R0679']);
+
+    const pattern = await keywordMatchPattern(cellarService(), '32016R0679', createMockContext());
+
+    expect(pattern).toBe(`${titleArm("'32016R0679'")} UNION {
+    { VALUES ?kwCelex { "32016R0679"^^xsd:string }
+      ?work cdm:resource_legal_id_celex ?kwCelex . }
+    UNION
+    { ?kwBase cdm:resource_legal_id_celex "32016R0679"^^xsd:string .
+      ?work cdm:resource_legal_corrects_resource_legal ?kwBase . }
+  }`);
+  });
+
+  it('keeps the phrase and the prefix-term arm of a partial CELEX', async () => {
+    stubCellar(() => []);
+
+    const pattern = await keywordMatchPattern(cellarService(), '2016R0679', createMockContext());
+
+    expect(pattern).toBe(
+      partialPattern(
+        '2016R0679',
+        SECTORS.map((sector) => `${sector}2016R0679`),
+      ),
+    );
+  });
+
+  it.each([
+    ['an accented name', 'Supremo Tribunal de Justiça', 'Supremo Tribunal de Justiça'],
+    ['a case number', 'T-320/01', 'T 320 01'],
+    ['an em dash', 'Bucharest — Ilfov', 'Bucharest Ilfov'],
+    ['Greek between spaces', '  Ελλάδα  ', 'Ελλάδα'],
+    [
+      'a letter followed by forty marks no letter composes with',
+      `x${'\u0301'.repeat(40)} y`,
+      'x y',
+    ],
+  ])('reduces %s, already in NFC, to the phrase it always did', (_label, text, phrase) => {
+    expect(keywordTitlePhrase(text)).toBe(phrase);
+  });
+});
+
+/**
+ * A `bif:contains` expression of quoted phrases of letters and digits in single-space
+ * words, joined by OR: the phrase grammar the lexical-safety gate admits.
+ */
+const PHRASE_EXPRESSION =
+  /^'[\p{L}\p{N}]+(?: [\p{L}\p{N}]+)*'(?: OR '[\p{L}\p{N}]+(?: [\p{L}\p{N}]+)*')*$/u;
+
+describe('the unaccented spellings of an accented title keyword (#240)', () => {
+  it('reads a decomposed keyword as the precomposed one', async () => {
+    const decomposed = 'Socie\u0301te\u0301 Ge\u0301ne\u0301rale';
+
+    expect(keywordTitlePhrase(decomposed)).toBe('Société Générale');
+    expect(readNfc(decomposed)).toBe('Société Générale');
+    expect(await keywordMatchPattern(noLookups(), decomposed, createMockContext())).toBe(
+      await keywordMatchPattern(noLookups(), 'Société Générale', createMockContext()),
+    );
+  });
+
+  /**
+   * Letters NFC writes longer than typed: Devanagari qa and Bengali rra (a base and a
+   * nukta), a Hebrew presentation form (yod with hiriq), and a CJK compatibility
+   * ideograph whose unified form lies outside the Basic Multilingual Plane. v0.21.2
+   * sent them as typed.
+   */
+  it.each([
+    ['Devanagari qa', '\u0958', '\u0915\u093C'],
+    ['Bengali rra', '\u09DC', '\u09A1\u09BC'],
+    ['Hebrew yod with hiriq', '\uFB1D', '\u05D9\u05B4'],
+    ['CJK compatibility ideograph FA6C', '\uFA6C', '\u{242EE}'],
+  ])('keeps %s as typed, which NFC writes longer', (_label, letter, nfcForm) => {
+    const bytes = (s: string) => new TextEncoder().encode(s).length;
+    expect(letter.normalize('NFC')).toBe(nfcForm);
+    expect(bytes(nfcForm)).toBeGreaterThan(bytes(letter));
+
+    const keyword = letter.repeat(300);
+    expect(readNfc(keyword)).toBe(keyword);
+    expect(keywordTitlePhrase(keyword)).toBe(keyword);
+  });
+
+  it('matches Société Générale under its typed and unaccented spellings in one title arm', async () => {
+    const svc = noLookups();
+
+    expect(await keywordMatchPattern(svc, 'Société Générale', createMockContext())).toBe(
+      titleArm("'Société Générale' OR 'Societe Generale'"),
+    );
+    expect(svc.query).not.toHaveBeenCalled();
+  });
+
+  /** Each letter NFD leaves whole, in a word, with that word written bare. */
+  it.each([
+    ['ß', 'Straße', 'Strasse'],
+    ['ẞ', 'STRAẞE', 'STRASSE'],
+    ['æ', 'Mærsk', 'Maersk'],
+    ['Æ', 'Æble', 'Aeble'],
+    ['œ', 'cœur', 'coeur'],
+    ['Œ', 'Œuvre', 'Oeuvre'],
+    ['ł', 'Białystok', 'Bialystok'],
+    ['Ł', 'Łask', 'Lask'],
+    ['đ', 'Međimurje', 'Medimurje'],
+    ['Đ', 'Đakovo', 'Dakovo'],
+    ['ħ', 'Xagħra', 'Xaghra'],
+    ['Ħ', 'Ħamrun', 'Hamrun'],
+  ])('writes %s bare: %s also matches %s', (_letter, word, bare) => {
+    expect(keywordTitleExpression(word)).toBe(`'${word}' OR '${bare}'`);
+  });
+
+  /** Each letter with a transliteration, in a word, with that word stripped and transliterated. */
+  it.each([
+    ['ø', 'Møller', 'Moller', 'Moeller'],
+    ['Ø', 'Ørsted', 'Orsted', 'Oersted'],
+    ['ä', 'Gärtner', 'Gartner', 'Gaertner'],
+    ['Ä', 'Ärzte', 'Arzte', 'Aerzte'],
+    ['ö', 'Köln', 'Koln', 'Koeln'],
+    ['Ö', 'Österreich', 'Osterreich', 'Oesterreich'],
+    ['ü', 'Müller', 'Muller', 'Mueller'],
+    ['Ü', 'Überseering', 'Uberseering', 'Ueberseering'],
+    ['å', 'Skåne', 'Skane', 'Skaane'],
+    ['Å', 'Århus', 'Arhus', 'Aarhus'],
+  ])('writes %s two ways: %s also matches %s and %s', (_letter, word, bare, digraph) => {
+    expect(keywordTitleExpression(word)).toBe(`'${word}' OR '${bare}' OR '${digraph}'`);
+  });
+
+  it.each([
+    ['an acute', 'Générale', 'Generale'],
+    ['a cedilla', 'Justiça', 'Justica'],
+    ['a tilde', 'España', 'Espana'],
+    ['an ogonek', 'Związek', 'Zwiazek'],
+    ['a double acute', 'Győr', 'Gyor'],
+    ['a comma below', 'București', 'Bucuresti'],
+    ['a caron', 'Žilina', 'Zilina'],
+    ['a dot above', 'İzmir', 'Izmir'],
+    ['a macron over a letter NFD leaves whole', 'Hǣle', 'Haele'],
+    ['a dotless i, kept as typed, beside a cedilla', 'Kıyıcı Şahin', 'Kıyıcı Sahin'],
+  ])('drops %s: %s also matches %s', (_mark, word, bare) => {
+    expect(keywordTitleExpression(word)).toBe(`'${word}' OR '${bare}'`);
+  });
+
+  it('drops an acute from a letter it then writes two ways', () => {
+    expect(keywordTitleExpression('Sǿren')).toBe("'Sǿren' OR 'Soren' OR 'Soeren'");
+  });
+
+  it('folds the Latin words of a mixed-script phrase and keeps the others as typed', () => {
+    expect(keywordTitleExpression('Ελλάδα Société')).toBe("'Ελλάδα Société' OR 'Ελλάδα Societe'");
+    expect(keywordTitleExpression('Ελλάδα')).toBe("'Ελλάδα'");
+    expect(keywordTitleExpression('Йорданов Müller')).toBe(
+      "'Йорданов Müller' OR 'Йорданов Muller' OR 'Йорданов Mueller'",
+    );
+  });
+
+  /**
+   * A word of three letters or fewer folds into one of the commonest words of English
+   * titles (`thé` → `the`, `før` → `for`, `ånd` → `and`, `dès` → `des`), whose page
+   * query runs tens of seconds or past the time budget where the typed word took under one.
+   */
+  it.each([
+    ['one letter', 'à', "'à'"],
+    ['two letters', 'Øl', "'Øl'"],
+    ['two letters around punctuation', '«Öl»', "'Öl'"],
+    ['three letters', 'Öko', "'Öko'"],
+    ['three letters folding into "the"', 'thé', "'thé'"],
+    ['three letters folding into "for"', 'før', "'før'"],
+    ['three letters around punctuation', '«dès»', "'dès'"],
+  ])('sends one word of %s as typed', (_label, keyword, expression) => {
+    expect(keywordTitleExpression(keyword)).toBe(expression);
+  });
+
+  it.each([
+    ['one word of four letters', 'über', "'über' OR 'uber' OR 'ueber'"],
+    ['one word of four letters folding into "over"', 'över', "'över' OR 'over' OR 'oever'"],
+    ['a short word beside a longer one', 'thé vert', "'thé vert' OR 'the vert'"],
+    ['short words', 'à la', "'à la' OR 'a la'"],
+    ['two words of two letters', 'Øl Øl', "'Øl Øl' OR 'Ol Ol' OR 'Oel Oel'"],
+    ['a short word inside a phrase', 'vis à vis', "'vis à vis' OR 'vis a vis'"],
+  ])('folds %s', (_label, keyword, expression) => {
+    expect(keywordTitleExpression(keyword)).toBe(expression);
+  });
+
+  it('folds an expression of 2,048 bytes and sends the phrase alone for one of 2,049', () => {
+    const atLimit = `ß${'a'.repeat(1018)}`;
+    const pastLimit = `é${'a'.repeat(1019)}`;
+    const pastLimitFolded = `'${pastLimit}' OR 'e${'a'.repeat(1019)}'`;
+
+    expect(utf8Bytes(keywordTitleExpression(atLimit))).toBe(2048);
+    expect(keywordTitleExpression(atLimit)).toBe(`'${atLimit}' OR 'ss${'a'.repeat(1018)}'`);
+    expect(utf8Bytes(pastLimitFolded)).toBe(2049);
+    expect(keywordTitleExpression(pastLimit)).toBe(`'${pastLimit}'`);
+  });
+
+  /**
+   * Accented letters beside every character that can end a literal or a phrase early,
+   * or open a full-text operator, in seeded random mixtures: each expression stays
+   * within the phrase grammar.
+   */
+  it('builds every expression from phrases of letters, digits, and spaces', () => {
+    const pool = [
+      ...'éøßŒăйάÅ',
+      ...'Zq7 OR AND',
+      '"',
+      "'",
+      '\\',
+      ...'<>{}|^`*()-',
+      '\n',
+      '\r',
+      '\t',
+      '\x01',
+      '\u0301',
+      '\u0316',
+      '\u2014',
+    ];
+    let seed = 240;
+    const next = () => {
+      seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
+      return seed;
+    };
+    for (let sample = 0; sample < 500; sample++) {
+      const length = 1 + (next() % 24);
+      const keyword = Array.from({ length }, () => pool[next() % pool.length]).join('');
+      if (!keywordTitlePhrase(keyword)) continue;
+
+      expect(keywordTitleExpression(keyword), JSON.stringify(keyword)).toMatch(PHRASE_EXPRESSION);
+    }
+  });
+});
+
+describe('the folded title arm within CELLAR’s request limit (#240)', () => {
+  const FOLDED = titleArm("'Société Générale' OR 'Societe Generale'");
+  const TYPED = titleArm("'Société Générale'");
+  /** The PREFIX block the service prepends to a query that declares no `cdm:` (158 bytes). */
+  const PREFIX_BLOCK_BYTES = 158;
+
+  /**
+   * A builder of the query a pattern is sent in, padded so the query around the
+   * folded Société Générale arm is `bytes` raw UTF-8 bytes as CELLAR receives it: with
+   * its own `PREFIX cdm:` line when `declaresPrefixes`, else with the service's block.
+   */
+  function queryOf(bytes: number, declaresPrefixes: boolean): (pattern: string) => string {
+    const around = (pattern: string) =>
+      `${declaresPrefixes ? 'PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>\n' : ''}SELECT ?work WHERE {\n  ${pattern}\n}`;
+    const sent = utf8Bytes(around(FOLDED)) + (declaresPrefixes ? 0 : PREFIX_BLOCK_BYTES);
+    return (pattern) => `${around(pattern)}${' '.repeat(bytes - sent)}`;
+  }
+
+  it.each([
+    ['declaring its prefixes', true],
+    ['taking the service’s prefix block', false],
+  ])('folds when the request it goes into, %s, is 8,192 bytes', async (_label, declares) => {
+    const queryFor = queryOf(8192, declares);
+
+    const pattern = await keywordMatchPattern(
+      noLookups(),
+      'Société Générale',
+      createMockContext(),
+      queryFor,
+    );
+
+    expect(pattern).toBe(FOLDED);
+    expect(utf8Bytes(queryFor(FOLDED)) + (declares ? 0 : PREFIX_BLOCK_BYTES)).toBe(8192);
+  });
+
+  it.each([
+    ['declaring its prefixes', true],
+    ['taking the service’s prefix block', false],
+  ])(
+    'sends the typed phrase alone, the pattern v0.21.2 sent, when the folded request, %s, is 8,193 bytes',
+    async (_label, declares) => {
+      const pattern = await keywordMatchPattern(
+        noLookups(),
+        'Société Générale',
+        createMockContext(),
+        queryOf(8193, declares),
+      );
+
+      expect(pattern).toBe(TYPED);
+    },
+  );
+
+  it('sends the typed phrase alone when no request with the keyword fits, so the service refuses the one v0.21.2 sent', async () => {
+    const pattern = await keywordMatchPattern(
+      noLookups(),
+      'Société Générale',
+      createMockContext(),
+      queryOf(9000, true),
+    );
+
+    expect(pattern).toBe(TYPED);
+  });
+
+  it('keeps the pattern of a keyword with nothing to fold, whatever the size of its request', async () => {
+    const pattern = await keywordMatchPattern(
+      noLookups(),
+      'data protection',
+      createMockContext(),
+      queryOf(9000, true),
+    );
+
+    expect(pattern).toBe(titleArm("'data protection'"));
+  });
+});
+
+describe('the empty-page accent test (#240)', () => {
+  it.each([
+    ['an unaccented name', 'Osterreichische Post', true],
+    ['an English word', 'privacy', true],
+    ['an unaccented court name', 'Supremo Tribunal de Justica', true],
+    ['an accented name', 'Österreichische Post', false],
+    ['a decomposed accent', 'Socie\u0301te\u0301', false],
+    ['a whole CELEX', '32016R0679', false],
+    ['a lower-case case number', 'c-131/12', false],
+    ['a year', '2016', false],
+    ['digits and a space', '1234 5678', false],
+    ['nothing', '', false],
+  ])('reads %s as %s', (_label, text, unaccented) => {
+    expect(isUnaccentedText(text)).toBe(unaccented);
+  });
+});
+
+describe('the dash fold of eurlex_browse_subjects (#240)', () => {
+  it.each([
+    ['hyphen-minus', '-'],
+    ['hyphen U+2010', '\u2010'],
+    ['non-breaking hyphen U+2011', '\u2011'],
+    ['figure dash U+2012', '\u2012'],
+    ['en dash U+2013', '\u2013'],
+    ['em dash U+2014', '\u2014'],
+    ['horizontal bar U+2015', '\u2015'],
+    ['minus sign U+2212', '\u2212'],
+  ])('writes a %s as -', (_label, dash) => {
+    expect(dashFolded(`anti${dash}dumping`)).toBe('anti-dumping');
+  });
+
+  it.each([
+    ['no dash', 'privacy'],
+    ['a soft hyphen U+00AD', 'pri\u00advacy'],
+    ['a small hyphen-minus U+FE63', 'anti\ufe63dumping'],
+    ['a fullwidth hyphen-minus U+FF0D', 'anti\uff0ddumping'],
+  ])('finds no dash in a keyword with %s', (_label, keyword) => {
+    expect(dashFolded(keyword)).toBeUndefined();
+  });
+
+  it('reads a label with its dashes written - before lowercasing it, and plainly otherwise', () => {
+    expect(labelText('?label', true)).toBe(
+      'LCASE(REPLACE(STR(?label), "[\u2010-\u2015\u2212]", "-"))',
+    );
+    expect(labelText('?altValue', false)).toBe('LCASE(STR(?altValue))');
+  });
+});
+
+/**
+ * Every reading the free-text searches give caller text: the title phrase and its
+ * spellings, NFC with lowercasing, the dash fold, and the empty-page accent test.
+ */
+function readCallerText(text: string): void {
+  keywordTitleExpression(text);
+  readNfc(text).toLowerCase();
+  dashFolded(text);
+  isUnaccentedText(text);
+}
+
+/**
+ * Asserts `run` takes linear time over `shape`: thread CPU per call at every doubling
+ * from 5k to 320k characters, and the least growth across baseline pairs at 320k held
+ * under 256× over the 64× span. Each size is bounded on one call before it is timed
+ * over a batch, so a regression fails at the first size it passes: `maxCpuMs` at
+ * 320k, a share of it in proportion to size below that, and a sixteenth of it at
+ * least. The 5k baseline is timed again beside each size, per call over a batch.
+ */
+async function expectLinearDoubling(
+  shape: (n: number) => string,
+  run: (text: string) => void,
+  maxCpuMs: number,
+): Promise<void> {
+  const SIZES = [10_000, 20_000, 40_000, 80_000, 160_000, 320_000];
+  const LARGEST = 320_000;
+  const base = shape(5_000);
+  const perCall = async (text: string, batch: number) =>
+    (await bestCpuMs(() => {
+      for (let i = 0; i < batch; i++) run(text);
+    }, 3)) / batch;
+  const growth: number[] = [];
+  for (const size of SIZES) {
+    const text = shape(size);
+    const boundMs = maxCpuMs * Math.max(size / LARGEST, 1 / 16);
+    const oneCallMs = await perCall(text, 1);
+    expect(oneCallMs, `${size} characters: ${oneCallMs.toFixed(4)} ms CPU`).toBeLessThan(boundMs);
+    let least = Number.POSITIVE_INFINITY;
+    for (let pair = 0; pair < 3; pair++) {
+      const baseMs = await perCall(base, 64);
+      const sizeMs = await perCall(text, LARGEST / size);
+      least = Math.min(least, sizeMs / Math.max(baseMs, 0.0005));
+    }
+    growth.push(least);
+  }
+  expect(growth.at(-1), JSON.stringify(growth)).toBeLessThan(256);
+}
+
+describe('caller text is read in linear time (#240)', () => {
+  it.each<[string, (n: number) => string]>([
+    ['one long line ending in a break', (n) => `${'§1 x'.repeat(n / 4)}\ny`],
+    ['breaks throughout', (n) => '  \r\n'.repeat(n / 4)],
+    ['a long digit run', (n) => '7'.repeat(n)],
+    ['accented words', (n) => 'Møller Société Århus '.repeat(n / 21)],
+    ['one accented word', (n) => 'ø'.repeat(n)],
+    ['decomposed letters', (n) => 'e\u0301'.repeat(n / 2)],
+    ['mark sequence 1', (n) => `a${'\u0301\u0316'.repeat(n / 2)}`],
+    ['mark sequence 2', (n) => `a${'\u0301\u0316'.repeat(15)}\u0316`.repeat(n / 32)],
+    ['dashes', (n) => '\u2014-'.repeat(n / 2)],
+    ['Greek and Latin letters', (n) => 'ά é '.repeat(n / 4)],
+  ])('%s', async (_label, shape) => expectLinearDoubling(shape, readCallerText, 500), 0);
 });

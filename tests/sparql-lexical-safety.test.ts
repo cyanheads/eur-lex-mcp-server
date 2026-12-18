@@ -72,7 +72,7 @@ const { eurlex_comparative_analysis } = await import(
 const MARKER = 'zq7';
 
 /** Every character that can end a literal, an IRI, or a phrase early, or open a full-text operator. */
-const HOSTILE = 'Zq7"\'\\<>{}|^`*\nZq7\r\tZq7\x01Zq7';
+const HOSTILE = 'Zq7"\'\\<>{}|^`*\nZq7\r\tZq7\x01Zq7\x00Zq7';
 
 /**
  * The SPARQL 1.1 IRIREF exclusion set (grammar rule [139]), sampled across the
@@ -168,9 +168,16 @@ const BIF_EXPRESSION = new RegExp(`^${BIF_TERM}(?: OR ${BIF_TERM})*$`, 'u');
 const BIF_CONTAINS_BEFORE = /bif:contains\s*(?:\(\s*\?\w+\s*,\s*)?$/i;
 
 /**
+ * What may follow a backslash in a string literal: an ECHAR (grammar rule [160]) or
+ * a UCHAR, `\u` with four hex digits or `\U` with eight.
+ */
+const ESCAPE = /^(?:[tbnrf"'\\]|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8})/;
+
+/**
  * Lex the tokens that can carry a caller value — short string literals and IRIs —
  * and report each malformed one, each `bif:contains` expression outside the phrase
- * grammar, and each marker that sits outside every token. A `<` followed by `=` or
+ * grammar, and each marker that sits outside every token. A raw U+0000 makes a
+ * literal malformed: CELLAR ends the literal there (#235). A `<` followed by `=` or
  * whitespace is the comparison operator; any other `<` opens an IRI.
  */
 function sparqlLexicalIssues(query: string): string[] {
@@ -192,9 +199,11 @@ function sparqlLexicalIssues(query: string): string[] {
           issues.push(`raw line break inside a string literal at ${j}`);
           break;
         }
+        if (d === '\u0000') issues.push(`raw U+0000 inside a string literal at ${j}`);
         if (d === '\\') {
-          if (!/[tbnrf"'\\]/.test(query[j + 1] ?? '')) issues.push(`invalid escape at ${j}`);
-          j++;
+          const escaped = ESCAPE.exec(query.slice(j + 1, j + 10));
+          if (!escaped) issues.push(`invalid escape at ${j}`);
+          j += escaped ? escaped[0].length : 1;
         }
       }
       if (j >= query.length) issues.push(`unterminated string literal at ${i}`);
@@ -635,6 +644,8 @@ describe('sparqlLexicalIssues', () => {
       `SELECT ?w WHERE { ?w ?p ?t . FILTER(bif:contains(?t, "'zq7 data'")) }`,
     ],
     ['comparison operators', 'SELECT ?w WHERE { FILTER(?d <= "zq7" && ?a < ?b) }'],
+    ['a \\u escape in a literal (#235)', 'SELECT ?w WHERE { ?w ?p "Zq7\\u0000x" . }'],
+    ['a \\U escape in a literal (#235)', 'SELECT ?w WHERE { ?w ?p "Zq7\\U00000000x" . }'],
   ])('accepts %s', (_label, query) => {
     expect(sparqlLexicalIssues(query)).toEqual([]);
   });
@@ -644,6 +655,9 @@ describe('sparqlLexicalIssues', () => {
     ['an unterminated literal', 'SELECT ?w WHERE { ?w ?p "Zq7 . }'],
     ['a raw newline in a literal', 'SELECT ?w WHERE { ?w ?p "Zq7\nx" . }'],
     ['an invalid escape', 'SELECT ?w WHERE { ?w ?p "Zq7\\x" . }'],
+    ['a raw U+0000 in a literal (#235)', 'SELECT ?w WHERE { ?w ?p "Zq7\u0000x" . }'],
+    ['a \\u escape short of four hex digits', 'SELECT ?w WHERE { ?w ?p "Zq7\\u00x" . }'],
+    ['a \\U escape short of eight hex digits', 'SELECT ?w WHERE { ?w ?p "Zq7\\U0000000x" . }'],
     ['an IRI opening with a quote', 'SELECT ?w WHERE { ?w ?p <"zq7"> . }'],
     ['an apostrophe in a phrase', `SELECT ?w WHERE { ?t bif:contains "'zq7's'" . }`],
     [

@@ -95,8 +95,11 @@ function makeRelationBinding(opts: {
 /** The provisions follow-up: one ungrouped query per annotated type, keyed on a page's rows (#168). */
 const isProvisionsQuery = (q: string) => q.includes('SELECT DISTINCT ?relatedWork ?location WHERE');
 
-/** The case-law countries follow-up: one ungrouped query per page over sector-6 works (#220). */
-const isCountriesQuery = (q: string) => q.includes('cdm:case-law_originates_in_country');
+/** The case-law facts follow-up: one ungrouped query per page over sector-6 works (#220, #243). */
+const isFactsFollowUp = (q: string) => q.includes('cdm:case-law_originates_in_country');
+
+/** The facts a facts query reads: the `?fact` each of its arms binds, in arm order. */
+const factsRead = (q: string) => [...q.matchAll(/BIND\("(\w+)" AS \?fact\)/g)].map(([, f]) => f);
 
 /**
  * CELLAR answering a provisions follow-up: one `(relatedWork, location)` row per
@@ -113,22 +116,33 @@ function provisionRows(q: string, byWork: Record<string, string[]> = {}): Row[] 
 }
 
 /**
- * CELLAR answering a case-law countries follow-up: one `(work, country)` row per
- * recorded country code/URI, for the works its `VALUES` block keys alone (#220).
+ * CELLAR answering a case-law facts follow-up: one `(work, fact, code)` row per
+ * recorded value, for the works its `VALUES` block keys and the facts whose arm it
+ * sends (#220, #243). A country is a code or authority URI; a procedure type is its
+ * English label, returned only through the label join the arm makes.
  */
-function countryRows(q: string, byWork: Record<string, string[]> = {}): Row[] {
+function caseLawFactRows(
+  q: string,
+  recorded: { countries?: Record<string, string[]>; procedureTypes?: Record<string, string[]> },
+): Row[] {
   const values = /VALUES \?work \{ ([^}]*) \}/.exec(q)?.[1] ?? '';
-  return [...values.matchAll(/<([^>]+)>/g)].flatMap(([, work = '']) =>
-    (byWork[work] ?? []).map((code) => ({
+  const facts = factsRead(q);
+  const authority = 'http://publications.europa.eu/resource/authority/';
+  return [...values.matchAll(/<([^>]+)>/g)].flatMap(([, work = '']) => [
+    ...(facts.includes('countries') ? (recorded.countries?.[work] ?? []) : []).map((code) => ({
       work: { type: 'uri', value: work },
-      country: {
-        type: 'uri',
-        value: code.includes('://')
-          ? code
-          : `http://publications.europa.eu/resource/authority/country/${code}`,
-      },
+      fact: { type: 'literal', value: 'countries' },
+      code: { type: 'uri', value: code.includes('://') ? code : `${authority}country/${code}` },
     })),
-  );
+    ...(facts.includes('procedure_types') ? (recorded.procedureTypes?.[work] ?? []) : []).map(
+      (label, i) => ({
+        work: { type: 'uri', value: work },
+        fact: { type: 'literal', value: 'procedure_types' },
+        code: { type: 'uri', value: `${authority}fd_100/P${i}` },
+        ...(q.includes('skos:prefLabel') ? { label: { type: 'literal', value: label } } : {}),
+      }),
+    ),
+  ]);
 }
 
 /**
@@ -155,19 +169,48 @@ function routeQuery(handlers: {
   nationalTransposition?: Row[];
   adopts?: Row[];
   adoptedBy?: Row[];
+  declaresVoid?: Row[];
+  declaredVoidBy?: Row[];
+  declaresInvalid?: Row[];
+  declaredInvalidBy?: Row[];
+  confirms?: Row[];
+  confirmedBy?: Row[];
+  corrects?: Row[];
+  correctedBy?: Row[];
   /** Recorded designators by related work URI, served to the provisions follow-up. */
   provisions?: Record<string, string[]>;
-  /** Recorded country codes or authority URIs by related work URI, served to the countries follow-up (#220). */
+  /** Recorded country codes or authority URIs by related work URI, served to the facts follow-up (#220). */
   countries?: Record<string, string[]>;
+  /** Recorded procedure-type English labels by related work URI, served to the facts follow-up (#243). */
+  procedureTypes?: Record<string, string[]>;
 }) {
   return async (q: string): Promise<Row[]> => {
     // Tolerate any unrecognized call shape (e.g. a stray no-arg call from the
     // test harness's async cleanup) — an unmatched query yields no rows.
     if (typeof q !== 'string') return [];
     if (isProvisionsQuery(q)) return provisionRows(q, handlers.provisions);
-    if (isCountriesQuery(q)) return countryRows(q, handlers.countries);
+    if (isFactsFollowUp(q)) return caseLawFactRows(q, handlers);
     if (isResolutionQuery(q)) return resolveRowsFor(q, handlers.resolve);
     if (q.includes('SELECT ?sourceCelex WHERE')) return handlers.sourceCelex ?? [];
+    // The case-law outcome pairs (#237) and the corrigendum pair (#242), each one
+    // predicate read from either end.
+    for (const [predicate, outgoing, incoming] of [
+      ['cdm:case-law_declares_void_resource_legal', 'declaresVoid', 'declaredVoidBy'],
+      [
+        'cdm:case-law_declares_void_by_preliminary_ruling_resource_legal',
+        'declaresInvalid',
+        'declaredInvalidBy',
+      ],
+      ['cdm:case-law_confirms_resource_legal', 'confirms', 'confirmedBy'],
+      ['cdm:resource_legal_corrects_resource_legal', 'corrects', 'correctedBy'],
+    ] as const) {
+      if (q.includes(predicate)) {
+        return (
+          (q.includes(`?relatedWork ${predicate} <`) ? handlers[incoming] : handlers[outgoing]) ??
+          []
+        );
+      }
+    }
     if (q.includes('cdm:resource_legal_adopts_resource_legal')) {
       return q.includes('?relatedWork cdm:resource_legal_adopts_resource_legal <')
         ? (handlers.adoptedBy ?? [])
@@ -241,7 +284,7 @@ const pageQueries = () =>
         !isResolutionQuery(q) &&
         !q.includes('SELECT ?sourceCelex WHERE') &&
         !isProvisionsQuery(q) &&
-        !isCountriesQuery(q) &&
+        !isFactsFollowUp(q) &&
         !isSummaryQuery(q),
     );
 
@@ -3750,6 +3793,338 @@ describe('eurlex_get_relations', () => {
   // --- #148: works adopted under an act, and the rulings interpreting it ---
   // --- #167: the proposal an act adopts, and the act that adopted a work ---
 
+  /**
+   * The rulings that annul an act or set a ruling aside, declare an act invalid on a
+   * preliminary reference, or dismiss an action or appeal against a work, and the
+   * other end of each (#237): one predicate per pair, outgoing from the ruling, every
+   * row carrying the provisions its edge's location axioms record.
+   */
+  describe('declares_void, declares_invalid, confirms, and their incoming sides (#237)', () => {
+    const DECLARES_VOID = 'cdm:case-law_declares_void_resource_legal';
+    const DECLARES_INVALID = 'cdm:case-law_declares_void_by_preliminary_ruling_resource_legal';
+    const CONFIRMS = 'cdm:case-law_confirms_resource_legal';
+    const OWL = 'http://www.w3.org/2002/07/owl#';
+    const INTEL_GC = `${CELLAR}728bb8b5-f20e-11e3-831f-01aa75ed71a1`;
+    const INTEL_APPEAL = `${CELLAR}4db11f96-93b0-11e7-b92d-01aa75ed71a1`;
+    const INTEL_SECOND_APPEAL = `${CELLAR}4d06f251-91df-11ef-a130-01aa75ed71a1`;
+    const DATA_RETENTION = `${CELLAR}data-retention-32006L0024`;
+    const DIGITAL_RIGHTS = `${CELLAR}digital-rights-62012CJ0293`;
+    const DECISION_2024_1224 = `${CELLAR}decision-32024D1224`;
+    const T_383_24 = `${CELLAR}judgment-62024TJ0383`;
+
+    it.each([
+      {
+        type: 'declared_void_by',
+        handler: 'declaredVoidBy',
+        predicate: DECLARES_VOID,
+        direction: 'incoming',
+        sourceWork: DECISION_2024_1224,
+        sourceCelex: '32024D1224',
+        relatedWork: T_383_24,
+        relatedCelex: '62024TJ0383',
+        provisions: ['A01', 'A02P1'],
+      },
+      {
+        type: 'declares_void',
+        handler: 'declaresVoid',
+        predicate: DECLARES_VOID,
+        direction: 'outgoing',
+        sourceWork: INTEL_APPEAL,
+        sourceCelex: '62014CJ0413',
+        relatedWork: INTEL_GC,
+        relatedCelex: '62009TJ0286',
+        provisions: [],
+      },
+      {
+        type: 'declared_invalid_by',
+        handler: 'declaredInvalidBy',
+        predicate: DECLARES_INVALID,
+        direction: 'incoming',
+        sourceWork: DATA_RETENTION,
+        sourceCelex: '32006L0024',
+        relatedWork: DIGITAL_RIGHTS,
+        relatedCelex: '62012CJ0293',
+        provisions: ['A20P1T2'],
+      },
+      {
+        type: 'declares_invalid',
+        handler: 'declaresInvalid',
+        predicate: DECLARES_INVALID,
+        direction: 'outgoing',
+        sourceWork: DIGITAL_RIGHTS,
+        sourceCelex: '62012CJ0293',
+        relatedWork: DATA_RETENTION,
+        relatedCelex: '32006L0024',
+        provisions: ['A20P1T2'],
+      },
+      {
+        type: 'confirmed_by',
+        handler: 'confirmedBy',
+        predicate: CONFIRMS,
+        direction: 'incoming',
+        sourceWork: INTEL_GC,
+        sourceCelex: '62009TJ0286',
+        relatedWork: INTEL_SECOND_APPEAL,
+        relatedCelex: '62022CJ0240',
+        provisions: [],
+      },
+      {
+        type: 'confirms',
+        handler: 'confirms',
+        predicate: CONFIRMS,
+        direction: 'outgoing',
+        sourceWork: INTEL_SECOND_APPEAL,
+        sourceCelex: '62022CJ0240',
+        relatedWork: INTEL_GC,
+        relatedCelex: '62009TJ0286',
+        provisions: ['A06P4'],
+      },
+    ] as const)(
+      '$type on $sourceCelex follows $predicate $direction and lists $relatedCelex with its provisions on both surfaces',
+      async ({
+        type,
+        handler,
+        predicate,
+        direction,
+        sourceWork,
+        sourceCelex,
+        relatedWork,
+        relatedCelex,
+        provisions,
+      }) => {
+        mockQuery.mockImplementation(
+          routeQuery({
+            resolve: [makeResolveBinding(sourceWork)],
+            [handler]: [datedRow({ relatedWork, direction, relatedCelex, date: '2024-06-12' })],
+            provisions: { [relatedWork]: [...provisions] },
+          }),
+        );
+
+        const result = await runToolContract(eurlex_get_relations, {
+          celex_number: sourceCelex,
+          relation_types: [type],
+        });
+
+        expect(result.isError).toBeFalsy();
+        const structured = eurlex_get_relations.output.parse(result.structuredContent);
+        expect(structured.relations).toEqual([
+          {
+            relation_type: type,
+            direction,
+            related_work_uri: relatedWork,
+            related_celex_number: relatedCelex,
+            related_date: '2024-06-12',
+            ...(provisions.length > 0 ? { provisions: [...provisions] } : {}),
+          },
+        ]);
+        expect(structured.empty_relation_types).toEqual([]);
+
+        const [sparql, ...rest] = pageQueries();
+        expect(rest).toEqual([]);
+        const incomingEdge = `?relatedWork ${predicate} <${sourceWork}>`;
+        const outgoingEdge = `<${sourceWork}> ${predicate} ?relatedWork`;
+        expect(sparql).toContain(direction === 'incoming' ? incomingEdge : outgoingEdge);
+        expect(sparql).not.toContain(direction === 'incoming' ? outgoingEdge : incomingEdge);
+        expect(sparql).toContain(`BIND("${direction}" AS ?direction)`);
+        // The type is annotated: one provisions follow-up reads its edge's location axioms.
+        const followUps = mockQuery.mock.calls.map((c) => c[0] as string).filter(isProvisionsQuery);
+        expect(followUps).toHaveLength(1);
+        expect(followUps[0]).toContain(`<${OWL}annotatedProperty> ${predicate}`);
+        const [source, target] =
+          direction === 'incoming'
+            ? ['?relatedWork', `<${sourceWork}>`]
+            : [`<${sourceWork}>`, '?relatedWork'];
+        expect(followUps[0]).toContain(
+          `<${OWL}annotatedSource> ${source} ; <${OWL}annotatedProperty> ${predicate} ; <${OWL}annotatedTarget> ${target}`,
+        );
+
+        const text = contentText(result);
+        expect(text).toContain(`### ${type} (${direction})`);
+        expect(text).toContain(`- ${relatedCelex} (${relatedWork}) · 2024-06-12`);
+        if (provisions.length > 0) {
+          expect(text).toContain(`  - provisions: ${provisions.join(', ')}`);
+        } else {
+          expect(text).not.toContain('provisions:');
+        }
+      },
+    );
+
+    it('reads the outgoing three without resolving a work_uri source, and the incoming three with it', async () => {
+      mockQuery.mockImplementation(
+        routeQuery({ sourceCelex: [makeSourceCelexBinding('62014CJ0413')] }),
+      );
+      await runToolContract(eurlex_get_relations, {
+        work_uri: INTEL_APPEAL,
+        relation_types: ['declares_void', 'declares_invalid', 'confirms'],
+      });
+      const sent = () => mockQuery.mock.calls.map((c) => c[0] as string);
+      expect(sent().some((q) => q.includes('SELECT ?sourceCelex WHERE'))).toBe(false);
+      expect(pageQueries()).toHaveLength(3);
+
+      for (const type of ['declared_void_by', 'declared_invalid_by', 'confirmed_by']) {
+        mockQuery.mockReset();
+        mockQuery.mockImplementation(
+          routeQuery({ sourceCelex: [makeSourceCelexBinding('32006L0024')] }),
+        );
+        const result = await runToolContract(eurlex_get_relations, {
+          work_uri: DATA_RETENTION,
+          relation_types: [type],
+        });
+        expect(sent().filter((q) => q.includes('SELECT ?sourceCelex WHERE'))).toHaveLength(1);
+        expect(eurlex_get_relations.output.parse(result.structuredContent).celex_number).toBe(
+          '32006L0024',
+        );
+      }
+    });
+
+    it('lists a ruling set aside and confirmed under both incoming types, as CELLAR records the Intel judgment', async () => {
+      mockQuery.mockImplementation(
+        routeQuery({
+          resolve: [makeResolveBinding(INTEL_GC)],
+          declaredVoidBy: [
+            datedRow({
+              relatedWork: INTEL_APPEAL,
+              direction: 'incoming',
+              relatedCelex: '62014CJ0413',
+              date: '2017-09-06',
+            }),
+          ],
+          confirmedBy: [
+            datedRow({
+              relatedWork: INTEL_SECOND_APPEAL,
+              direction: 'incoming',
+              relatedCelex: '62022CJ0240',
+              date: '2024-10-24',
+            }),
+          ],
+        }),
+      );
+
+      const result = await runToolContract(eurlex_get_relations, { celex_number: '62009TJ0286' });
+
+      const structured = eurlex_get_relations.output.parse(result.structuredContent);
+      expect(
+        structured.relations.map((r) => `${r.relation_type}:${r.related_celex_number}`),
+      ).toEqual(['declared_void_by:62014CJ0413', 'confirmed_by:62022CJ0240']);
+      expect(structured.empty_relation_types).toEqual(
+        RELATION_TYPES.filter((type) => type !== 'declared_void_by' && type !== 'confirmed_by'),
+      );
+      const text = contentText(result);
+      expect(text).toContain('### declared_void_by (incoming)\n- 62014CJ0413');
+      expect(text).toContain('### confirmed_by (incoming)\n- 62022CJ0240');
+    });
+  });
+
+  /**
+   * The corrigenda of an act and the act a corrigendum corrects (#242): one predicate,
+   * outgoing from the corrigendum. Not annotated: 78 of its 29,722 axioms record a
+   * location, the corrigendum's own, so no provisions follow-up is read.
+   */
+  describe('corrects and corrected_by (#242)', () => {
+    const CORRECTS = 'cdm:resource_legal_corrects_resource_legal';
+    // The GDPR's corrigenda, read live on 2026-12-18.
+    const GDPR_R01 = `${CELLAR}c0c14e1e-b043-11e6-aab7-01aa75ed71a1`;
+    const GDPR_R02 = `${CELLAR}683d5816-5e52-11e8-ab9c-01aa75ed71a1`;
+    const GDPR_R03 = `${CELLAR}1b20ec09-7c8c-11eb-9ac9-01aa75ed71a1`;
+
+    it.each([
+      {
+        type: 'corrected_by',
+        handler: 'correctedBy',
+        direction: 'incoming',
+        sourceWork: GDPR_WORK_URI,
+        sourceCelex: '32016R0679',
+        related: [
+          { work: GDPR_R03, celex: '32016R0679R(03)', date: '2021-03-04' },
+          { work: GDPR_R02, celex: '32016R0679R(02)', date: '2018-05-23' },
+          { work: GDPR_R01, celex: '32016R0679R(01)', date: '2016-11-22' },
+        ],
+      },
+      {
+        type: 'corrects',
+        handler: 'corrects',
+        direction: 'outgoing',
+        sourceWork: GDPR_R01,
+        sourceCelex: '32016R0679R(01)',
+        related: [{ work: GDPR_WORK_URI, celex: '32016R0679', date: '2016-04-27' }],
+      },
+    ] as const)(
+      '$type on $sourceCelex follows the corrects edge $direction and lists the related works on both surfaces, with no provisions',
+      async ({ type, handler, direction, sourceWork, sourceCelex, related }) => {
+        mockQuery.mockImplementation(
+          routeQuery({
+            resolve: [makeResolveBinding(sourceWork)],
+            [handler]: related.map((r) =>
+              datedRow({ relatedWork: r.work, direction, relatedCelex: r.celex, date: r.date }),
+            ),
+            // A provisions follow-up, were one sent, would find these.
+            provisions: Object.fromEntries(related.map((r) => [r.work, ['RCART.1 VERS.ES']])),
+          }),
+        );
+
+        const result = await runToolContract(eurlex_get_relations, {
+          celex_number: sourceCelex,
+          relation_types: [type],
+        });
+
+        expect(result.isError).toBeFalsy();
+        const structured = eurlex_get_relations.output.parse(result.structuredContent);
+        expect(structured.relations).toEqual(
+          related.map((r) => ({
+            relation_type: type,
+            direction,
+            related_work_uri: r.work,
+            related_celex_number: r.celex,
+            related_date: r.date,
+          })),
+        );
+
+        const [sparql, ...rest] = pageQueries();
+        expect(rest).toEqual([]);
+        const incomingEdge = `?relatedWork ${CORRECTS} <${sourceWork}>`;
+        const outgoingEdge = `<${sourceWork}> ${CORRECTS} ?relatedWork`;
+        expect(sparql).toContain(direction === 'incoming' ? incomingEdge : outgoingEdge);
+        expect(sparql).not.toContain(direction === 'incoming' ? outgoingEdge : incomingEdge);
+        expect(mockQuery.mock.calls.map((c) => c[0] as string).filter(isProvisionsQuery)).toEqual(
+          [],
+        );
+
+        const text = contentText(result);
+        expect(text).toContain(`### ${type} (${direction})`);
+        for (const r of related) {
+          expect(readCommonMark(text)).toContain(`${r.celex} (${r.work}) · ${r.date}`);
+        }
+        expect(text).not.toContain('provisions:');
+      },
+    );
+
+    it('reads corrects without resolving a work_uri source, and corrected_by with it', async () => {
+      mockQuery.mockImplementation(
+        routeQuery({ sourceCelex: [makeSourceCelexBinding('32016R0679R(01)')] }),
+      );
+      await runToolContract(eurlex_get_relations, {
+        work_uri: GDPR_R01,
+        relation_types: ['corrects'],
+      });
+      const sent = () => mockQuery.mock.calls.map((c) => c[0] as string);
+      expect(sent().some((q) => q.includes('SELECT ?sourceCelex WHERE'))).toBe(false);
+      expect(pageQueries()).toHaveLength(1);
+
+      mockQuery.mockReset();
+      mockQuery.mockImplementation(
+        routeQuery({ sourceCelex: [makeSourceCelexBinding('32016R0679')] }),
+      );
+      const result = await runToolContract(eurlex_get_relations, {
+        work_uri: GDPR_WORK_URI,
+        relation_types: ['corrected_by'],
+      });
+      expect(sent().filter((q) => q.includes('SELECT ?sourceCelex WHERE'))).toHaveLength(1);
+      expect(eurlex_get_relations.output.parse(result.structuredContent).celex_number).toBe(
+        '32016R0679',
+      );
+    });
+  });
+
   describe('basis_for, interprets, interpreted_by, adopts, and adopted_by (#148, #167)', () => {
     const SCHREMS_WORK_URI = `${CELLAR}schrems-62014CJ0362`;
     const PROPOSAL_WORK_URI = `${CELLAR}7e878960-1254-4cff-951d-9c7b5a04bc0c`;
@@ -4000,7 +4375,7 @@ describe('eurlex_get_relations', () => {
       },
     );
 
-    it('traverses all fifteen types, adopts and adopted_by last, when relation_types is omitted, the same as listing them', async () => {
+    it('traverses all twenty-three types, the case-law outcome pairs and then the corrigendum pair last, when relation_types is omitted, the same as listing them', async () => {
       const ALL = [
         'cites',
         'amends',
@@ -4017,6 +4392,14 @@ describe('eurlex_get_relations', () => {
         'national_transposition',
         'adopts',
         'adopted_by',
+        'declares_void',
+        'declared_void_by',
+        'declares_invalid',
+        'declared_invalid_by',
+        'confirms',
+        'confirmed_by',
+        'corrects',
+        'corrected_by',
       ];
       const cellar = routeQuery({
         resolve: [makeResolveBinding(GDPR_WORK_URI)],
@@ -4067,11 +4450,15 @@ describe('eurlex_get_relations', () => {
       expect(structured.empty_relation_types).not.toContain('adopts');
 
       // One query per type: the shared predicates each run once in either direction.
-      expect(queries).toHaveLength(15);
+      expect(queries).toHaveLength(23);
       for (const predicate of [
         'cdm:resource_legal_based_on_resource_legal',
         'cdm:case-law_interpretes_resource_legal',
         ADOPTS,
+        'cdm:case-law_declares_void_resource_legal',
+        'cdm:case-law_declares_void_by_preliminary_ruling_resource_legal',
+        'cdm:case-law_confirms_resource_legal',
+        'cdm:resource_legal_corrects_resource_legal',
       ]) {
         for (const edge of [
           `<${GDPR_WORK_URI}> ${predicate} ?relatedWork`,
@@ -4661,6 +5048,7 @@ describe('eurlex_get_relations', () => {
         'notification_date',
         'related_title',
         'countries',
+        'procedure_types',
         'referring_court',
         'case_reference',
         'provisions',
@@ -4698,7 +5086,7 @@ describe('eurlex_get_relations', () => {
 
       const structured = eurlex_get_relations.output.parse(result.structuredContent);
       expect(structured.article).toBe('17');
-      expect(structured.requested_relation_types).toHaveLength(15);
+      expect(structured.requested_relation_types).toEqual([...RELATION_TYPES]);
       const notice = (result.structuredContent as { notice: string }).notice;
       expect(notice).toBe(
         'interpreted_by lists only the rulings with a recorded provision in Article 17; rulings CELLAR records no provision for are left out.',
@@ -7311,7 +7699,7 @@ describe('eurlex_get_relations CELLAR failures', () => {
   });
 });
 
-// --- #220: sector-6 case-law enrichment (countries, referring_court, case_reference) ---
+// --- #220, #243: sector-6 case-law enrichment (countries, procedure_types, referring_court, case_reference) ---
 
 describe('eurlex_get_relations case-law row enrichment (#220)', () => {
   beforeEach(() => {
@@ -7319,8 +7707,8 @@ describe('eurlex_get_relations case-law row enrichment (#220)', () => {
     mockMaxResults = 100;
   });
 
-  const countriesQueries = () =>
-    mockQuery.mock.calls.map((c) => c[0] as string).filter(isCountriesQuery);
+  const factsFollowUps = () =>
+    mockQuery.mock.calls.map((c) => c[0] as string).filter(isFactsFollowUp);
 
   it('characterizes pre-change non-sector-6 behavior: zero countries queries and no case-law fields', async () => {
     mockQuery.mockImplementation(
@@ -7358,14 +7746,84 @@ describe('eurlex_get_relations case-law row enrichment (#220)', () => {
     });
 
     expect(result.isError).toBeFalsy();
-    expect(countriesQueries()).toHaveLength(0);
+    expect(factsFollowUps()).toHaveLength(0);
     const structured = eurlex_get_relations.output.parse(result.structuredContent);
     expect(structured.relations).toHaveLength(2);
     for (const row of structured.relations) {
       expect(row).not.toHaveProperty('countries');
+      expect(row).not.toHaveProperty('procedure_types');
       expect(row).not.toHaveProperty('referring_court');
       expect(row).not.toHaveProperty('case_reference');
     }
+  });
+
+  it('reads the countries and procedure_types of sector-6 rows in one follow-up of those two arms and one label join, on both surfaces (#243)', async () => {
+    const ruling = `${CELLAR}62024CJ0312`;
+    const appeal = `${CELLAR}62023CJ0001`;
+    const act = `${CELLAR}32024R1689`;
+    mockQuery.mockImplementation(
+      routeQuery({
+        resolve: [makeResolveBinding(GDPR_WORK_URI)],
+        interpretedBy: [
+          datedRow({
+            relatedWork: ruling,
+            direction: 'incoming',
+            relatedCelex: '62024CJ0312',
+            date: '2025-12-04',
+          }),
+          datedRow({
+            relatedWork: appeal,
+            direction: 'incoming',
+            relatedCelex: '62023CJ0001',
+            date: '2024-01-11',
+          }),
+        ],
+        cites: [
+          datedRow({
+            relatedWork: act,
+            direction: 'incoming',
+            relatedCelex: '32024R1689',
+            date: '2024-06-13',
+          }),
+        ],
+        countries: { [ruling]: ['BGR'], [act]: ['LUX'] },
+        procedureTypes: {
+          [ruling]: ['Reference for a preliminary ruling'],
+          [appeal]: ['Appeal - unfounded', 'Action for annulment'],
+          [act]: ['Action for annulment'],
+        },
+      }),
+    );
+
+    const result = await runToolContract(eurlex_get_relations, {
+      celex_number: '32016R0679',
+      relation_types: ['interpreted_by', 'cites'],
+    });
+
+    expect(result.isError).toBeFalsy();
+    const [followUp = '', ...more] = factsFollowUps();
+    expect(more).toEqual([]);
+    expect(factsRead(followUp)).toEqual(['countries', 'procedure_types']);
+    expect(followUp.match(/skos:prefLabel/g)).toHaveLength(1);
+    expect(followUp).toContain(`VALUES ?work { <${ruling}> <${appeal}> }`);
+
+    const rows = eurlex_get_relations.output.parse(result.structuredContent).relations;
+    const byCelex = (celex: string) => rows.find((r) => r.related_celex_number === celex);
+    expect(byCelex('62024CJ0312')).toMatchObject({
+      countries: ['BGR'],
+      procedure_types: ['Reference for a preliminary ruling'],
+    });
+    // An appeal lists the action appealed, sorted; with no country recorded, none is shown.
+    expect(byCelex('62023CJ0001')).toMatchObject({
+      procedure_types: ['Action for annulment', 'Appeal - unfounded'],
+    });
+    expect(byCelex('62023CJ0001')).not.toHaveProperty('countries');
+    expect(byCelex('32024R1689')).not.toHaveProperty('procedure_types');
+
+    const read = readCommonMark(contentText(result));
+    expect(read).toContain('procedure types: Reference for a preliminary ruling');
+    expect(read).toContain('procedure types: Action for annulment; Appeal - unfounded');
+    expect(read.match(/procedure types:/g)).toHaveLength(2);
   });
 
   const POLISH_TITLE =
@@ -7451,7 +7909,7 @@ describe('eurlex_get_relations case-law row enrichment (#220)', () => {
 
     expect(result.isError).toBeFalsy();
     // Exactly one batched countries query, containing the four distinct sector-6 URIs only.
-    const cQueries = countriesQueries();
+    const cQueries = factsFollowUps();
     expect(cQueries).toHaveLength(1);
     const keyed = [...(cQueries[0] ?? '').matchAll(/<([^>]+)>/g)].map(([, uri]) => uri);
     expect(keyed).toEqual([polishWork, directWork, sparseWork, legalBasisCaseWork]);
@@ -7515,7 +7973,7 @@ describe('eurlex_get_relations case-law row enrichment (#220)', () => {
     expect(parsedMd).toContain('countries: BEL');
   });
 
-  it('degrades gracefully on CELLAR countries failure: keeps rows and parsed title fields, omits countries, and composes notice cleanly with provisions and pagination notices', async () => {
+  it('degrades gracefully on CELLAR facts failure: keeps rows and parsed title fields, omits countries and procedure_types, and composes notice cleanly with provisions and pagination notices', async () => {
     const polishWork = `${CELLAR}62021CJ0521`;
     const sentinelWork = `${CELLAR}62020CJ0001`;
     const route = routeQuery({
@@ -7535,9 +7993,11 @@ describe('eurlex_get_relations case-law row enrichment (#220)', () => {
           date: '2020-01-01',
         }),
       ],
+      countries: { [polishWork]: ['POL'] },
+      procedureTypes: { [polishWork]: ['Reference for a preliminary ruling'] },
     });
     mockQuery.mockImplementation(async (q: string) => {
-      if (isCountriesQuery(q)) {
+      if (isFactsFollowUp(q)) {
         throw serviceUnavailable('CELLAR SPARQL query timed out on Virtuoso', {
           reason: 'sparql_timeout',
           retryable: true,
@@ -7569,18 +8029,52 @@ describe('eurlex_get_relations case-law row enrichment (#220)', () => {
       case_reference: 'Case C-521/21.',
     });
     expect(structured.relations[0]).not.toHaveProperty('countries');
-    // Countries query must be keyed only on the kept page row, never the sentinel row.
-    expect(countriesQueries()[0]).toContain(polishWork);
-    expect(countriesQueries()[0]).not.toContain(sentinelWork);
+    expect(structured.relations[0]).not.toHaveProperty('procedure_types');
+    // The facts query must be keyed only on the kept page row, never the sentinel row.
+    expect(factsFollowUps()[0]).toContain(polishWork);
+    expect(factsFollowUps()[0]).not.toContain(sentinelWork);
 
     const notice = (result.structuredContent as { notice?: string }).notice ?? '';
     expect(notice).toContain('CELLAR did not return the provisions of interpreted_by');
-    expect(notice).toContain('CELLAR did not return the originating countries of case-law rows');
+    expect(notice).toContain(
+      'CELLAR did not return the countries and procedure_types of case-law rows; those rows are listed without them.',
+    );
     expect(notice).toContain('offset=1');
     expect(contentText(result)).toContain(notice);
   });
 
-  it('rethrows caller abort, RequestCancelled McpError, and non-McpError failures from countries follow-up', async () => {
+  it('serves the same page with both facts once the follow-up answers', async () => {
+    const ruling = `${CELLAR}62024CJ0312`;
+    const route = routeQuery({
+      resolve: [makeResolveBinding(GDPR_WORK_URI)],
+      interpretedBy: [
+        datedRow({
+          relatedWork: ruling,
+          direction: 'incoming',
+          relatedCelex: '62024CJ0312',
+          date: '2025-12-04',
+        }),
+      ],
+      countries: { [ruling]: ['BGR'] },
+      procedureTypes: { [ruling]: ['Reference for a preliminary ruling'] },
+    });
+    mockQuery.mockImplementation(route);
+
+    const result = await runToolContract(eurlex_get_relations, {
+      celex_number: '32016R0679',
+      relation_types: ['interpreted_by'],
+    });
+
+    const structured = eurlex_get_relations.output.parse(result.structuredContent);
+    expect(structured.relations[0]).toMatchObject({
+      countries: ['BGR'],
+      procedure_types: ['Reference for a preliminary ruling'],
+    });
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    expect(contentText(result)).not.toContain('procedure_types of case-law rows');
+  });
+
+  it('rethrows caller abort, RequestCancelled McpError, and non-McpError failures from the facts follow-up', async () => {
     const route = routeQuery({
       resolve: [makeResolveBinding(GDPR_WORK_URI)],
       cites: [
@@ -7597,10 +8091,10 @@ describe('eurlex_get_relations case-law row enrichment (#220)', () => {
       relation_types: ['cites'],
     });
 
-    // 1. Caller AbortSignal aborted during countries follow-up.
+    // 1. Caller AbortSignal aborted during the facts follow-up.
     const controller = new AbortController();
     mockQuery.mockImplementation(async (q: string) => {
-      if (!isCountriesQuery(q)) return route(q);
+      if (!isFactsFollowUp(q)) return route(q);
       controller.abort();
       throw serviceUnavailable('CELLAR SPARQL request aborted', { reason: 'sparql_timeout' });
     });
@@ -7613,7 +8107,7 @@ describe('eurlex_get_relations case-law row enrichment (#220)', () => {
 
     // 2. McpError with JsonRpcErrorCode.RequestCancelled even if signal wasn't flipped locally.
     mockQuery.mockImplementation(async (q: string) => {
-      if (isCountriesQuery(q)) {
+      if (isFactsFollowUp(q)) {
         throw new McpError(JsonRpcErrorCode.RequestCancelled, 'Request cancelled by caller');
       }
       return route(q);
@@ -7627,7 +8121,7 @@ describe('eurlex_get_relations case-law row enrichment (#220)', () => {
 
     // 3. Non-McpError programmer failure.
     mockQuery.mockImplementation(async (q: string) => {
-      if (isCountriesQuery(q)) throw new TypeError('unexpected binding shape');
+      if (isFactsFollowUp(q)) throw new TypeError('unexpected binding shape');
       return route(q);
     });
     await expect(
@@ -7638,9 +8132,10 @@ describe('eurlex_get_relations case-law row enrichment (#220)', () => {
     ).rejects.toThrow('unexpected binding shape');
   });
 
-  it('escapes hostile Markdown in countries, referring_court, and case_reference in format() and passes format parity lint', () => {
+  it('escapes hostile Markdown in countries, procedure_types, referring_court, and case_reference in format() and passes format parity lint', () => {
     const hostileCourt = 'Sąd *Rejonowy* _Poznań_ [1](http://e.test) \\ `x`';
     const hostileRef = 'Case *C-521/21*_[1].';
+    const hostileProcedure = 'Appeal - *unfounded* [x](http://e.test) `y`';
     const rendered = (
       eurlex_get_relations.format!({
         celex_number: '62019CJ0791',
@@ -7654,6 +8149,7 @@ describe('eurlex_get_relations case-law row enrichment (#220)', () => {
             related_date: '2026-03-24',
             related_title: POLISH_TITLE,
             countries: ['POL', 'EFTA_SUC'],
+            procedure_types: ['Action for annulment', hostileProcedure],
             referring_court: hostileCourt,
             case_reference: hostileRef,
           },
@@ -7668,6 +8164,7 @@ describe('eurlex_get_relations case-law row enrichment (#220)', () => {
 
     const read = readCommonMark(rendered);
     expect(read).toContain('countries: POL, EFTA_SUC');
+    expect(read).toContain(`procedure types: Action for annulment; ${hostileProcedure}`);
     expect(read).toContain(`referring court: ${hostileCourt}`);
     expect(read).toContain(`case reference: ${hostileRef}`);
 

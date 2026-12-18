@@ -841,7 +841,8 @@ describe('eurlex_browse_subjects', () => {
       const notice = (result.structuredContent as { notice?: string }).notice ?? '';
       expect(notice).toContain(`"${keyword.slice(0, 100)}…"`);
       expect(notice).not.toContain(keyword.slice(0, 101));
-      expect(notice.length).toBeLessThan(300);
+      // 300, plus the accent sentence an unaccented keyword earns (#240).
+      expect(notice.length).toBeLessThan(440);
       expect(contentText(result)).toContain(`> ${notice}`);
     });
   });
@@ -1841,7 +1842,7 @@ describe('eurlex_browse_subjects blank and padded keyword (#223)', () => {
 
     const notice = (result.structuredContent as { notice: string }).notice;
     expect(notice).toBe(
-      'No EuroVoc concepts matched "privacy" in language "en". Try a broader or simpler term.',
+      'No EuroVoc concepts matched "privacy" in language "en". Try a broader or simpler term. An unaccented keyword misses labels spelled with accents: retry with the accented spelling if there is one (vie privée, not vie privee).',
     );
     expect(contentText(result)).toContain(`> ${notice}`);
   });
