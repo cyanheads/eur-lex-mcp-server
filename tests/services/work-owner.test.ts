@@ -65,7 +65,7 @@ describe('workOwnerQuery', () => {
       `{ ?aliased ${SAME_AS} <${alias}> . ?aliased cdm:manifestation_manifests_expression ?expression . ?expression cdm:expression_belongs_to_work ?work . BIND("manifestation alias" AS ?kind) }`,
     );
     // Never as a subject: an alias holds no triples of its own.
-    expect(query).not.toMatch(new RegExp(`<${alias.replace(/[.]/g, '\\.')}> ${SAME_AS}`));
+    expect(query).not.toContain(`<${alias}> ${SAME_AS}`);
   });
 
   it('counts every CELEX outside the arms and returns two works at most, lowest first', () => {
