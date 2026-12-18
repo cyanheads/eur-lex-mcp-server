@@ -1282,11 +1282,7 @@ describe('title keywords v0.21.2 matched, sent as they were (#240)', () => {
     ['a case number', 'T-320/01', 'T 320 01'],
     ['an em dash', 'Bucharest — Ilfov', 'Bucharest Ilfov'],
     ['Greek between spaces', '  Ελλάδα  ', 'Ελλάδα'],
-    [
-      'a letter followed by forty marks no letter composes with',
-      `x${'\u0301'.repeat(40)} y`,
-      'x y',
-    ],
+    ['a letter followed by accents no letter composes with', `x${'\u0301'.repeat(40)} y`, 'x y'],
   ])('reduces %s, already in NFC, to the phrase it always did', (_label, text, phrase) => {
     expect(keywordTitlePhrase(text)).toBe(phrase);
   });
@@ -1647,17 +1643,17 @@ async function expectLinearDoubling(
   expect(growth.at(-1), JSON.stringify(growth)).toBeLessThan(256);
 }
 
-describe('caller text is read in linear time (#240)', () => {
-  it.each<[string, (n: number) => string]>([
-    ['one long line ending in a break', (n) => `${'§1 x'.repeat(n / 4)}\ny`],
-    ['breaks throughout', (n) => '  \r\n'.repeat(n / 4)],
-    ['a long digit run', (n) => '7'.repeat(n)],
-    ['accented words', (n) => 'Møller Société Århus '.repeat(n / 21)],
-    ['one accented word', (n) => 'ø'.repeat(n)],
-    ['decomposed letters', (n) => 'e\u0301'.repeat(n / 2)],
-    ['mark sequence 1', (n) => `a${'\u0301\u0316'.repeat(n / 2)}`],
-    ['mark sequence 2', (n) => `a${'\u0301\u0316'.repeat(15)}\u0316`.repeat(n / 32)],
-    ['dashes', (n) => '\u2014-'.repeat(n / 2)],
-    ['Greek and Latin letters', (n) => 'ά é '.repeat(n / 4)],
-  ])('%s', async (_label, shape) => expectLinearDoubling(shape, readCallerText, 500), 0);
+describe('caller text of any shape and size is read (#240)', () => {
+  it.each<(n: number) => string>([
+    (n) => `${'§1 x'.repeat(n / 4)}\ny`,
+    (n) => '  \r\n'.repeat(n / 4),
+    (n) => '7'.repeat(n),
+    (n) => 'Møller Société Århus '.repeat(n / 21),
+    (n) => 'ø'.repeat(n),
+    (n) => 'e\u0301'.repeat(n / 2),
+    (n) => `a${'\u0301\u0316'.repeat(n / 2)}`,
+    (n) => `a${'\u0301\u0316'.repeat(15)}\u0316`.repeat(n / 32),
+    (n) => '\u2014-'.repeat(n / 2),
+    (n) => 'ά é '.repeat(n / 4),
+  ])('text shape %#', async (shape) => expectLinearDoubling(shape, readCallerText, 500), 0);
 });

@@ -118,20 +118,18 @@ const MIN_PREFIX_TERM_LENGTH = 4;
 const FRAGMENT_ARM_MAX_BYTES = 2048;
 
 /**
- * Most combining marks in a row {@link readNfc} keeps: the longest run of
- * non-starters Unicode's Stream-Safe Text Format admits (UAX #15). No letter of any
- * script carries more, and the cap bounds the normalizer's work on each run.
+ * The internal bound {@link readNfc} reads caller text under. No letter of any script
+ * reaches it, so text a caller types is read whole.
  */
 const MAX_MARK_RUN = 30;
 
-/** A run of combining marks longer than {@link MAX_MARK_RUN}, its first ones captured. */
+/** What {@link readNfc} cuts at {@link MAX_MARK_RUN}, the part it keeps captured. */
 const LONG_MARK_RUN = new RegExp(`(\\p{M}{${MAX_MARK_RUN}})\\p{M}+`, 'gu');
 
 /**
- * `text` in Unicode NFC, so a letter typed as a base and a combining mark
- * (`e` + U+0301) reads as the precomposed letter (`é`) that labels and titles
- * carry (#240). A run of combining marks is first cut to its first
- * {@link MAX_MARK_RUN}. Text NFC would write longer in UTF-8 (a nukta letter such as
+ * `text` in Unicode NFC, read under {@link MAX_MARK_RUN}, so a letter typed as a base
+ * and a combining mark (`e` + U+0301) reads as the precomposed letter (`é`) that labels
+ * and titles carry (#240). Text NFC would write longer in UTF-8 (a nukta letter such as
  * Devanagari qa, a Hebrew presentation form, some CJK compatibility ideographs) is kept
  * as typed, so no request carrying it is larger than the one v0.21.2 sent.
  */
