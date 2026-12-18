@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.21.3](changelog/0.21.x/0.21.3.md) — 2026-12-18
+
+Rulings carry their appeals and the rulings that set them aside or confirmed them, eurlex_get_relations adds annulment, invalidity, confirmation, and corrigendum links, eurlex_get_document lists corrigenda and the languages a missing text exists in, accented keywords also match unaccented titles, and more OJ citations resolve.
+
 ## [0.21.2](changelog/0.21.x/0.21.2.md) — 2026-12-09
 
 eurlex_lookup_celex resolves OJ citations naming several domains such as Regulation (EU, Euratom) 2024/2509, eurlex_get_document serves item URIs and finds PDF/A links, and cut select pages and fallback pages report what they left out. Blank and invisible-only required inputs are rejected at parse.

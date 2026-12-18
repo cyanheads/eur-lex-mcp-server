@@ -1,6 +1,6 @@
 # eur-lex-mcp-server - Directory Structure
 
-Generated on: 2026-11-18 07:23:23
+Generated on: 2026-12-18 15:03:11
 
 ```text
 eur-lex-mcp-server/
@@ -196,6 +196,7 @@ eur-lex-mcp-server/
 │   │   │   ├── case-law-facts.ts
 │   │   │   ├── cdm-labels.ts
 │   │   │   ├── cellar-sparql-service.ts
+│   │   │   ├── corrigenda.ts
 │   │   │   ├── eli-resolution.ts
 │   │   │   ├── held-celex.ts
 │   │   │   ├── keyword-match.ts
@@ -208,6 +209,7 @@ eur-lex-mcp-server/
 │   │   │   ├── sparql-request-body.ts
 │   │   │   ├── types.ts
 │   │   │   ├── work-agents.ts
+│   │   │   ├── work-owner.ts
 │   │   │   └── work-resolution.ts
 │   │   └── eurlex-content/
 │   │       ├── act-structure.ts
@@ -220,7 +222,9 @@ eur-lex-mcp-server/
 │   │   └── server-config.test.ts
 │   ├── fixtures/
 │   │   ├── aws-waf-challenge.ts
+│   │   ├── cellar-aliases.ts
 │   │   ├── cellar-consolidations.ts
+│   │   ├── cellar-corrigenda.ts
 │   │   ├── cellar-works.ts
 │   │   ├── eurlex-act-boundaries.ts
 │   │   ├── eurlex-act-headings.ts
@@ -252,6 +256,7 @@ eur-lex-mcp-server/
 │   │   ├── case-law-facts.test.ts
 │   │   ├── cdm-labels.test.ts
 │   │   ├── cellar-sparql-service.test.ts
+│   │   ├── corrigenda.test.ts
 │   │   ├── eli-resolution.test.ts
 │   │   ├── eurlex-content-service.test.ts
 │   │   ├── formex-package.test.ts
@@ -264,19 +269,29 @@ eur-lex-mcp-server/
 │   │   ├── request-chunks.test.ts
 │   │   ├── sort-window.test.ts
 │   │   ├── work-agents.test.ts
+│   │   ├── work-owner.test.ts
 │   │   └── work-resolution.test.ts
 │   ├── tools/
+│   │   ├── echo-value.test.ts
 │   │   ├── enum-input.test.ts
+│   │   ├── eurlex-browse-subjects.folding.test.ts
 │   │   ├── eurlex-browse-subjects.tool.test.ts
+│   │   ├── eurlex-get-cases.folding.test.ts
 │   │   ├── eurlex-get-cases.tool.test.ts
+│   │   ├── eurlex-get-document.alias.test.ts
+│   │   ├── eurlex-get-document.available-languages.test.ts
 │   │   ├── eurlex-get-document.cache.test.ts
 │   │   ├── eurlex-get-document.case-law.test.ts
+│   │   ├── eurlex-get-document.corrigenda.test.ts
 │   │   ├── eurlex-get-document.formex-package.test.ts
 │   │   ├── eurlex-get-document.tool.test.ts
+│   │   ├── eurlex-get-relations.alias.test.ts
 │   │   ├── eurlex-get-relations.service.test.ts
 │   │   ├── eurlex-get-relations.tool.test.ts
 │   │   ├── eurlex-lookup-celex.tool.test.ts
 │   │   ├── eurlex-query-sparql.tool.test.ts
+│   │   ├── eurlex-query-sparql.trailing-values.test.ts
+│   │   ├── eurlex-search-documents.folding.test.ts
 │   │   ├── eurlex-search-documents.tool.test.ts
 │   │   ├── request-too-large.test.ts
 │   │   └── timeout-alternative.test.ts
@@ -305,6 +320,7 @@ eur-lex-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
