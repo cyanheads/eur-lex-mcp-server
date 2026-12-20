@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.21.4](changelog/0.21.x/0.21.4.md) — 2026-12-19
+
+eurlex_lookup_celex distinguishes Decisions that share a year and number and accepts numbered budget adoptions. Relations follow CELLAR copies, and search errors identify rejected phrases.
+
 ## [0.21.3](changelog/0.21.x/0.21.3.md) — 2026-12-18
 
 Rulings carry their appeals and the rulings that set them aside or confirmed them, eurlex_get_relations adds annulment, invalidity, confirmation, and corrigendum links, eurlex_get_document lists corrigenda and the languages a missing text exists in, accented keywords also match unaccented titles, and more OJ citations resolve.
