@@ -9,6 +9,14 @@ import { describe, expect, it } from 'vitest';
 import { echoValue } from '@/mcp-server/tools/echo-value.js';
 
 describe('echoValue', () => {
+  it('retains a whole pair ending at the echo bound (#251)', () => {
+    expect(echoValue(`${'a'.repeat(98)}😀x`)).toBe(`${'a'.repeat(98)}😀…`);
+  });
+
+  it('backs off a pair straddling the echo bound (#251)', () => {
+    expect(echoValue(`a${'😀'.repeat(60)}`)).toBe(`a${'😀'.repeat(49)}…`);
+  });
+
   it('keeps a value of up to 100 characters whole', () => {
     expect(echoValue('32016R0679')).toBe('32016R0679');
     expect(echoValue('a'.repeat(100))).toBe('a'.repeat(100));

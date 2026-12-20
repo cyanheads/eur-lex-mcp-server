@@ -40,6 +40,7 @@ import {
   keywordTitlePhrase,
 } from '@/services/cellar-sparql/keyword-match.js';
 import { isConsolidatedCelex } from '@/services/cellar-sparql/relation-traversal.js';
+import { AUTHOR_MATCH } from '@/services/cellar-sparql/search-phrase.js';
 import {
   cellarDate,
   dateRangeFilters,
@@ -583,6 +584,13 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
         'Pass a title word or phrase (e.g. "data protection") or a CELEX number (e.g. 32016R0679), or omit keyword.',
     },
     {
+      reason: 'invalid_search_phrase',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'CELLAR rejected a keyword or author_institution phrase as too long or found no searchable words in it.',
+      recovery: 'Shorten the phrase or use searchable words.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'sparql_error',
       code: JsonRpcErrorCode.ValidationError,
       when: 'CELLAR rejected the search it was sent: a filter combination its query planner cannot compile. The same call fails the same way again.',
@@ -729,7 +737,7 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
       authorClause = `?work cdm:work_created_by_agent ?agent .
   {
     ?agent skos:prefLabel ?agentLabel .
-    ?agentLabel bif:contains "'${authorPhrase}'" .
+    ${AUTHOR_MATCH} "'${authorPhrase}'" .
     FILTER(LANG(?agentLabel) = "en")
   } UNION {
     ?agent cdm:court_national_name ?courtName .

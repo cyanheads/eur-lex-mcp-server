@@ -13,6 +13,7 @@ import { CellarSparqlService } from './cellar-sparql-service.js';
 import { CELEX_PATTERN, celexLiteral, DASH_CLASS, escapeSparqlLiteral } from './eli-resolution.js';
 import { SOURCE_CELEX_MAX_LENGTH } from './relation-traversal.js';
 import { queryRequestChunks } from './request-chunks.js';
+import { TITLE_MATCH } from './search-phrase.js';
 import {
   CELLAR_REQUEST_LIMIT_BYTES,
   sparqlRequestBytes,
@@ -369,7 +370,7 @@ export async function keywordMatchPattern(
   const patternOn = (expression: string) => {
     const titleArm = `{
     ?kwExpr cdm:expression_title ?kwTitle .
-    ?kwTitle bif:contains "${expression}" .
+    ${TITLE_MATCH} "${expression}" .
     ?kwExpr cdm:expression_uses_language <${ENG_LANGUAGE_URI}> .
     ?kwExpr cdm:expression_belongs_to_work ?work .
   }`;

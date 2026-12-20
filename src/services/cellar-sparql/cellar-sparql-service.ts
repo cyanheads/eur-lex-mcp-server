@@ -11,6 +11,8 @@ import { McpError, serviceUnavailable, validationError } from '@cyanheads/mcp-ts
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { defaultIsTransient, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import type { ServerConfig } from '@/config/server-config.js';
+import { codePointBoundary } from '@/utils/code-point-boundary.js';
+import { searchPhraseError } from './search-phrase.js';
 import {
   CELLAR_REQUEST_LIMIT_BYTES,
   utf8ByteLength,
@@ -99,12 +101,13 @@ interface ExecuteOptions {
 }
 
 /**
- * A query CELLAR rejected: it fails the same way on every attempt. A sort-window
- * error carries its own recovery hint, since the fix is the query's paging, not
- * its syntax; every other one leaves the hint to the calling tool's contract.
+ * A query CELLAR rejected. Sort-window and search phrase errors carry specific
+ * recovery hints. Others leave recovery to the tool's contract.
  */
-function sparqlError(text: string) {
-  return validationError(`CELLAR SPARQL error: ${text.slice(0, 300)}`, {
+function sparqlError(text: string, generatedQuery: string | undefined) {
+  const phraseError = generatedQuery && searchPhraseError(text, generatedQuery);
+  if (phraseError) return phraseError;
+  return validationError(`CELLAR SPARQL error: ${text.slice(0, codePointBoundary(text, 300))}`, {
     reason: 'sparql_error',
     retryable: false,
     ...(SORT_WINDOW_ERROR_RE.test(text)
@@ -122,17 +125,20 @@ function sparqlError(text: string) {
  * body is not one. `deterministic` marks a failure a retry would repeat: an
  * estimated-cost refusal (SP031), or a SQLSTATE matching {@link DETERMINISTIC_SQLSTATE_RE}.
  *
- * Apart from the sort-window hint, the throws carry no recovery hint: each
+ * Apart from sort-window and phrase hints, the throws carry no recovery hint: each
  * calling tool declares `sparql_error` and `sparql_timeout` with recovery text
  * for its own inputs, which the framework fills in from that contract.
  */
-function virtuosoFailure(text: string) {
+function virtuosoFailure(text: string, generatedQuery: string | undefined) {
   const sqlState = VIRTUOSO_ERROR_RE.exec(text)?.[1];
   if (sqlState === undefined) return;
+  // The expression or query echoed below the diagnostic can quote a timeout.
+  const newline = text.indexOf('\n');
+  const diagnostic = newline < 0 ? text : text.slice(0, newline);
   const isTimeout =
-    VIRTUOSO_EXEC_TIMEOUT_RE.test(text) ||
-    (VIRTUOSO_SP031_RE.test(text) &&
-      (sqlState === '42000' || VIRTUOSO_ESTIMATED_TIME_RE.test(text)));
+    VIRTUOSO_EXEC_TIMEOUT_RE.test(diagnostic) ||
+    (VIRTUOSO_SP031_RE.test(diagnostic) &&
+      (sqlState === '42000' || VIRTUOSO_ESTIMATED_TIME_RE.test(diagnostic)));
   if (isTimeout) {
     // Virtuoso's estimated-cost limit is deterministic for the query as
     // written — a retry re-runs the same estimate and fails the same way. A
@@ -145,7 +151,10 @@ function virtuosoFailure(text: string) {
       }),
     };
   }
-  return { deterministic: DETERMINISTIC_SQLSTATE_RE.test(sqlState), error: sparqlError(text) };
+  return {
+    deterministic: DETERMINISTIC_SQLSTATE_RE.test(sqlState),
+    error: sparqlError(text, generatedQuery),
+  };
 }
 
 /** A SPARQL-results JSON body, or `undefined` for any other body. */
@@ -623,14 +632,15 @@ export class CellarSparqlService {
           clearTimeout(stallTimer);
         }
 
+        const generatedQuery = boundOuterResult ? undefined : cappedQuery;
         if (!response.ok) {
           // HTTP 400 = client error (malformed query) — not retryable
-          if (response.status === 400) throw sparqlError(text);
+          if (response.status === 400) throw sparqlError(text, generatedQuery);
           // CELLAR answers compile and sort-window errors with HTTP 500. Those fail the
           // same way on every attempt; a gateway page, an empty body, or a Virtuoso
           // state that can clear stays a retryable outage (a 403 is sent once; see isTransient;
           // a 501 Not Implemented is permanent and carries retryable: false).
-          const failure = virtuosoFailure(text);
+          const failure = virtuosoFailure(text, generatedQuery);
           if (failure?.deterministic) throw failure.error;
           throw serviceUnavailable(`CELLAR SPARQL HTTP ${response.status}`, {
             status: response.status,
@@ -643,7 +653,7 @@ export class CellarSparqlService {
         // rather than results, so only a body that is not results is read for one.
         const parsed = parseResults(text);
         if (parsed) return parsed;
-        const failure = virtuosoFailure(text);
+        const failure = virtuosoFailure(text, generatedQuery);
         if (failure) throw failure.error;
         if (/^\s*<(!DOCTYPE\s+html|html[\s>])/i.test(text)) {
           throw serviceUnavailable(

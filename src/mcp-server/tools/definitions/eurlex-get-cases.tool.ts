@@ -830,6 +830,13 @@ export const eurlex_get_cases = tool('eurlex_get_cases', {
         'Pass a subject phrase such as "data protection", "trade mark", or "state aid", or omit subject.',
     },
     {
+      reason: 'invalid_search_phrase',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'CELLAR rejected the keyword phrase as too long or found no searchable words in it.',
+      recovery: 'Shorten keyword or use searchable words.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'sparql_error',
       code: JsonRpcErrorCode.ValidationError,
       when: 'CELLAR rejected the search it was sent: a filter combination its query planner cannot compile. The same call fails the same way again.',

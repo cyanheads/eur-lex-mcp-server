@@ -4,6 +4,8 @@
  * @module mcp-server/tools/echo-value
  */
 
+import { codePointBoundary } from '@/utils/code-point-boundary.js';
+
 /** Longest echo kept whole: every CELEX and CELLAR work URI fits, and a title phrase stays readable. */
 const MAX_ECHO_LENGTH = 100;
 
@@ -26,12 +28,15 @@ function isUnsafeInEcho(codePoint: number): boolean {
 }
 
 /**
- * `value` up to {@link MAX_ECHO_LENGTH} characters, else its first 100 plus an
+ * Whole code points within {@link MAX_ECHO_LENGTH} UTF-16 units, then an
  * ellipsis, with each character {@link isUnsafeInEcho} flags written as a visible
  * `\u{…}` escape.
  */
 export function echoValue(value: string): string {
-  const cut = value.length > MAX_ECHO_LENGTH ? `${value.slice(0, MAX_ECHO_LENGTH)}…` : value;
+  const cut =
+    value.length > MAX_ECHO_LENGTH
+      ? `${value.slice(0, codePointBoundary(value, MAX_ECHO_LENGTH))}…`
+      : value;
   let echoed = '';
   for (const char of cut) {
     const codePoint = char.codePointAt(0) ?? 0;

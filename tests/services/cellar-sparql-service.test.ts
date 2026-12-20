@@ -15,8 +15,10 @@ import {
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ServerConfig } from '@/config/server-config.js';
+import { eurlex_get_cases } from '@/mcp-server/tools/definitions/eurlex-get-cases.tool.js';
 import { eurlex_lookup_celex } from '@/mcp-server/tools/definitions/eurlex-lookup-celex.tool.js';
 import { eurlex_query_sparql } from '@/mcp-server/tools/definitions/eurlex-query-sparql.tool.js';
+import { eurlex_search_documents } from '@/mcp-server/tools/definitions/eurlex-search-documents.tool.js';
 import {
   CellarSparqlService,
   enforceLimitInQuery,
@@ -972,6 +974,147 @@ describe('CellarSparqlService typed failures (#26)', () => {
     expect(bindings).toEqual([{ note: { type: 'literal', value: literal } }]);
   });
 
+  describe('generated search phrases (#247)', () => {
+    const tooLong = 'Virtuoso 22023 Error XP371: Free text expression too long';
+    const noiseHeader =
+      'Virtuoso 37000 Error XM028: Free-text expression, line 1: phrase consists of noise words exclusively';
+    const noise = `${noiseHeader}\nin the following expression:\n[ __enc "UTF-8" ] `;
+
+    beforeEach(() => {
+      initCellarSparqlService({} as AppConfig, {} as StorageService, TEST_SERVER_CONFIG);
+    });
+
+    it.each([
+      [{ keyword: 'Tribunal' }, tooLong, 'Shorten keyword.'],
+      [{ author_institution: 'Tribunal' }, tooLong, 'Shorten author_institution.'],
+      [
+        { keyword: 'Tribunal', author_institution: 'Court' },
+        tooLong,
+        'Shorten keyword or author_institution.',
+      ],
+      [
+        { keyword: 'Tribunal', author_institution: 'Court' },
+        noiseHeader,
+        'Use searchable words in keyword or author_institution.',
+      ],
+      [
+        { keyword: 'query execution timed out' },
+        `${noise}'query execution timed out'`,
+        'Use searchable words in keyword.',
+      ],
+      [
+        { keyword: '²!', author_institution: 'Court' },
+        `${noise}'²'`,
+        'Use searchable words in keyword.',
+      ],
+      [
+        { keyword: 'Court', author_institution: '²' },
+        `${noise}'²'`,
+        'Use searchable words in author_institution.',
+      ],
+      [
+        { keyword: '²', author_institution: '²' },
+        `${noise}'²'`,
+        'Use searchable words in keyword or author_institution.',
+      ],
+      [
+        { keyword: 'Møller', author_institution: 'Møller' },
+        `${noise}'Møller'`,
+        'Use searchable words in author_institution.',
+      ],
+    ] as const)('attributes %j using the emitted expressions', async (input, body, hint) => {
+      stubFetchRaw({
+        ok: false,
+        status: 500,
+        body: `${body}\n\nSPARQL query:\nSELECT ?s WHERE { ?s ?p "query execution timed out" }`,
+      });
+      const result = await runToolContract(eurlex_search_documents, input);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'invalid_search_phrase', retryable: false, recovery: { hint } },
+        },
+      });
+      expect(result.content).toMatchObject([
+        { text: expect.stringContaining(`Recovery: ${hint}`) },
+      ]);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([200, 400, 500])('reports a cases keyword on HTTP %i', async (status) => {
+      stubFetchRaw({ ok: status === 200, status, body: `${noise}'²'` });
+      const result = await runToolContract(eurlex_get_cases, { keyword: '²' });
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'invalid_search_phrase', retryable: false } },
+      });
+      expect(result.content).toMatchObject([
+        { text: expect.stringContaining('Use searchable words in keyword.') },
+      ]);
+    });
+
+    it('keeps a raw title predicate and a compiler error quoting a refusal as sparql_error', async () => {
+      stubFetchRaw({ ok: false, status: 500, body: tooLong });
+      const raw = await runToolContract(eurlex_query_sparql, {
+        sparql_query: `SELECT ?kwTitle WHERE { ?s ?p ?kwTitle . ?kwTitle bif:contains "'x'" . }`,
+      });
+      expect(raw.structuredContent).toMatchObject({ error: { data: { reason: 'sparql_error' } } });
+      stubFetchRaw({ ok: false, status: 500, body: `${SQ156_BODY}\n${tooLong}` });
+      const result = await runToolContract(eurlex_search_documents, { keyword: 'Tribunal' });
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'sparql_error' } },
+      });
+    });
+
+    it.each([
+      'Virtuoso 37000 Error XM028: different diagnostic',
+      'Virtuoso 22023 Error XP371: different diagnostic',
+    ])('keeps a different diagnostic as sparql_error: %s', async (body) => {
+      stubFetchRaw({ ok: false, status: 500, body });
+      const result = await runToolContract(eurlex_search_documents, { keyword: 'Tribunal' });
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'sparql_error' } },
+      });
+    });
+
+    it('does not mistake predicate text in a string for an author filter', async () => {
+      stubFetchRaw({ ok: false, status: 500, body: tooLong });
+      const query = `SELECT ?s WHERE { ?kwTitle bif:contains "'Court'" . ?s ?p "?agentLabel bif:contains" }`;
+      await expect(
+        makeService().queryWithContinuation(query, createMockContext()),
+      ).rejects.toMatchObject({
+        data: { recovery: { hint: 'Shorten keyword.' } },
+      });
+    });
+
+    it('does not assign a generated CELEX prefix to an absent keyword', async () => {
+      stubFetchRaw({ ok: false, status: 500, body: tooLong });
+      const result = await runToolContract(eurlex_get_cases, { case_number: 'C-131/12' });
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'sparql_error' } },
+      });
+    });
+  });
+
+  describe('echoes on the wire (#251)', () => {
+    it('preserves whole pairs in a notice and an error', async () => {
+      initCellarSparqlService({} as AppConfig, {} as StorageService, TEST_SERVER_CONFIG);
+      stubFetchJson({ head: { vars: [] }, results: { bindings: [] } });
+      const value = `a${'😀'.repeat(60)}`;
+      const echo = `a${'😀'.repeat(49)}…`;
+      const page = await runToolContract(eurlex_search_documents, { keyword: value });
+      expect(page.structuredContent).toMatchObject({ notice: expect.stringContaining(echo) });
+      const lookup = await runToolContract(eurlex_lookup_celex, { identifier: value });
+      expect(lookup.structuredContent).toMatchObject({
+        error: { message: expect.stringContaining(echo) },
+      });
+      for (const result of [page, lookup]) {
+        expect(result.content).toContainEqual(
+          expect.objectContaining({ text: expect.stringContaining(echo) }),
+        );
+      }
+    });
+  });
+
   describe('through eurlex_query_sparql on the wire', () => {
     beforeEach(() => {
       initCellarSparqlService({} as AppConfig, {} as StorageService, TEST_SERVER_CONFIG);
@@ -988,6 +1131,20 @@ describe('CellarSparqlService typed failures (#26)', () => {
       expect(result.isError).toBe(true);
       return (result.structuredContent as { error: Record<string, never> }).error;
     }
+
+    it.each([298, 299])(
+      'clips SPARQL diagnostics before a split pair at %i (#251)',
+      async (start) => {
+        const prefix = 'Virtuoso 37000 Error SP030: '.padEnd(start, 'x');
+        stubFetchRaw({ ok: false, status: 400, body: `${prefix}😀z` });
+        const result = await runToolContract(eurlex_query_sparql, {
+          sparql_query: 'SELECT ?s WHERE { ?s ?p ?o } LIMIT 1',
+        });
+        const message = `CELLAR SPARQL error: ${prefix}${start === 298 ? '😀' : ''}`;
+        expect(result.structuredContent).toMatchObject({ error: { message } });
+        expect(result.content).toMatchObject([{ text: expect.stringContaining(`${message}\n`) }]);
+      },
+    );
 
     it.each([
       ['an HTTP 400 syntax error', 400, "Virtuoso 37000 Error SP030: syntax error at '}'"],
