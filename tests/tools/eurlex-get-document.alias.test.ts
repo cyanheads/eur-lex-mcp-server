@@ -32,6 +32,10 @@ import {
   INVENTED_COPY_ALIAS,
   sparqlResults,
 } from '../fixtures/cellar-aliases.js';
+import {
+  fakeConsolidationCellar,
+  isConsolidationLookup,
+} from '../fixtures/cellar-consolidations.js';
 import { isResolutionQuery } from '../fixtures/cellar-works.js';
 import { queryRoles, roles } from '../helpers/query-roles.js';
 
@@ -70,9 +74,11 @@ const GDPR = ALIAS_WORKS.gdpr.uri;
 describe('eurlex_get_document on a work_uri CELLAR records as an alias (#233)', () => {
   /** Every SPARQL request body POSTed to CELLAR in the current test. */
   let sparql: string[];
+  let consolidated: boolean;
 
   beforeEach(() => {
     sparql = [];
+    consolidated = false;
     const serverConfig = {
       cellarSparqlEndpoint: SPARQL_ENDPOINT,
       eurLexContentBaseUrl: 'http://content.test',
@@ -89,6 +95,8 @@ describe('eurlex_get_document on a work_uri CELLAR records as an alias (#233)', 
         sparql.push(query);
         const lookup = answerWorkUriLookup(query);
         if (lookup) return sparqlResults(lookup);
+        if (consolidated && isConsolidationLookup(query))
+          return sparqlResults(await fakeConsolidationCellar(query));
         if (isResolutionQuery(query)) return sparqlResults(aliasResolutionRows(query));
         return sparqlResults([]);
       }),
@@ -125,6 +133,32 @@ describe('eurlex_get_document on a work_uri CELLAR records as an alias (#233)', 
     };
     return { error, text };
   };
+
+  it.each([
+    ['expression', GDPR_BELOW.expression],
+    ['manifestation', GDPR_BELOW.manifestation],
+    ['item', GDPR_BELOW.item],
+    ['alias', ALIASES.gdprEli.uri],
+  ])('names the consolidation served for the %s URI (#250)', async (kind, work_uri) => {
+    consolidated = true;
+    const result = await runToolContract(eurlex_get_document, {
+      work_uri,
+      resolve: 'current_consolidated',
+      content_mode: 'metadata_only',
+    });
+    const served =
+      'served the current consolidated version 02016R0679-20160504 in place of 32016R0679';
+    expect(result.structuredContent).toMatchObject({
+      requested_celex: '32016R0679',
+      celex_number: '02016R0679-20160504',
+      work_uri: ALIAS_WORKS.gdprConsolidated.uri,
+      notice: expect.stringContaining(served),
+    });
+    const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+    expect(text).toContain(`${kind} of the CELLAR work ${GDPR}`);
+    expect(text).toContain(served);
+    expect(sparql.filter(isConsolidationLookup)).toHaveLength(1);
+  });
 
   describe('characterization: the forms CELLAR serves without an alias lookup', () => {
     it('dereferences a CELLAR work URI to its CELEX, with no further work_uri lookup', async () => {

@@ -260,7 +260,13 @@ export function answerWorkUriLookup(query: string): Row[] | undefined {
   if (identified) {
     const resource = RESOURCES.get(identified);
     const celexes = resource?.level === 'work' ? resource.work.celexes.toSorted() : [];
-    return celexes.slice(0, 2).map((celex) => ({ sourceCelex: literal(celex) }));
+    return celexes.slice(0, 2).map((celex) => ({
+      sourceCelex: literal(celex),
+      ...(!resource?.work.copy &&
+      query.includes(`<${identified}> <http://www.w3.org/2002/07/owl#sameAs> ?canonicalAlias`)
+        ? { canonicalAlias: uri(`${CELEX_ALIAS}${celex}`) }
+        : {}),
+    }));
   }
   return undefined;
 }

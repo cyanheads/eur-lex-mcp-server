@@ -69,7 +69,13 @@ function resolveRowsFor(q: string, rows: Row[] = []): Row[] {
 }
 
 function makeSourceCelexBinding(celex: string): Row {
-  return { sourceCelex: { type: 'literal', value: celex } };
+  return {
+    sourceCelex: { type: 'literal', value: celex },
+    canonicalAlias: {
+      type: 'uri',
+      value: `http://publications.europa.eu/resource/celex/${encodeURIComponent(celex)}`,
+    },
+  };
 }
 
 /**
@@ -2012,7 +2018,88 @@ describe('eurlex_get_relations', () => {
     ]);
   });
 
-  it('uses work_uri directly and skips source identity for a type that does not need it', async () => {
+  describe('bare work copy check (#248)', () => {
+    const args = { work_uri: GDPR_WORK_URI, relation_types: ['amends'] };
+    const unavailable = serviceUnavailable('CELLAR unavailable', { reason: 'sparql_timeout' });
+    const withoutAlias = { sourceCelex: { type: 'literal', value: '32016R0679' } };
+    it.each(['identity', 'resolver'])(
+      'keeps primary rows when the optional %s fails',
+      async (stage) => {
+        const route = routeQuery({
+          amends: [
+            makeRelationBinding({ relatedWork: 'http://example.test/act', direction: 'outgoing' }),
+          ],
+        });
+        mockQuery.mockImplementation(async (q: string) => {
+          if (q.includes('SELECT ?sourceCelex WHERE')) {
+            if (stage === 'identity') throw unavailable;
+            return [withoutAlias];
+          }
+          if (isResolutionQuery(q)) throw unavailable;
+          return route(q);
+        });
+        const result = await runToolContract(eurlex_get_relations, args);
+        expect(result.structuredContent).toMatchObject({
+          work_uri: GDPR_WORK_URI,
+          total: 1,
+          notice: expect.stringContaining('Relations may be incomplete'),
+        });
+        expect(contentText(result)).toContain('Relations may be incomplete');
+      },
+    );
+
+    it('reports a failed copy check without claiming a definitive empty result', async () => {
+      mockQuery.mockImplementation(async (q: string) => {
+        if (isResolutionQuery(q)) throw unavailable;
+        return q.includes('SELECT ?sourceCelex WHERE') ? [withoutAlias] : [];
+      });
+      const result = await runToolContract(eurlex_get_relations, {
+        ...args,
+        relation_types: ['cites'],
+      });
+      expect(result.structuredContent).toMatchObject({
+        total: 0,
+        celex_number: '32016R0679',
+        notice: expect.stringContaining('Relations may be incomplete'),
+      });
+      expect(contentText(result)).not.toContain('has no CDM relations');
+    });
+
+    it.each([[], [makeResolveBinding(GDPR_WORK_URI)]])(
+      'stays on the supplied URI without a different target (%#)',
+      async (...rows) => {
+        mockQuery.mockImplementation(routeQuery({ sourceCelex: [withoutAlias], resolve: rows }));
+        const result = await runToolContract(eurlex_get_relations, args);
+        expect(result.structuredContent).toMatchObject({ work_uri: GDPR_WORK_URI });
+        expect(contentText(result)).not.toContain('Traversed the work');
+      },
+    );
+
+    it('propagates required identity failure, cancellation and programmer errors', async () => {
+      const call = (types: string[], signal?: AbortSignal) =>
+        eurlex_get_relations.handler(
+          eurlex_get_relations.input.parse({ ...args, relation_types: types }),
+          createMockContext({ errors: eurlex_get_relations.errors, ...(signal ? { signal } : {}) }),
+        );
+      mockQuery.mockRejectedValueOnce(unavailable);
+      await expect(call(['cites'])).rejects.toBe(unavailable);
+      const controller = new AbortController();
+      mockQuery.mockResolvedValueOnce([withoutAlias]).mockImplementationOnce(async () => {
+        controller.abort();
+        throw unavailable;
+      });
+      await expect(call(['amends'], controller.signal)).rejects.toBe(unavailable);
+      for (const error of [
+        new McpError(JsonRpcErrorCode.RequestCancelled, 'cancelled'),
+        new TypeError('invalid result'),
+      ]) {
+        mockQuery.mockRejectedValueOnce(error);
+        await expect(call(['amends'])).rejects.toBe(error);
+      }
+    });
+  });
+
+  it('checks a bare work_uri for copies without echoing its CELEX for outgoing types', async () => {
     const ctx = createMockContext({ errors: eurlex_get_relations.errors });
     mockQuery.mockImplementation(
       routeQuery({
@@ -2034,23 +2121,18 @@ describe('eurlex_get_relations', () => {
     const result = await eurlex_get_relations.handler(input, ctx);
 
     expect(result.work_uri).toBe(GDPR_WORK_URI);
-    // Only the incoming types consume the source CELEX identity (#199), so the
-    // outgoing amends alone resolves none — and echoes none.
+    // Only incoming types consume and echo the bare source CELEX (#199).
     expect(result.celex_number).toBeUndefined();
     expect(result.total).toBe(1);
     expect(result.relations[0]?.relation_type).toBe('amends');
 
-    // The traversal alone — the amends page query and its provisions follow-up
-    // (#168): no CELEX→work lookup, and no source-identity lookup.
-    expect(mockQuery).toHaveBeenCalledTimes(2);
-    expect(isProvisionsQuery(mockQuery.mock.calls[1]?.[0] as string)).toBe(true);
+    expect(mockQuery).toHaveBeenCalledTimes(3);
+    expect(isProvisionsQuery(mockQuery.mock.calls[2]?.[0] as string)).toBe(true);
     expect(mockQuery.mock.calls.map((call) => call[0] as string)).not.toContainEqual(
       expect.stringContaining('VALUES ?celexNumber'),
     );
-    expect(mockQuery.mock.calls.map((call) => call[0] as string)).not.toContainEqual(
-      expect.stringContaining('SELECT ?sourceCelex WHERE'),
-    );
-    const relSparql = mockQuery.mock.calls[0]?.[0] as string;
+    expect(mockQuery.mock.calls[0]?.[0]).toContain('SELECT ?sourceCelex WHERE');
+    const relSparql = mockQuery.mock.calls[1]?.[0] as string;
     expect(relSparql).toContain(`<${GDPR_WORK_URI}>`);
   });
 
@@ -3949,7 +4031,7 @@ describe('eurlex_get_relations', () => {
       },
     );
 
-    it('reads the outgoing three without resolving a work_uri source, and the incoming three with it', async () => {
+    it('checks the work_uri once for outgoing and incoming rulings alike', async () => {
       mockQuery.mockImplementation(
         routeQuery({ sourceCelex: [makeSourceCelexBinding('62014CJ0413')] }),
       );
@@ -3958,7 +4040,7 @@ describe('eurlex_get_relations', () => {
         relation_types: ['declares_void', 'declares_invalid', 'confirms'],
       });
       const sent = () => mockQuery.mock.calls.map((c) => c[0] as string);
-      expect(sent().some((q) => q.includes('SELECT ?sourceCelex WHERE'))).toBe(false);
+      expect(sent().filter((q) => q.includes('SELECT ?sourceCelex WHERE'))).toHaveLength(1);
       expect(pageQueries()).toHaveLength(3);
 
       for (const type of ['declared_void_by', 'declared_invalid_by', 'confirmed_by']) {
@@ -4098,7 +4180,7 @@ describe('eurlex_get_relations', () => {
       },
     );
 
-    it('reads corrects without resolving a work_uri source, and corrected_by with it', async () => {
+    it('checks the work_uri once for corrects and corrected_by alike', async () => {
       mockQuery.mockImplementation(
         routeQuery({ sourceCelex: [makeSourceCelexBinding('32016R0679R(01)')] }),
       );
@@ -4107,7 +4189,7 @@ describe('eurlex_get_relations', () => {
         relation_types: ['corrects'],
       });
       const sent = () => mockQuery.mock.calls.map((c) => c[0] as string);
-      expect(sent().some((q) => q.includes('SELECT ?sourceCelex WHERE'))).toBe(false);
+      expect(sent().filter((q) => q.includes('SELECT ?sourceCelex WHERE'))).toHaveLength(1);
       expect(pageQueries()).toHaveLength(1);
 
       mockQuery.mockReset();

@@ -20,9 +20,12 @@
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
+import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { CellarSparqlService } from './cellar-sparql-service.js';
 import { CELEX_ALIAS_NAMESPACE } from './eli-resolution.js';
+import { isDegradableCellarError } from './relation-traversal.js';
 import type { SparqlBinding } from './types.js';
+import { canonicalAliasPattern, isCanonicalRow, resolveCelexWorks } from './work-resolution.js';
 
 /** The namespace CELLAR mints its own resources in, in the `http` form it stores. */
 const CELLAR_NAMESPACE = 'http://publications.europa.eu/resource/cellar/';
@@ -36,6 +39,70 @@ const CELLAR_NAMESPACE = 'http://publications.europa.eu/resource/cellar/';
 export function isCellarWorkUri(uri: string): boolean {
   const id = uri.startsWith(CELLAR_NAMESPACE) ? uri.slice(CELLAR_NAMESPACE.length) : '';
   return id !== '' && !/[./]/.test(id);
+}
+
+type TraversalSource =
+  | { kind: 'direct' | 'unverified'; celex?: string }
+  | { kind: 'redirect'; celex: string; target: string };
+
+/**
+ * Read at most two CELEX before joining aliases. A second CELEX makes the
+ * act ambiguous (#73). Only a bare work with one CELEX and no matching alias
+ * needs the canonical resolver (#248). Outgoing edges need no source CELEX,
+ * so both the outgoing check and the copy follow-up are best effort.
+ */
+export async function traversalSource(
+  svc: Pick<CellarSparqlService, 'query' | 'timeoutMs'>,
+  work: string,
+  incoming: boolean,
+  ctx: Context,
+): Promise<TraversalSource> {
+  const bare = isCellarWorkUri(work);
+  if (!bare && !incoming) return { kind: 'direct' };
+  const identity = `SELECT ?sourceCelex WHERE {
+  <${work}> cdm:resource_legal_id_celex ?sourceCelex .
+} ORDER BY ?sourceCelex LIMIT 2`;
+  const query = bare
+    ? `SELECT ?sourceCelex ?canonicalAlias WHERE {
+  { ${identity} }
+  ${canonicalAliasPattern('?sourceCelex', `<${work}>`)}
+} LIMIT 2`
+    : identity;
+  // Incoming traversal relies on identity for treaty and national measure filters.
+  const deadline = Date.now() + svc.timeoutMs;
+  const required = incoming ? await svc.query(query, ctx) : undefined;
+  /**
+   * Keep at least nine tenths of the remaining budget for the page. The optional
+   * reads share one allowance, even if the first succeeds just before its deadline.
+   */
+  const now = Date.now();
+  const checkUntil = now + Math.min(3_000, Math.floor((deadline - now) / 10));
+  const bounded: Pick<CellarSparqlService, 'query'> = {
+    query: (sparql, context) => {
+      context.signal.throwIfAborted();
+      const timeoutMs = checkUntil - Date.now();
+      if (timeoutMs <= 0) throw serviceUnavailable('No time remains to verify the copy.');
+      return svc.query(sparql, context, { timeoutMs });
+    },
+  };
+  let identityCelex: string | undefined;
+  try {
+    const rows = required ?? (await bounded.query(query, ctx));
+    const values = new Set(
+      rows.flatMap((row) => CellarSparqlService.bindingValue(row, 'sourceCelex') ?? []),
+    );
+    const [celex] = values;
+    if (!celex || values.size !== 1) return { kind: 'direct' };
+    identityCelex = celex;
+    if (!bare || rows.some(isCanonicalRow)) return { kind: 'direct', celex };
+    const target = (await resolveCelexWorks(bounded, [celex], ctx)).get(celex);
+    return target && target !== work
+      ? { kind: 'redirect', celex, target }
+      : { kind: 'direct', celex };
+  } catch (error) {
+    if (!isDegradableCellarError(error, ctx.signal) || error.name === 'AbortError') throw error;
+    return { kind: 'unverified', ...(identityCelex ? { celex: identityCelex } : {}) };
+  }
 }
 
 /** The levels below a work, each with its path up to `?work` from `subject`. */

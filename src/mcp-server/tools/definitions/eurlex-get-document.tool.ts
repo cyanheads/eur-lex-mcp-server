@@ -111,6 +111,7 @@ import {
   LANGUAGE_TO_ISO_639_2,
   normalizeLanguageCode,
 } from '@/services/eurlex-content/eurlex-content-service.js';
+import { codePointBoundary } from '@/utils/code-point-boundary.js';
 
 /**
  * Default character window returned for body content in "paged" mode — bounds a
@@ -576,7 +577,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       .min(0)
       .default(0)
       .describe(
-        'Character offset into the body where the returned window starts ("paged" mode only). Page forward by setting offset = content_offset + content_chars_returned from the previous call. Offsets are format-specific: an offset is only valid against the same format it was measured in — keep format constant when paging.',
+        'UTF-16 offset into the body ("paged" mode only). An offset inside a surrogate pair moves back one unit. Page forward by setting offset = content_offset + content_chars_returned from the previous call. Offsets are format-specific: an offset is only valid against the same format it was measured in — keep format constant when paging.',
       ),
     limit: z
       .number()
@@ -587,7 +588,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       .meta({ maximum: undefined })
       .default(DEFAULT_CONTENT_LIMIT)
       .describe(
-        `Maximum characters to return in this window ("paged" mode only; select ignores it). Default ${DEFAULT_CONTENT_LIMIT}; a window holds at most ${MAX_CONTENT_LIMIT} characters, so a larger value is served at ${MAX_CONTENT_LIMIT} and reported in limit_clamp. Follow has_more and the returned offsets until false to reconstruct the complete body.`,
+        `Window size in UTF-16 units ("paged" mode only; select ignores it). Default ${DEFAULT_CONTENT_LIMIT}. A window holds at most ${MAX_CONTENT_LIMIT} characters. Larger values are clamped and reported in limit_clamp. Windows end before a split character, except limit=1 returns both units of a leading pair. Follow has_more and the returned offsets until false to reconstruct the complete body.`,
       ),
     outline: z
       .boolean()
@@ -1027,7 +1028,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       .int()
       .optional()
       .describe(
-        'Number of body characters returned in this response (equals content length). Present when a body was fetched and available.',
+        'Number of UTF-16 code units returned in this response (equals content length). Present when a body was fetched and available.',
       ),
     content_chars_total: z
       .number()
@@ -1161,7 +1162,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       .string()
       .optional()
       .describe(
-        'How to retrieve the remaining document content; when select.annexes asked for "ANNEX" on an act whose annexes are numbered, which numbers select one; when work_uri names an expression, manifestation, or item, or is an alias of a work or of one of those, the work served in its place (and any other work CELLAR records the alias for), naming the work served when the work_uri names a copy whose CELEX resolves to another; when a work_uri carries several CELEX numbers, how many it carries and which one was served; when no consolidated version is in effect yet, that the consolidated text served does not apply yet, or that resolve "current_consolidated" served the base act; when resolve "current_consolidated" served a consolidated version in place of a consolidated CELEX that names no work, which version, of which act; when serving current_consolidated_celex and CELLAR records later amending acts after consolidated_as_of (or fails to answer that check), each unmerged amending act\'s CELEX, effective date, and in-force or pending status; when an amending act changed an article setting a date listed in dates_of_effect, that act\'s CELEX and the article, since CELLAR may not have updated the date, with where to confirm it; when corrigenda correct the language served (after any English fallback, or the language requested when no body was served), each one\'s CELEX; and, when CELLAR did not answer the corrigenda read, that the corrigenda were left out.',
+        'How to retrieve the remaining document content and any offset or limit adjustment to preserve a complete character; when select.annexes asked for "ANNEX" on an act whose annexes are numbered, which numbers select one; when work_uri names an expression, manifestation, or item, or is an alias of a work or of one of those, the work it names and any consolidated version served in its place (and any other work CELLAR records the alias for), naming the work served when the work_uri names a copy whose CELEX resolves to another; when a work_uri carries several CELEX numbers, how many it carries and which one was served; when no consolidated version is in effect yet, that the consolidated text served does not apply yet, or that resolve "current_consolidated" served the base act; when resolve "current_consolidated" served a consolidated version in place of a consolidated CELEX that names no work, which version, of which act; when serving current_consolidated_celex and CELLAR records later amending acts after consolidated_as_of (or fails to answer that check), each unmerged amending act\'s CELEX, effective date, and in-force or pending status; when an amending act changed an article setting a date listed in dates_of_effect, that act\'s CELEX and the article, since CELLAR may not have updated the date, with where to confirm it; when corrigenda correct the language served (after any English fallback, or the language requested when no body was served), each one\'s CELEX; and, when CELLAR did not answer the corrigenda read, that the corrigenda were left out.',
       ),
     limit_clamp: limitClampEnrichment,
   },
@@ -1909,9 +1910,11 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
     if (workOwners) {
       const { owner, other } = workOwners;
       const served =
-        servedCelex === requestedCelex && metaResult.workUri !== owner.work
-          ? `the work CELEX ${requestedCelex} resolves to, ${metaResult.workUri}`
-          : `that work, CELEX ${requestedCelex}`;
+        servedCelex !== requestedCelex
+          ? `the current consolidated version ${servedCelex} in place of ${requestedCelex}`
+          : metaResult.workUri !== owner.work
+            ? `the work CELEX ${requestedCelex} resolves to, ${metaResult.workUri}`
+            : `that work, CELEX ${requestedCelex}`;
       ownerNotice = `work_uri names ${describeOwner(owner)}${namesBelowWork(owner) ? ', not a work' : ''}; served ${served}. Pass the work URI or celex_number to address it directly.${other ? ` ${otherOwnerNotice(other)}` : ''}`;
     }
 
@@ -1953,6 +1956,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
 
     /** Uncapped size of a structural selection, set only when the cap cut it. */
     let selectedCharsBeforeCap: number | undefined;
+    let windowNotice: string | undefined;
     /** The numbered annexes a missed "ANNEX" selector could have meant (#156). */
     let annexNotice: string | undefined;
 
@@ -2042,7 +2046,10 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
             const labels = [...new Set(numberedAnnexes.map((h) => h.label))].join(', ');
             annexNotice = `No lone unnumbered annex matches "ANNEX": this act's annexes are numbered (${labels}). Select one by its number, e.g. annexes: "${numberedAnnexes[0].number}".`;
           }
-          const windowText = selection.text.slice(0, MAX_CONTENT_LIMIT);
+          const windowText = selection.text.slice(
+            0,
+            codePointBoundary(selection.text, MAX_CONTENT_LIMIT),
+          );
           if (windowText.length < selection.text.length) {
             selectedCharsBeforeCap = selection.text.length;
             result.selection.sections_in_content = sectionsInJoinPrefix(
@@ -2054,7 +2061,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
           result.content_chars_returned = windowText.length;
           if (windowText.length > 0) result.content = windowText;
         } else if (input.content_mode === 'full') {
-          const windowText = full.slice(0, MAX_CONTENT_LIMIT);
+          const windowText = full.slice(0, codePointBoundary(full, MAX_CONTENT_LIMIT));
           result.content = windowText;
           result.content_offset = 0;
           result.content_chars_returned = windowText.length;
@@ -2063,9 +2070,16 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
           // Bounded [offset, offset+limit) window over the full body. offset is
           // clamped to the body length so over-paging returns an empty window
           // (has_more false) rather than erroring, and limit to the window ceiling.
-          const offset = Math.min(input.offset, total);
+          const start = Math.min(input.offset, total);
+          const offset = codePointBoundary(full, start);
           const pagedLimit = clampLimit(ctx, input.limit, MAX_CONTENT_LIMIT);
-          const windowText = full.slice(offset, offset + pagedLimit);
+          const end = codePointBoundary(full, offset + pagedLimit);
+          // The only empty cut here is limit=1 on a two-unit character.
+          const windowText = full.slice(offset, end === offset ? offset + 2 : end);
+          if (offset !== start || end === offset) {
+            const reason = end === offset ? ' despite limit=1' : '';
+            windowNotice = `To keep the first character whole, the window starts at offset=${offset} and includes both UTF-16 units${reason}.`;
+          }
           result.content_offset = offset;
           result.content_chars_returned = windowText.length;
           result.has_more = offset + windowText.length < total;
@@ -2089,6 +2103,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
         ? `Retrieve this national measure from ${result.national_measure.journal} using the publication citation returned here. Notification does not establish complete transposition.`
         : undefined;
     const trailingNotice = [
+      windowNotice,
       omissionNotice,
       gazetteNotice,
       annexNotice,
@@ -2109,7 +2124,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
       const cap =
         input.content_mode === 'full'
           ? MAX_CONTENT_LIMIT
-          : Math.min(input.limit, MAX_CONTENT_LIMIT);
+          : Math.max(result.content_chars_returned ?? 0, Math.min(input.limit, MAX_CONTENT_LIMIT));
       ctx.enrich.truncated({
         shown: result.content_chars_returned ?? 0,
         cap,
@@ -2118,11 +2133,16 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
         ),
       });
     } else if (selectedCharsBeforeCap !== undefined) {
+      const shown = result.content_chars_returned ?? 0;
+      const cut =
+        shown === MAX_CONTENT_LIMIT
+          ? `the ${MAX_CONTENT_LIMIT}-character body cap`
+          : `${shown} UTF-16 units to keep the next character whole within the ${MAX_CONTENT_LIMIT}-unit body cap`;
       ctx.enrich.truncated({
-        shown: result.content_chars_returned ?? 0,
+        shown,
         cap: MAX_CONTENT_LIMIT,
         guidance: withTrailingNotice(
-          `The selected sections total ${selectedCharsBeforeCap} characters and were cut at the ${MAX_CONTENT_LIMIT}-character body cap. Read a section on its own with content_mode="paged", passing its offset and chars from selected_sections, or select fewer sections.`,
+          `The selected sections total ${selectedCharsBeforeCap} characters and were cut at ${cut}. Read a section on its own with content_mode="paged", passing its offset and chars from selected_sections, or select fewer sections.`,
         ),
       });
     } else if (trailingNotice) {

@@ -4,8 +4,8 @@
  * a work_uri that is not a bare CELLAR work URI is first resolved, in one request, to
  * the work it names, and the traversal runs on that work with a notice naming the URI
  * and the work — for a copy or second work, on the work its CELEX resolves to. A bare
- * CELLAR work URI and a `resource/celex/{CELEX}` alias of a CELEX a work carries send
- * the requests they always did; a `resource/celex/` alias whose CELEX no work carries
+ * CELLAR work URI is checked for copies alongside source identity (#248).
+ * A `resource/celex/` alias whose CELEX no work carries
  * is looked up as an alias after that resolution misses; a URI no resource records is
  * traversed as given. Runs through the real CELLAR SPARQL service with `fetch` stubbed,
  * so each request is the body CELLAR receives.
@@ -144,6 +144,72 @@ describe('eurlex_get_relations on a work_uri CELLAR records as an alias (#233)',
   };
   const relatedCelex = (output: { relations: { related_celex_number?: string | undefined }[] }) =>
     output.relations.map((r) => r.related_celex_number);
+
+  it.each([ALIAS_WORKS.schremsCopy, ALIAS_WORKS.t181Ext])(
+    'redirects a bare copy $uri before paging (#248)',
+    async (copy) => {
+      const { output, notice, text } = await traverse(copy.uri, { relation_types: ['cites'] });
+      const target =
+        copy === ALIAS_WORKS.schremsCopy ? ALIAS_WORKS.schrems.uri : ALIAS_WORKS.t181.uri;
+      expect(output.work_uri).toBe(target);
+      expect(relatedCelex(output)).toEqual(['32016R0679']);
+      expect(notice).toContain(copy.uri);
+      expect(notice).toContain(target);
+      expect(text).toContain(notice);
+      expect(sparql[0]).toContain('ENCODE_FOR_URI(STR(?sourceCelex))');
+    },
+  );
+
+  it('resolves a bare copy on an outgoing-only page, retaining the outgoing echo contract', async () => {
+    const { output, notice, text } = await traverse(ALIAS_WORKS.schremsCopy.uri, {
+      relation_types: ['interprets'],
+    });
+    expect(output.work_uri).toBe(ALIAS_WORKS.schrems.uri);
+    expect(output.celex_number).toBeUndefined();
+    expect(notice).toContain(ALIAS_WORKS.schrems.uri);
+    expect(text).toContain(notice);
+  });
+
+  it.each([
+    ['amends', GDPR, 0, '31995L0046'],
+    ['amended_by', REACH, 4_000, '32026R2754'],
+  ] as const)(
+    'reserves time for %s when the copy check stalls (#248)',
+    async (type, uri, elapsedMs, celex) => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(0);
+      const timeout = vi.spyOn(AbortSignal, 'timeout');
+      try {
+        const endpoint = fetch;
+        vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+          const query = String(init.body);
+          const attemptMs = timeout.mock.calls.at(-1)?.[0];
+          if (attemptMs === undefined) throw new Error('No request deadline');
+          if (query.includes('SELECT ?sourceCelex') && elapsedMs) {
+            vi.setSystemTime(elapsedMs);
+            return sparqlResults([{ sourceCelex: { type: 'literal', value: '32006R1907' } }]);
+          }
+          if (query.includes('SELECT ?sourceCelex') || isResolutionQuery(query)) {
+            vi.setSystemTime(elapsedMs + attemptMs);
+            throw new DOMException('Stalled lookup', 'TimeoutError');
+          }
+          if (attemptMs < (5_000 - elapsedMs) * 0.8) {
+            throw new DOMException('Page needs the remaining budget', 'TimeoutError');
+          }
+          return endpoint(url, init);
+        });
+        const { output, notice, text } = await traverse(uri, { relation_types: [type] });
+        expect(relatedCelex(output)[0]).toBe(celex);
+        expect(text).toContain(celex);
+        expect(notice).toContain('Relations may be incomplete');
+        expect(text).toContain(notice);
+        expect(Date.now()).toBeGreaterThan(elapsedMs);
+      } finally {
+        timeout.mockRestore();
+        vi.useRealTimers();
+      }
+    },
+  );
 
   describe('characterization: the forms traversed as before', () => {
     it('traverses a CELLAR work URI directly, reading its source identity for an incoming type', async () => {

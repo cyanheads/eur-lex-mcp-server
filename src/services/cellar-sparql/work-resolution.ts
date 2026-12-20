@@ -16,7 +16,7 @@ import type { SparqlBinding } from './types.js';
 /**
  * An `OPTIONAL` that binds `?canonicalAlias` on the row of the work `owl:sameAs` the
  * alias IRI of `celexTerm` — a typed CELEX literal, or a variable the pattern has
- * already bound. Place it after the triple that binds `?work`.
+ * already bound. The subject is the bound `?work` or an already validated IRI term.
  *
  * The IRI is built in SPARQL with `ENCODE_FOR_URI`, which escapes `(` and `)` as
  * CELLAR stores them (`62015TO0235%2801%29`); `encodeURIComponent` leaves them
@@ -27,9 +27,9 @@ import type { SparqlBinding } from './types.js';
  * queries, so those read the canonical work in a follow-up
  * ({@link resolveCelexWorkRows}) and test for it with {@link aliasRivalPattern}.
  */
-export function canonicalAliasPattern(celexTerm: string): string {
+export function canonicalAliasPattern(celexTerm: string, subject = '?work'): string {
   return `OPTIONAL {
-    ?work <http://www.w3.org/2002/07/owl#sameAs> ?canonicalAlias .
+    ${subject} <http://www.w3.org/2002/07/owl#sameAs> ?canonicalAlias .
     FILTER(?canonicalAlias = IRI(CONCAT("${CELEX_ALIAS_NAMESPACE}", ENCODE_FOR_URI(STR(${celexTerm})))))
   }`;
 }

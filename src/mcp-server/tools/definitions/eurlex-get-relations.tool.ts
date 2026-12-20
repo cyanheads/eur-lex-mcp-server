@@ -15,10 +15,7 @@ import {
   ROW_LIMIT_CEILING,
 } from '@/mcp-server/tools/limit-clamp.js';
 import { renderNoticeBlockquote } from '@/mcp-server/tools/markdown-render.js';
-import {
-  CellarSparqlService,
-  getCellarSparqlService,
-} from '@/services/cellar-sparql/cellar-sparql-service.js';
+import { getCellarSparqlService } from '@/services/cellar-sparql/cellar-sparql-service.js';
 import {
   CELEX_PATTERN,
   celexOfAliasUri,
@@ -63,6 +60,7 @@ import {
   isCellarWorkUri,
   otherOwnerNotice,
   resolveWorkOwners,
+  traversalSource,
   type WorkOwner,
 } from '@/services/cellar-sparql/work-owner.js';
 import { resolveCelexWorks } from '@/services/cellar-sparql/work-resolution.js';
@@ -73,12 +71,12 @@ const RelationsOutputSchema = z.object({
     .string()
     .optional()
     .describe(
-      'CELEX number of the source work whose relations were traversed — the celex_number input, or the CELEX resolved from work_uri when the addressed work carries exactly one. Absent when the addressed work carries none, carries several, or, for a CELLAR work URI, its identity was not resolved because every requested relation type is outgoing (amends, repeals, implicitly_repeals, legal_basis, interprets, adopts, declares_void, declares_invalid, confirms, corrects).',
+      'CELEX number of the source work whose relations were traversed — the celex_number input, or the CELEX resolved from work_uri when the addressed work carries exactly one. Absent when the addressed work carries none, carries several, or, for a CELLAR work URI, every requested relation type is outgoing (amends, repeals, implicitly_repeals, legal_basis, interprets, adopts, declares_void, declares_invalid, confirms, corrects).',
     ),
   work_uri: z
     .string()
     .describe(
-      'CELLAR URI of the source work (the work_uri input; the work a work_uri below a work, or an alias, names — for a copy, the work its CELEX resolves to; or resolved from the CELEX).',
+      'CELLAR URI of the work actually traversed. A bare copy or its alias resolves to the work its CELEX identifies. If CELLAR cannot check a bare URI for copies, traversal uses the supplied URI and a notice reports the gap.',
     ),
   relations: z
     .array(
@@ -307,7 +305,7 @@ const relationEnrichment = {
     .string()
     .optional()
     .describe(
-      'Guidance for the next call: when work_uri names an expression, manifestation, or item, or is an alias of a work or of one of those, the work traversed in its place — for a copy, the work its CELEX resolves to — (and any other work CELLAR records the alias for); on an empty first page, how to widen the traversal and, for a treaty article or text, the versions its incoming edges were read against; on a first page where member_states matched no national_transposition measures, the codes it named; on a first page with related_sectors, the sectors and the requested types that returned no related work in them; with article, that interpreted_by leaves out rulings CELLAR records no provision for, or on a first page with none, the article it named — on a treaty text, the versions of the article it read, and on a treaty article naming another article, that the CELEX already names its own; on a page with more rows, the offset to continue from; on a page ending at row 10,000, the relation types and directions that reached it, each with a ready-to-run eurlex_query_sparql query listing its older works; the relation types whose provisions CELLAR did not return; that CELLAR did not return the countries and procedure_types of case-law rows; and on a first page with national_transposition, that CELLAR did not return transposition_summary.',
+      'Guidance for the next call: when CELLAR cannot check a work for copies, or when work_uri names a copy, an expression, manifestation, or item, or is an alias of a work or of one of those, the work traversed in its place — for a copy, the work its CELEX resolves to — (and any other work CELLAR records the alias for); on an empty first page, how to widen the traversal and, for a treaty article or text, the versions its incoming edges were read against; on a first page where member_states matched no national_transposition measures, the codes it named; on a first page with related_sectors, the sectors and the requested types that returned no related work in them; with article, that interpreted_by leaves out rulings CELLAR records no provision for, or on a first page with none, the article it named — on a treaty text, the versions of the article it read, and on a treaty article naming another article, that the CELEX already names its own; on a page with more rows, the offset to continue from; on a page ending at row 10,000, the relation types and directions that reached it, each with a ready-to-run eurlex_query_sparql query listing its older works; the relation types whose provisions CELLAR did not return; that CELLAR did not return the countries and procedure_types of case-law rows; and on a first page with national_transposition, that CELLAR did not return transposition_summary.',
     ),
   limit_clamp: limitClampEnrichment,
 };
@@ -401,7 +399,7 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
       })
       .optional()
       .describe(
-        'CELLAR work resource URI to traverse (e.g. http://publications.europa.eu/resource/cellar/3e485e15-11bd-11e6-ba9a-01aa75ed71a1). Used directly as the addressed work; an expression, manifestation, or item URI (…/cellar/{id}.0006, ….0006.03, ….0006.03/DOC_1) and an owl:sameAs alias CELLAR records for a work or for one of those (http://publications.europa.eu/resource/eli/reg/2006/1907/oj, …/resource/oj/JOL_2016_119_R_0001, …/resource/ecli/ECLI%3AEU%3AC%3A2015%3A650) are traversed as the work they name, with a notice — for a do_not_index copy or second work (aliased …_1, …_EXT), the work its CELEX resolves to. A …/resource/celex/{CELEX} alias is traversed as that CELEX, or, when no work carries that CELEX, as the work CELLAR records the alias for. When an incoming type is traversed, its CELEX identity is resolved for the national_transposition act match and the versions of a treaty article, both of which stand down when the work carries several CELEX numbers — address such a work by celex_number to name the act you mean. Provide exactly one of celex_number or work_uri.',
+        'CELLAR work resource URI to traverse (e.g. http://publications.europa.eu/resource/cellar/3e485e15-11bd-11e6-ba9a-01aa75ed71a1). A bare copy is traversed as the work its single CELEX resolves to, with a notice naming both. An expression, manifestation, or item URI (…/cellar/{id}.0006, ….0006.03, ….0006.03/DOC_1) and an owl:sameAs alias CELLAR records for a work or for one of those (http://publications.europa.eu/resource/eli/reg/2006/1907/oj, …/resource/oj/JOL_2016_119_R_0001, …/resource/ecli/ECLI%3AEU%3AC%3A2015%3A650) are traversed as the work they name, with a notice — for a do_not_index copy or second work (aliased …_1, …_EXT), the work its CELEX resolves to. A …/resource/celex/{CELEX} alias is traversed as that CELEX, or, when no work carries that CELEX, as the work CELLAR records the alias for. When an incoming type is traversed, its CELEX identity is resolved for the national_transposition act match and the versions of a treaty article, both of which stand down when the work carries several CELEX numbers — address such a work by celex_number to name the act you mean. Provide exactly one of celex_number or work_uri.',
       ),
     relation_types: z
       .array(enumInput(RELATION_TYPES, z.enum([...RELATION_TYPES])))
@@ -609,8 +607,9 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
     /** Works of the versions a treaty source reads (#199), by CELEX. */
     let works = new Map<string, string>();
     let scope: TreatyScope;
-    /** Set when work_uri names a work only through the owning-work query (#233). */
+    /** A work alias, copy redirect, or incomplete identity check. */
     let aliasNotice: string | undefined;
+    let copyCheckFailed = false;
     /**
      * The traversal of a work_uri the owning-work query resolved (#233): the work it
      * names, whose row carries its CELEX identity, so no source identity is read. A
@@ -653,7 +652,7 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
        * (`….0006`, `….0006.03`, `….0006.03/DOC_1`), holds none of the work's edges,
        * so a work_uri that is not a bare CELLAR work URI is resolved to the work it
        * names first, in one request (#233). A URI no resource records is traversed as
-       * given; a bare CELLAR work URI sends nothing more.
+       * given. Bare CELLAR works are checked for copies below.
        */
       const [owner, otherOwner] =
         addressable && !isCellarWorkUri(workUriInput)
@@ -669,45 +668,17 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
         } = await ownerTraversal(workUriInput, owner, otherOwner));
       } else {
         workUri = workUriInput;
-        /**
-         * Establish the addressed work's CELEX identity, which gates the
-         * `national_transposition` act-core constraint and names a treaty article's
-         * versions. Two rows are requested rather than one so an ambiguous identity is
-         * detectable: a CELLAR work can carry many CELEX values — a national
-         * implementing measure holds one per directive it transposes, dozens in
-         * practice — and there is no principled basis for choosing among them. Picking
-         * the first would silently constrain the traversal to an arbitrary act, so an
-         * ambiguous work supplies no source CELEX at all and `national_transposition`
-         * returns nothing rather than measures selected against an act the caller never
-         * named, and no other version is read.
-         *
-         * Only the incoming arms consume that identity, `national_transposition` among
-         * them, so the lookup runs only when one is traversed, and a traversal of
-         * outgoing types alone spends no CELLAR round-trip on it.
-         */
-        if (traversesIncoming && addressable) {
-          const sourceIdentitySparql = `
-SELECT ?sourceCelex WHERE {
-  <${workUri}> cdm:resource_legal_id_celex ?sourceCelex .
-} ORDER BY ?sourceCelex LIMIT 2`;
-
-          const sourceIdentityBindings = await svc.query(sourceIdentitySparql, ctx);
-          const sourceCelexValues = [
-            ...new Set(
-              sourceIdentityBindings
-                .map((b) => CellarSparqlService.bindingValue(b, 'sourceCelex'))
-                .filter((value): value is string => !!value),
-            ),
-          ];
-          sourceCelexNumber = sourceCelexValues.length === 1 ? sourceCelexValues[0] : undefined;
-          if (sourceCelexValues.length > 1) {
-            ctx.log.info(
-              'Work carries several CELEX identifiers; act-core constraint stands down',
-              {
-                workUri,
-                sourceCelexValues,
-              },
-            );
+        if (addressable) {
+          const source = await traversalSource(svc, workUriInput, traversesIncoming, ctx);
+          // Bare outgoing-only requests check for copies without echoing a CELEX.
+          if (traversesIncoming) sourceCelexNumber = source.celex;
+          if (source.kind === 'redirect') {
+            workUri = source.target;
+            aliasNotice = `work_uri ${workUriInput} carries CELEX ${source.celex}. Traversed the work that CELEX resolves to, ${workUri}.`;
+          } else if (source.kind === 'unverified') {
+            copyCheckFailed = true;
+            aliasNotice =
+              'CELLAR could not verify whether this work is a copy. Traversed the supplied URI directly. Relations may be incomplete.';
           }
         }
         // A treaty work's other versions take one more round trip on this path.
@@ -905,7 +876,7 @@ SELECT ?sourceCelex WHERE {
       }
       if (filterNotices.length > 0) {
         notices.push(...filterNotices);
-      } else if (workRelations.length === 0) {
+      } else if (workRelations.length === 0 && !copyCheckFailed) {
         // A treaty source names the versions its incoming edges were read against (#199).
         const read = versions
           ? `; its incoming edges were read against ${celexList(versions.map((v) => v.celex))}`
@@ -994,10 +965,8 @@ SELECT ?sourceCelex WHERE {
     // post-filter relations — no extra queries).
     const emptyRelationTypes = requestedTypes.filter((t) => !presentTypes.has(t));
 
-    // Echo the CELEX the traversal actually ran against. On the work_uri path that
-    // is the identity resolved from the work — reported only when the work carries
-    // exactly one, which is also the only case where it gated the act-core
-    // constraint — so the caller can see which act national_transposition matched.
+    // Bare work URIs echo a unique CELEX only for incoming traversals (#73).
+    // An alias or a URI below a work also echoes it on outgoing pages (#233).
     const resolvedCelexNumber = celexNumber ?? sourceCelexNumber;
 
     return {

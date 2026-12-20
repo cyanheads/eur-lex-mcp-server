@@ -2019,6 +2019,77 @@ describe('eurlex_get_document', () => {
       return { result, enrichment: getEnrichment(ctx) };
     };
 
+    const windowOf = async (body: string, args: Record<string, unknown>) => {
+      mockBody(body);
+      const response = await runToolContract(eurlex_get_document, {
+        celex_number: '32016R0679',
+        ...args,
+      });
+      expect(response.isError).toBeFalsy();
+      const result = eurlex_get_document.output.parse(response.structuredContent);
+      const text = response.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+      expect(text.isWellFormed()).toBe(true);
+      return { ...result, text, enriched: response.structuredContent };
+    };
+
+    it('counts a whole astral character in UTF-16 units and clamps past the end', async () => {
+      const page = await windowOf('A😀Z', { offset: 1, limit: 2 });
+      expect(page).toMatchObject({
+        content: '😀',
+        content_offset: 1,
+        content_chars_returned: 2,
+        content_chars_total: 4,
+      });
+      expect(page.text).toContain('offset=3');
+      expect(await windowOf('A😀Z', { offset: 7 })).toMatchObject({
+        content_offset: 4,
+        content_chars_returned: 0,
+        has_more: false,
+      });
+    });
+
+    it('reconstructs a body across a split pair and advances even at limit one', async () => {
+      const body = 'A😀Z';
+      const first = await windowOf(body, { limit: 2 });
+      expect(first.content).toBe('A');
+      expect(first.text).toContain('offset=1');
+      const pair = await windowOf(body, { offset: 1, limit: 1 });
+      expect(pair.enriched).toMatchObject({
+        content: '😀',
+        content_offset: 1,
+        shown: 2,
+        cap: 2,
+        notice: expect.stringContaining('limit=1'),
+      });
+      expect(pair.text).toContain('offset=3');
+      const last = await windowOf(body, { offset: 3, limit: 1 });
+      expect([first.content, pair.content, last.content].join('')).toBe(body);
+      expect(last.has_more).toBe(false);
+      const shifted = await windowOf('A😀', { offset: 2, limit: 1 });
+      expect(shifted).toMatchObject({ content_offset: 1, content: '😀', has_more: false });
+      expect(shifted.text).toContain('offset=1');
+      expect(shifted.text).toContain('limit=1');
+    });
+
+    it.each([{ content_mode: 'full' }, { select: { articles: '1' } }])(
+      'backs up the cap for %o',
+      async (args) => {
+        const prefix = '<p class="oj-ti-art">Article 1</p>\n<p>'.padEnd(99_999, 'a');
+        const page = await windowOf(`${prefix}😀</p>`, args);
+        expect(page.content).toBe(prefix);
+        expect(page.enriched).toMatchObject({ shown: 99_999, cap: 100_000 });
+        if ('select' in args) {
+          expect(page.selection?.sections_in_content).toBe(1);
+          expect(page.text).toContain('99999 characters from 1 disjoint section');
+          expect(page.text).toContain('cut at 99999');
+          expect(page.has_more).toBe(false);
+        } else {
+          expect(page.text).toContain('offset=99999');
+          expect(page.has_more).toBe(true);
+        }
+      },
+    );
+
     it('#80: caps an oversized selection at the body ceiling and keeps has_more false', async () => {
       const { result } = await runSelect(OVERSIZED_BODY, { articles: '1,2' });
 
