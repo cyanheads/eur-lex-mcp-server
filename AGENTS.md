@@ -228,6 +228,8 @@ See framework CLAUDE.md and the `api-errors` skill for the full auto-classificat
 ```text
 src/
   index.ts                              # createApp() entry point
+  utils/
+    code-point-boundary.ts              # Keep UTF-16 pairs whole in document windows, echoes and diagnostics
   config/
     server-config.ts                    # Server-specific env vars (Zod schema)
   services/
@@ -245,10 +247,11 @@ src/
       preparatory-reference.ts          # Commission document number and procedure reference parser and resolution to a CELEX
       relation-traversal.ts             # Relation-type model, paged per-type traversal, and the per-member-state transposition count
       request-chunks.ts                 # Shared splitter: keyed lookups split to CELLAR's 8,192-byte request limit, sent 6 at a time
+      search-phrase.ts                  # Attribute full-text refusals to the search predicates sent to CELLAR
       sort-window.ts                    # CELLAR's 10,000-row sort window (page sizing, window-end reading), the date_to-only date floor, and the no-date placeholders every date reader drops (cellarDate)
       sparql-request-body.ts            # PREFIX block, raw UTF-8 application/sparql-query request body, its byte count, and CELLAR's request limit
       work-agents.ts                    # Institutions and Advocates General of a work
-      work-owner.ts                     # The work a URI below a work, or an owl:sameAs alias, names, and whether that work carries its CELEX's own alias: the owning-work query shared by eurlex_get_document's work_uri miss path and eurlex_get_relations
+      work-owner.ts                     # Resolve expression, manifestation, item and alias owners, and identify bare copy works for traversal
       work-resolution.ts                # CELEX → canonical work resolution
       types.ts                          # SPARQL binding types
     eurlex-content/

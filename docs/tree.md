@@ -1,6 +1,6 @@
 # eur-lex-mcp-server - Directory Structure
 
-Generated on: 2026-12-18 15:03:11
+Generated on: 2026-12-20 01:50:25
 
 ```text
 eur-lex-mcp-server/
@@ -205,6 +205,7 @@ eur-lex-mcp-server/
 │   │   │   ├── preparatory-reference.ts
 │   │   │   ├── relation-traversal.ts
 │   │   │   ├── request-chunks.ts
+│   │   │   ├── search-phrase.ts
 │   │   │   ├── sort-window.ts
 │   │   │   ├── sparql-request-body.ts
 │   │   │   ├── types.ts
@@ -216,6 +217,8 @@ eur-lex-mcp-server/
 │   │       ├── eurlex-content-service.ts
 │   │       ├── formex-package.ts
 │   │       └── html-to-markdown.ts
+│   ├── utils/
+│   │   └── code-point-boundary.ts
 │   └── index.ts
 ├── tests/
 │   ├── config/
