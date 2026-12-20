@@ -1878,6 +1878,25 @@ describe('legacy recitals numbered N) and inflected article keywords (#131)', ()
   });
 });
 
+/**
+ * Ten reads per round keep the 5k sample above the clock's resolution. At 320k a
+ * linear scan takes about 64 times as long and a quadratic one about 4096. Each
+ * input gets its own test so unrelated scans never share a wall-clock deadline.
+ */
+async function expectLinearReads(setup: (n: number) => () => unknown) {
+  const timed = (n: number) => {
+    const read = setup(n);
+    return () => {
+      for (let round = 0; round < 10; round++) read();
+    };
+  };
+  const tSmall = await bestCpuMs(timed(5_000));
+  const tLarge = await bestCpuMs(timed(320_000));
+  const timings = `${tLarge.toFixed(3)} ms at 320k, ${tSmall.toFixed(3)} ms at 5k`;
+  expect(tLarge / tSmall, timings).toBeLessThan(256);
+  expect(tLarge, timings).toBeLessThan(1_000);
+}
+
 describe('where an act’s sections stop (#153)', () => {
   const FINAL_PART = '<div class="eli-subdivision" id="fnp_1">';
   const NOTES_RULE = '<hr class="separator-short"/>';
@@ -2054,42 +2073,31 @@ describe('where an act’s sections stop (#153)', () => {
     });
   });
 
-  it(
-    'reads the boundaries in linear time on unclosed and empty markup',
-    async () => {
-      // Each size is read ten times per round, so the 5k reading stands well above the
-      // clock's resolution. A linear read takes about 64x as long at 320k as at 5k, a
-      // quadratic one about 4096x; the cap is 256x, and 100 ms per 320k read.
-      const span = async (body: (n: number) => [string, ContentFormat, string?]) => {
-        const timed = (n: number) => {
-          const [content, format, source] = body(n);
-          return () => {
-            for (let round = 0; round < 10; round++)
-              readActStructure(content, format, 'EN', source);
-          };
-        };
-        const tSmall = await bestCpuMs(timed(5_000));
-        const tLarge = await bestCpuMs(timed(320_000));
-        const timings = `${tLarge.toFixed(3)} ms at 320k, ${tSmall.toFixed(3)} ms at 5k`;
-        expect(tLarge / tSmall, timings).toBeLessThan(256);
-        expect(tLarge, timings).toBeLessThan(1_000);
-      };
-      const head = '<p>Article 1</p>\n';
-      // Openers with no closer: a final-part div and a notes rule that never finish.
-      await span((n) => [`${head}${'<div id="fnp_'.repeat(n / 13)}`, 'html']);
-      await span((n) => [`${head}${'<hr class="separator-'.repeat(n / 21)}`, 'html']);
-      await span((n) => [`${head}<div ${'a'.repeat(n)}`, 'html']);
-      // A final part followed by nothing but empty or unclosed paragraphs.
-      const empty = (n: number) => `${head}<div id="fnp_1">${'<p><p></p>'.repeat(n / 10)}`;
-      await span((n) => [empty(n), 'html']);
-      // A Markdown body whose lines never open with the final part's words.
-      await span((n) => [
+  const head = '<p>Article 1</p>\n';
+  it.each<[string, (n: number) => [string, ContentFormat, string?]]>([
+    ['unclosed final parts', (n) => [`${head}${'<div id="fnp_'.repeat(n / 13)}`, 'html']],
+    ['unclosed notes rules', (n) => [`${head}${'<hr class="separator-'.repeat(n / 21)}`, 'html']],
+    ['one unclosed div', (n) => [`${head}<div ${'a'.repeat(n)}`, 'html']],
+    ['empty paragraphs', (n) => [`${head}<div id="fnp_1">${'<p><p></p>'.repeat(n / 10)}`, 'html']],
+    [
+      'Markdown without the final part’s words',
+      (n) => [
         `Article 1\n\n${'Signed.\n'.repeat(n / 8)}`,
         'markdown',
         `${head}<div id="fnp_1"><p>Done at Brussels.</p></div>`,
-      ]);
-      await span((n) => [`${'<ENACTING.TERMS></ENACTING.TERMS'.repeat(n / 32)}`, 'xml']);
-    },
+      ],
+    ],
+    [
+      'incomplete Formex end tags',
+      (n) => ['<ENACTING.TERMS></ENACTING.TERMS'.repeat(n / 32), 'xml'],
+    ],
+  ])(
+    'reads the boundaries in linear time on %s',
+    (_label, body) =>
+      expectLinearReads((n) => {
+        const [content, format, source] = body(n);
+        return () => readActStructure(content, format, 'EN', source);
+      }),
     CPU_TIMED_TEST_TIMEOUT_MS,
   );
 });
@@ -2203,29 +2211,20 @@ describe('headings inside an annex are not the act’s own (#157)', () => {
     });
   });
 
-  it(
-    'finds the annex container and Formex annex parts in linear time on unclosed markup',
-    async () => {
-      const span = async (body: (n: number) => [string, ContentFormat]) => {
-        const timed = (n: number) => {
-          const [content, format] = body(n);
-          return () => {
-            for (let round = 0; round < 10; round++) parseActStructure(content, format, 'EN');
-          };
-        };
-        const tSmall = await bestCpuMs(timed(5_000));
-        const tLarge = await bestCpuMs(timed(320_000));
-        const timings = `${tLarge.toFixed(3)} ms at 320k, ${tSmall.toFixed(3)} ms at 5k`;
-        expect(tLarge / tSmall, timings).toBeLessThan(256);
-        expect(tLarge, timings).toBeLessThan(1_000);
-      };
-      const head = '<p>Article 1</p>\n';
-      await span((n) => [`${head}${'<div id="anx'.repeat(n / 12)}`, 'html']);
-      await span((n) => [`${head}<div ${'a'.repeat(n)}`, 'html']);
-      const article = '<TI.ART>Article 1</TI.ART>';
-      await span((n) => [`${article}${'<CONS.ANNEX '.repeat(n / 12)}`, 'xml']);
-      await span((n) => [`${'<ANNEX><TI><P>CHAPTER I</P></TI>'.repeat(n / 31)}`, 'xml']);
-    },
+  const head = '<p>Article 1</p>\n';
+  const article = '<TI.ART>Article 1</TI.ART>';
+  it.each<[string, (n: number) => [string, ContentFormat]]>([
+    ['unclosed annex divs', (n) => [`${head}${'<div id="anx'.repeat(n / 12)}`, 'html']],
+    ['one unclosed div', (n) => [`${head}<div ${'a'.repeat(n)}`, 'html']],
+    ['unclosed consolidated annexes', (n) => [`${article}${'<CONS.ANNEX '.repeat(n / 12)}`, 'xml']],
+    ['nested annexes', (n) => ['<ANNEX><TI><P>CHAPTER I</P></TI>'.repeat(n / 31), 'xml']],
+  ])(
+    'finds the annex container and Formex annex parts in linear time on %s',
+    (_label, body) =>
+      expectLinearReads((n) => {
+        const [content, format] = body(n);
+        return () => parseActStructure(content, format, 'EN');
+      }),
     CPU_TIMED_TEST_TIMEOUT_MS,
   );
 });
@@ -2379,31 +2378,19 @@ describe('a lone unnumbered annex is selected as "ANNEX" (#156)', () => {
     expect(select(DIRECTIVE_OJ_HTML, { annexes: '.' }).requested).toEqual([]);
   });
 
-  it(
-    'reads a caller-sized annexes selector in linear time',
-    async () => {
+  it.each<[string, (n: number) => string]>([
+    ['leading whitespace', (n) => `${' '.repeat(n - 6)}anhang`],
+    ['repeated keyword without separators', (n) => 'annex'.repeat(n / 5)],
+    ['repeated tokens', (n) => 'annex,'.repeat(n / 6)],
+  ])(
+    'reads a caller-sized annexes selector in linear time with %s',
+    (_label, build) => {
       const html = loneAnnexAct('Artikel 1', 'ANHANG');
       const headings = parseActStructure(html, 'html', 'DE');
-      const span = async (build: (n: number) => string) => {
-        const timed = (n: number) => {
-          const annexes = build(n);
-          return () => {
-            for (let round = 0; round < 10; round++) {
-              extractSections(html, headings, { annexes }, 'DE');
-            }
-          };
-        };
-        const tSmall = await bestCpuMs(timed(5_000));
-        const tLarge = await bestCpuMs(timed(320_000));
-        const timings = `${tLarge.toFixed(3)} ms at 320k, ${tSmall.toFixed(3)} ms at 5k`;
-        expect(tLarge / tSmall, timings).toBeLessThan(256);
-        expect(tLarge, timings).toBeLessThan(1_000);
-      };
-      // One keyword behind a whitespace run, the keyword repeated with no separator,
-      // and keyword tokens repeated.
-      await span((n) => `${' '.repeat(n - 6)}anhang`);
-      await span((n) => 'annex'.repeat(n / 5));
-      await span((n) => 'annex,'.repeat(n / 6));
+      return expectLinearReads((n) => {
+        const annexes = build(n);
+        return () => extractSections(html, headings, { annexes }, 'DE');
+      });
     },
     CPU_TIMED_TEST_TIMEOUT_MS,
   );
@@ -2478,29 +2465,28 @@ describe('a select sent as one string (#195)', () => {
     },
   );
 
-  it(
-    'reads a caller-sized string in linear time',
-    async () => {
-      const span = async (label: string, build: (n: number) => string) => {
-        const timed = (n: number) => {
-          const text = build(n);
-          return () => {
-            for (let round = 0; round < 10; round++) readSelectorString(text);
-          };
+  it.each<[string, (n: number) => string]>([
+    ['a line-broken run of words', (n) => `${'§1 x'.repeat(n / 4)}\ny`],
+    ['a run of blank lines', (n) => '  \r\n'.repeat(n / 4)],
+    ['one kind word behind a whitespace run', (n) => `${' '.repeat(n - 9)}Article 4`],
+    ['one long word', (n) => 'article'.repeat(n / 7)],
+    ['repeated tokens', (n) => 'Article 1,'.repeat(n / 10)],
+  ])(
+    'reads a caller-sized string in linear time on %s',
+    async (label, build) => {
+      const timed = (n: number) => {
+        const text = build(n);
+        return () => {
+          for (let round = 0; round < 10; round++) readSelectorString(text);
         };
-        const base = await bestCpuMs(timed(5_000));
-        for (let n = 10_000; n <= 320_000; n *= 2) {
-          const t = await bestCpuMs(timed(n));
-          const timings = `${label}: ${t.toFixed(3)} ms at ${n}, ${base.toFixed(3)} ms at 5000`;
-          expect(t, timings).toBeLessThan(1_000);
-          if (n === 320_000) expect(t / base, timings).toBeLessThan(256);
-        }
       };
-      await span('a line-broken run of words', (n) => `${'§1 x'.repeat(n / 4)}\ny`);
-      await span('a run of blank lines', (n) => '  \r\n'.repeat(n / 4));
-      await span('one kind word behind a whitespace run', (n) => `${' '.repeat(n - 9)}Article 4`);
-      await span('one long word', (n) => 'article'.repeat(n / 7));
-      await span('repeated tokens', (n) => 'Article 1,'.repeat(n / 10));
+      const base = await bestCpuMs(timed(5_000));
+      for (let n = 10_000; n <= 320_000; n *= 2) {
+        const t = await bestCpuMs(timed(n));
+        const timings = `${label}: ${t.toFixed(3)} ms at ${n}, ${base.toFixed(3)} ms at 5000`;
+        expect(t, timings).toBeLessThan(1_000);
+        if (n === 320_000) expect(t / base, timings).toBeLessThan(256);
+      }
     },
     CPU_TIMED_TEST_TIMEOUT_MS,
   );
