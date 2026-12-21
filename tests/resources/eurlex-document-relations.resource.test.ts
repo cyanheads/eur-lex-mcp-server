@@ -1626,5 +1626,40 @@ describe('eurlex_document_relations_resource', () => {
       expect(wireRelations).toEqual(expectedNt);
       expect(text).not.toContain('1001-01-01');
     });
+
+    it('returns publication_date on national_transposition rows, absent for the no-date value, over the wire too (#260)', async () => {
+      const measure = (code: string, doc: string, journal: string) => ({
+        ...makeRelationBinding({
+          relatedWork: `${CELLAR}${code}`,
+          direction: 'incoming',
+          relatedCelex: `72022L2555${code}`,
+        }),
+        relatedDateMax: { type: 'literal', value: doc },
+        publicationDateMin: { type: 'literal', value: journal },
+        notificationDateMin: { type: 'literal', value: '2026-10-21' },
+      });
+      mockQuery.mockImplementation(
+        routeQuery({
+          resolve: [makeResolveBinding(DIRECTIVE_680_WORK_URI)],
+          nationalTransposition: [
+            measure('HUN_202607957', '2026-10-21', '1001-01-01'),
+            measure('BEL_202402838', '2024-05-17', '2024-05-17'),
+          ],
+        }),
+      );
+
+      const { result: read, error } = await readOverWire('eurlex://document/32022L2555/relations');
+      expect(error).toBeUndefined();
+      const { relations } = JSON.parse(read?.contents[0]?.text ?? '') as {
+        relations: Array<Record<string, unknown>>;
+      };
+      expect(
+        relations.map((r) => [r.related_date, r.publication_date, r.notification_date]),
+      ).toEqual([
+        ['2026-10-21', undefined, '2026-10-21'],
+        ['2024-05-17', '2024-05-17', '2026-10-21'],
+      ]);
+      expect(relations[0]).not.toHaveProperty('publication_date');
+    });
   });
 });

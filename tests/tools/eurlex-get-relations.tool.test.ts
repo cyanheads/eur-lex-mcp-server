@@ -16,10 +16,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { eurlex_get_relations } from '@/mcp-server/tools/definitions/eurlex-get-relations.tool.js';
 import {
   articleLocationPattern,
-  compactProvision,
   parseArticle,
-  RELATION_TYPES,
-} from '@/services/cellar-sparql/relation-traversal.js';
+} from '@/services/cellar-sparql/article-designator.js';
+import { compactProvision, RELATION_TYPES } from '@/services/cellar-sparql/relation-traversal.js';
 import {
   CELLAR,
   canonicalWork,
@@ -2917,7 +2916,7 @@ describe('eurlex_get_relations', () => {
     it.each(['identifier', 'id'])(
       'still rejects %s, which could name celex_number or work_uri',
       async (key) => {
-        const hint = `Unknown key ${key}. This tool accepts: celex_number, work_uri, relation_types, member_states, article, related_sectors, offset, limit.`;
+        const hint = `Unknown key ${key}. This tool accepts: celex_number, work_uri, relation_types, member_states, article, include_citation_paragraphs, related_sectors, offset, limit.`;
 
         const result = await callTool({ [key]: '32016R0679' });
 
@@ -5127,6 +5126,7 @@ describe('eurlex_get_relations', () => {
         'related_celex_number',
         'related_member_state',
         'related_date',
+        'publication_date',
         'notification_date',
         'related_title',
         'countries',
@@ -5134,6 +5134,7 @@ describe('eurlex_get_relations', () => {
         'referring_court',
         'case_reference',
         'provisions',
+        'citations',
         'recorded_against',
       ]);
     });
@@ -6440,7 +6441,7 @@ describe('eurlex_get_relations', () => {
   ${PAGING}${TITLE_JOIN}`);
       expect(
         queryOn('cdm:measure_national_implementing_implements_resource_legal'),
-      ).toBe(`SELECT ?relatedWork ?relatedCelexSample ?direction ?relatedDateMax (MAX(STR(?relatedTitle)) AS ?relatedTitleMax) (MIN(STR(?notificationDate)) AS ?notificationDateMin) WHERE {
+      ).toBe(`SELECT ?relatedWork ?relatedCelexSample ?direction ?relatedDateMax (MAX(STR(?relatedTitle)) AS ?relatedTitleMax) (MIN(STR(?publicationDate)) AS ?publicationDateMin) (MIN(STR(?notificationDate)) AS ?notificationDateMin) WHERE {
   ${SELECT_ARM}
     ?relatedWork cdm:measure_national_implementing_implements_resource_legal <${GDPR_WORK_URI}> .
     ?relatedWork cdm:resource_legal_id_celex ?relatedCelex .
@@ -6453,6 +6454,10 @@ describe('eurlex_get_relations', () => {
     ?relatedExpr cdm:expression_belongs_to_work ?relatedWork .
     ?relatedExpr cdm:expression_uses_language <http://publications.europa.eu/resource/authority/language/ENG> .
     ?relatedExpr cdm:expression_title ?relatedTitle .
+  }
+  OPTIONAL {
+    ?relatedWork cdm:measure_national_implementing_date_official_journal ?publicationDate .
+    FILTER(STR(?publicationDate) NOT IN ("1001-01-01", "1002-02-02"))
   }
   OPTIONAL {
     ?relatedWork cdm:measure_national_implementing_date_notification ?notificationDate .
@@ -7731,6 +7736,117 @@ describe('eurlex_get_relations national transposition notification dates (#221)'
         .shape;
     expect(summaryEntryShape.first_notification.description).toContain('notification');
     expect(summaryEntryShape.last_notification.description).toContain('notification');
+  });
+});
+
+describe('eurlex_get_relations national transposition publication dates (#260)', () => {
+  beforeEach(() => {
+    mockQuery.mockReset();
+    mockMaxResults = 100;
+  });
+
+  const JOURNAL_PREDICATE = 'cdm:measure_national_implementing_date_official_journal';
+  const NIS2_WORK_URI = `${CELLAR}directive-2022-2555`;
+
+  /** The measures of 32022L2555 as CELLAR records their dates, no-date values included. */
+  const MEASURES = [
+    // No journal date: CELLAR's document date is the notification date.
+    { code: 'HUN_202607957', doc: '2026-10-21', journal: '1001-01-01', notified: '2026-10-21' },
+    { code: 'BEL_202402838', doc: '2024-05-17', journal: '2024-05-17', notified: '2024-05-29' },
+    { code: 'ITA_202405823', doc: '2024-10-01', journal: '2024-10-01+02:00', notified: undefined },
+    { code: 'IRL_100001', doc: '1001-01-01', journal: '1002-02-02', notified: '1001-01-01' },
+    { code: 'NLD_100002', doc: '2023-02-01', journal: undefined, notified: undefined },
+  ];
+
+  /** CELLAR's page rows: each date only where the query asks for it, placeholders unfiltered. */
+  const cellar = async (q: string): Promise<Row[]> => {
+    if (isResolutionQuery(q)) return resolveRowsFor(q, [makeResolveBinding(NIS2_WORK_URI)]);
+    if (isSummaryQuery(q)) return [];
+    const row = (code: string, doc: string, journal?: string, notified?: string): Row => ({
+      ...datedRow({
+        relatedWork: `${CELLAR}${code}`,
+        direction: 'incoming',
+        relatedCelex: code,
+        date: doc,
+      }),
+      ...(journal ? { publicationDateMin: { type: 'literal', value: journal } } : {}),
+      ...(notified ? { notificationDateMin: { type: 'literal', value: notified } } : {}),
+    });
+    if (q.includes('cdm:measure_national_implementing_implements_resource_legal')) {
+      return MEASURES.map((m) =>
+        row(
+          `72022L2555${m.code}`,
+          m.doc,
+          q.includes(JOURNAL_PREDICATE) ? m.journal : undefined,
+          m.notified,
+        ),
+      );
+    }
+    // A stray binding on another type must not reach its row.
+    return q.includes('cdm:work_cites_work') ? [row('32024R0001', '2024-02-01', '2024-02-02')] : [];
+  };
+
+  it('carries the national journal date as publication_date, absent for CELLAR’s no-date values, leaving the other dates as they were', async () => {
+    mockQuery.mockImplementation(cellar);
+    const result = await runToolContract(eurlex_get_relations, {
+      celex_number: '32022L2555',
+      relation_types: ['national_transposition', 'cites'],
+    });
+    expect(result.isError).toBeFalsy();
+    // 1 resolve + 2 page queries + 1 summary: the date rides the page query.
+    expect(mockQuery).toHaveBeenCalledTimes(4);
+
+    const { relations } = eurlex_get_relations.output.parse(result.structuredContent);
+    const dates = (celex: string) => {
+      const found = relations.find((r) => r.related_celex_number === celex);
+      return [found?.related_date, found?.publication_date, found?.notification_date];
+    };
+    expect(dates('72022L2555HUN_202607957')).toEqual(['2026-10-21', undefined, '2026-10-21']);
+    expect(dates('72022L2555BEL_202402838')).toEqual(['2024-05-17', '2024-05-17', '2024-05-29']);
+    expect(dates('72022L2555ITA_202405823')).toEqual(['2024-10-01', '2024-10-01', undefined]);
+    expect(dates('72022L2555IRL_100001')).toEqual([undefined, undefined, undefined]);
+    expect(dates('72022L2555NLD_100002')).toEqual(['2023-02-01', undefined, undefined]);
+    expect(dates('32024R0001')).toEqual(['2024-02-01', undefined, undefined]);
+
+    const text = contentText(result);
+    expect(text).toContain(
+      `(${CELLAR}72022L2555BEL_202402838) — member state BEL · 2024-05-17 · published 2024-05-17 · notified 2024-05-29\n`,
+    );
+    expect(text).toContain(
+      `(${CELLAR}72022L2555HUN_202607957) — member state HUN · 2026-10-21 · notified 2026-10-21\n`,
+    );
+    expect(text.match(/published/g)).toHaveLength(2);
+    expect(readCommonMark(text)).toContain('published 2024-10-01');
+  });
+
+  it('joins the journal date outside the paged subquery, filtering no-date values before MIN, on national_transposition alone', async () => {
+    mockQuery.mockImplementation(cellar);
+    await runToolContract(eurlex_get_relations, {
+      celex_number: '32022L2555',
+      relation_types: ['national_transposition', 'cites'],
+    });
+    const [measures = '', cites = ''] = ['measure_national_implementing_implements', 'cites_work']
+      .map((marker) => pageQueries().find((q) => q.includes(marker)))
+      .map((q) => q ?? '');
+    const paged = measures.lastIndexOf('OFFSET 0 }');
+    expect(paged).toBeGreaterThan(0);
+    expect(measures.slice(0, paged)).not.toContain(JOURNAL_PREDICATE);
+    expect(measures.slice(paged)).toContain(
+      `OPTIONAL {\n    ?relatedWork ${JOURNAL_PREDICATE} ?publicationDate .\n    FILTER(STR(?publicationDate) NOT IN ("1001-01-01", "1002-02-02"))\n  }`,
+    );
+    expect(measures).toContain('(MIN(STR(?publicationDate)) AS ?publicationDateMin)');
+    expect(cites).toContain('cdm:work_cites_work');
+    expect(cites).not.toContain(JOURNAL_PREDICATE);
+  });
+
+  it('says when related_date and latest_date can be the notification date', () => {
+    const { relations, transposition_summary } = eurlex_get_relations.output.shape;
+    const row = relations.element.shape;
+    const entry = transposition_summary.unwrap().shape.by_member_state.element.shape;
+    expect(row.related_date.description).toContain('publication_date');
+    expect(row.related_date.description).toMatch(/no journal date.*notification_date/);
+    expect(entry.latest_date.description).toMatch(/no journal date.*notification date/);
+    expect(row.publication_date.description).toContain('1001-01-01');
   });
 });
 

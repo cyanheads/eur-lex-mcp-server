@@ -29,7 +29,7 @@ export const eurlex_document_relations_resource = resource(
   {
     name: 'EUR-Lex document relations',
     description:
-      'One-hop CDM relationship summary for a CELLAR work by CELEX number: amendment and repeal chain, consolidations, national transposition measures, legal basis and the works adopted under it, the proposal it adopts (or, for a proposal, the act that adopted it), interpreting rulings (or, for a ruling, what it interprets), the rulings that annulled it, declared it invalid, or dismissed an action or appeal against it (or, for a ruling, what it annulled, set aside, declared invalid, or left standing), the corrigenda correcting it (or, for a corrigendum, the act it corrects), and citations — the newest 25 per relation type and direction. Each related work carries its CELEX, its document date, and its English title where it has them, and national transposition rows also carry their member state and work-level notification date where CELLAR records them. A TFEU, TEU, or Charter article or whole text reads its incoming edges in all four Lisbon versions, each such row naming in recorded_against the versions its edge is recorded against. A CELEX containing "/" is read with each "/" encoded as %2F: eurlex://document/12016P%2FTXT/relations.',
+      'One-hop CDM relationship summary for a CELLAR work by CELEX number: amendment and repeal chain, consolidations, national transposition measures, legal basis and the works adopted under it, the proposal it adopts (or, for a proposal, the act that adopted it), interpreting rulings (or, for a ruling, what it interprets), the rulings that annulled it, declared it invalid, or dismissed an action or appeal against it (or, for a ruling, what it annulled, set aside, declared invalid, or left standing), the corrigenda correcting it (or, for a corrigendum, the act it corrects), and citations — the newest 25 per relation type and direction. Each related work carries its CELEX, its document date, and its English title where it has them, and national transposition rows also carry their member state, national journal publication date (publication_date), and work-level notification date where CELLAR records them; with no publication_date, related_date can be the notification date. A TFEU, TEU, or Charter article or whole text reads its incoming edges in all four Lisbon versions, each such row naming in recorded_against the versions its edge is recorded against. A CELEX containing "/" is read with each "/" encoded as %2F: eurlex://document/12016P%2FTXT/relations.',
     mimeType: 'application/json',
     params: z.object({
       celexNumber: z
@@ -122,6 +122,7 @@ export const eurlex_document_relations_resource = resource(
         ...(r.relatedCelexNumber ? { related_celex_number: r.relatedCelexNumber } : {}),
         ...(r.relatedMemberState ? { related_member_state: r.relatedMemberState } : {}),
         ...(r.relatedDate ? { related_date: r.relatedDate } : {}),
+        ...(r.publicationDate ? { publication_date: r.publicationDate } : {}),
         ...(r.notificationDate ? { notification_date: r.notificationDate } : {}),
         ...(r.relatedTitle ? { related_title: r.relatedTitle } : {}),
         ...(r.recordedAgainst ? { recorded_against: r.recordedAgainst } : {}),

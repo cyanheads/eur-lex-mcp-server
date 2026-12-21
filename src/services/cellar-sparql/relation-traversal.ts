@@ -9,9 +9,11 @@
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { isCaseLawCelex } from '@/services/eurlex-content/act-structure.js';
+import { type ArticleFilter, articleLocationPattern } from './article-designator.js';
 import { type CaseLawFacts, fetchCaseLawFacts } from './case-law-facts.js';
 import { ENG_LANGUAGE_URI, parseCaseLawTitle } from './cdm-labels.js';
 import { CellarSparqlService } from './cellar-sparql-service.js';
+import { CITES_PREDICATE, citedArticleFilter, readCitations } from './citation-annotations.js';
 import { celexLiteral, escapeSparqlLiteral, isSafeSparqlIri } from './eli-resolution.js';
 import type { CelexSector } from './keyword-match.js';
 import { queryRequestChunks } from './request-chunks.js';
@@ -128,7 +130,8 @@ const CONSOLIDATION_BASE_PREDICATE = 'cdm:act_consolidated_based_on_resource_leg
  * explicit and implicit repeal, interpretation, and adoption (2026-10-24: 203,244,
  * 978, 1,156, 19,539, and 4 axioms), and annulment, invalidity, and confirmation
  * (2026-12-18: 300, 151, and 864). Citation, legal basis, consolidation, and national
- * transposition carry none, so their rows never read provisions. Correction is not
+ * transposition carry none, so their rows never read provisions; a citation edge carries
+ * its own annotation instead, read by {@link readCitations}. Correction is not
  * annotated either: 78 of its 29,722 axioms record a location, and that location is in
  * the corrigendum (`RCART.1 VERS.ES`), not the act it corrects (2026-12-18).
  */
@@ -136,7 +139,7 @@ const RELATION_SPECS: Record<
   RelationType,
   { predicate: string; direction: Direction; annotated?: true }
 > = {
-  cites: { predicate: 'cdm:work_cites_work', direction: 'both' },
+  cites: { predicate: CITES_PREDICATE, direction: 'both' },
   amends: {
     predicate: 'cdm:resource_legal_amends_resource_legal',
     direction: 'outgoing',
@@ -244,7 +247,7 @@ const MODIFIED_LOCATION =
  * designator, and CELLAR records some twice. Full IRIs, since the service's prefix
  * block declares neither vocabulary.
  */
-function locationAxiom(
+export function locationAxiom(
   axiom: string,
   source: string,
   predicate: string,
@@ -400,119 +403,10 @@ export function compactProvision(value: string): string {
 }
 
 /**
- * The `article` input as callers type it: an article number with at most one letter
- * (`17`, `6a`), optionally prefixed `Article`, `Art.`, or `Art`, in any case, or a
- * blank value. Nothing after the number is admitted — no paragraph (`17(1)`), range,
- * or Roman numeral — so a parsed value carries no SPARQL-significant character. No
- * quantifier can trade characters with its neighbour, so matching is linear. Case
- * classes are spelled out rather than flagged, because the JSON Schema pattern
- * clients validate against carries no flags.
- */
-export const ARTICLE_INPUT_PATTERN =
-  /^\s*(?:(?:[Aa][Rr][Tt][Ii][Cc][Ll][Ee]|[Aa][Rr][Tt]\.?)\s*)?\d{1,4}[A-Za-z]?\s*$|^\s*$/;
-
-/** An article of the interpreted act: its number without leading zeros, and its letter in lower case. */
-export interface ArticleFilter {
-  letter?: string;
-  number: string;
-}
-
-/**
- * The article a value matching {@link ARTICLE_INPUT_PATTERN} names, or `undefined`
- * for a blank one.
- */
-export function parseArticle(value: string): ArticleFilter | undefined {
-  const core = value.trim().replace(/^(?:article|art\.?)\s*/i, '');
-  if (!core) return;
-  const letter = /[a-z]$/i.test(core) ? core.slice(-1).toLowerCase() : undefined;
-  const number = (letter ? core.slice(0, -1) : core).replace(/^0+(?=\d)/, '');
-  return letter ? { number, letter } : { number };
-}
-
-/** An article as the tool echoes it: `17`, `28c`. */
-export function articleLabel(article: ArticleFilter): string {
-  return `${article.number}${article.letter ?? ''}`;
-}
-
-/**
- * The Latin ordinals CELLAR's legacy codes write a lettered article with, following
- * the French numbering: Article 28a is `A28BIS`, 28c is `A28QUATER`. Index 0 is `a`.
- */
-const LATIN_ORDINALS = [
-  'BIS',
-  'TER',
-  'QUATER',
-  'QUINQUIES',
-  'SEXIES',
-  'SEPTIES',
-  'OCTIES',
-  'NONIES',
-  'DECIES',
-  'UNDECIES',
-  'DUODECIES',
-  'TERDECIES',
-  'QUATERDECIES',
-  'QUINDECIES',
-  'SEXDECIES',
-  'SEPTDECIES',
-  'OCTODECIES',
-  'NOVODECIES',
-  'VICIES',
-];
-
-/** The short ordinals authority-token designators carry (`AR 10BI`, `AR 28TR.2`, `AR 10QT`). */
-const TOKEN_ORDINALS: Readonly<Record<string, string>> = { a: 'BI', b: 'TR', c: 'QT' };
-
-/**
- * Letters that open a sub-article segment in a compact code (`P` paragraph, `L`
- * point letter or subparagraph, `T` indent, `SNT`), so `A17P1` is Article 17(1),
- * never Article 17p: a lettered article with one of these is matched by its
- * ordinal alone in the compact form.
- */
-const COMPACT_SEGMENT_LETTERS = new Set(['l', 'p', 's', 't']);
-
-/**
- * The REGEX a recorded designator matches when it lies in `article`, at any depth.
- * Two forms carry the article (2026-10-24, interprets axioms):
- *  - compact codes (80%): `A`, the number with optional zero padding, then the
- *    end or a segment — `A17`, `A17P1LC`, `A067SNT2` (Article 67) — and never a
- *    longer number or another article's suffix (`A170`, `A17BIS`, `A17TER`);
- *  - authority tokens (5%): `{AR|…} 17`, then the end, a space, or a dot —
- *    `AR 17.6 L2`, `AR 17 .6` — and never `AR 17a`.
- * A letter matches itself and its Latin ordinal (`28c`: `A28QUATER…`, `AR 28c`,
- * `AR 28QT`). The pattern is built from the parsed digits and letter alone.
- */
-export function articleLocationPattern(article: ArticleFilter): string {
-  const { number, letter } = article;
-  const alternation = (options: string[]) => (options.length ? `(${options.join('|')})` : '');
-  const ordinal = letter ? LATIN_ORDINALS[letter.charCodeAt(0) - 97] : undefined;
-  const compact = letter
-    ? [
-        ...(COMPACT_SEGMENT_LETTERS.has(letter) ? [] : [letter.toUpperCase()]),
-        ...(ordinal ? [ordinal] : []),
-      ]
-    : [];
-  const token = letter
-    ? [
-        letter,
-        letter.toUpperCase(),
-        ...(ordinal ? [ordinal] : []),
-        ...(TOKEN_ORDINALS[letter] ? [TOKEN_ORDINALS[letter]] : []),
-      ]
-    : [];
-  const branches = [
-    ...(letter && compact.length === 0
-      ? []
-      : [`A0*${number}${alternation(compact)}(P|L|T[0-9]|SNT|$)`]),
-    `\\{AR\\|[^}]*\\} 0*${number}${alternation(token)}([ .]|$)`,
-  ];
-  return `^(${branches.join('|')})`;
-}
-
-/**
- * `FILTER EXISTS` keeping an `interpreted_by` row only when one of its recorded
- * provisions lies in `article`, pushed into the paged query so LIMIT, OFFSET, and
- * the sentinel row count matching rulings alone.
+ * The filter keeping a row only when CELLAR records its edge as reaching `article`: an
+ * `interpreted_by` row by one of its recorded provisions, an incoming `cites` row by one
+ * of its cited fragments ({@link citedArticleFilter}). Pushed into the paged query, so
+ * LIMIT, OFFSET, and the sentinel row count matching works alone.
  */
 function articleFilterClause(
   sourceTerm: string,
@@ -522,6 +416,7 @@ function articleFilterClause(
   article: ArticleFilter,
 ): string {
   const [source, target] = edgeEnds(sourceTerm, related, direction);
+  if (predicate === CITES_PREDICATE) return citedArticleFilter(source, target, article);
   return `FILTER EXISTS { ${locationAxiom('?articleAxiom', source, predicate, target, '?articleLocation')} FILTER(REGEX(STR(?articleLocation), "${escapeSparqlLiteral(articleLocationPattern(article))}")) }`;
 }
 
@@ -575,10 +470,13 @@ function celexFilters(variable: string, celex: CelexConstraint): string[] {
  * `cdm:do_not_index` copies of case law and preparatory acts do beside the work their
  * CELEX resolves to (#97). Each such CELEX then reads as that one work, with its own
  * title, date, and provisions. The filter binds the CELEX itself, so a related work
- * with no CELEX passes. No copy was found carrying an edge, or a provision on one, that
- * the work its CELEX resolves to lacks, and no national implementing measure shares a
- * CELEX with another work (2026-11-17). On one line, since a window-end continuation
- * query carrying it is handed to callers as one.
+ * with no CELEX passes. No copy was found carrying an edge that the work its CELEX
+ * resolves to lacks, and no national implementing measure shares a CELEX with another
+ * work (2026-11-17). Provisions can sit on the copy alone, and go unread: on 2026-12-21,
+ * five `interpreted_by` provisions on three rulings and 21 `confirmed_by` provisions on
+ * two rulings did. The annotations of a citation edge can too, and are read from the copy
+ * ({@link readCitations}). On one line, since a window-end continuation query carrying it
+ * is handed to callers as one.
  */
 function copyExclusion(related: string): string {
   const rival = aliasRivalPattern(related, '?ownCelex').replace(/\n\s*/g, ' ');
@@ -626,14 +524,19 @@ function relationArm(
 /** CELLAR's no-date placeholders formatted for a SPARQL `NOT IN (...)` filter. */
 const UNDATED_PLACEHOLDER_LITERALS = UNDATED_PLACEHOLDERS.map((date) => `"${date}"`).join(', ');
 
+/** When a national implementing measure was notified to the Commission. */
+const NOTIFICATION_DATE_PREDICATE = 'cdm:measure_national_implementing_date_notification';
+
+/** When a national implementing measure was published in its national official journal. */
+const JOURNAL_DATE_PREDICATE = 'cdm:measure_national_implementing_date_official_journal';
+
 /**
- * Filtered `OPTIONAL` reading a national implementing measure's notification date
- * while excluding CELLAR's undated placeholders before `MIN`/`MAX` aggregation so
- * placeholders cannot dominate `MIN` on directives with mixed real and placeholder
- * notification dates (#221).
+ * Filtered `OPTIONAL` reading a date of a national implementing measure while excluding
+ * CELLAR's undated placeholders before `MIN`/`MAX` aggregation, so placeholders cannot
+ * dominate `MIN` on directives with mixed real and placeholder dates (#221, #260).
  */
-function notificationDateOptional(subject: string, variable: string): string {
-  return `OPTIONAL {\n    ${subject} cdm:measure_national_implementing_date_notification ${variable} .\n    FILTER(STR(${variable}) NOT IN (${UNDATED_PLACEHOLDER_LITERALS}))\n  }`;
+function measureDateOptional(subject: string, predicate: string, variable: string): string {
+  return `OPTIONAL {\n    ${subject} ${predicate} ${variable} .\n    FILTER(STR(${variable}) NOT IN (${UNDATED_PLACEHOLDER_LITERALS}))\n  }`;
 }
 
 /**
@@ -697,7 +600,7 @@ function buildRelationQuery(
   celex?: CelexConstraint,
   article?: ArticleFilter,
   versions?: readonly TreatyVersion[],
-  includeNotificationDate = false,
+  includeMeasureDates = false,
 ): string {
   const projection =
     'SELECT ?relatedWork (SAMPLE(?relatedCelex) AS ?relatedCelexSample) ?direction (MAX(STR(?relatedDate)) AS ?relatedDateMax)';
@@ -708,10 +611,11 @@ function buildRelationQuery(
     ? ` (GROUP_CONCAT(DISTINCT STR(${VERSION_WORK}); separator=" ") AS ?recordedAgainst)`
     : '';
   const paging = `GROUP BY ?relatedWork ?direction ORDER BY DESC(?relatedDateMax) ?relatedWork LIMIT ${limit} OFFSET ${offset}`;
+  // An article is one of the source work's, so it narrows the edges reaching that work.
   const subquery = (direction: 'outgoing' | 'incoming') => {
-    const armVersions = direction === 'incoming' ? versions : undefined;
+    const [armVersions, armArticle] = direction === 'incoming' ? [versions, article] : [];
     return `{ ${projection}${armVersions ? recordedAgainst : ''} WHERE {
-    ${relationArm(workUri, spec.predicate, direction, celex, article, armVersions)}
+    ${relationArm(workUri, spec.predicate, direction, celex, armArticle, armVersions)}
   } ${paging} }`;
   };
   const page =
@@ -719,21 +623,22 @@ function buildRelationQuery(
       ? `${subquery('outgoing')} UNION ${subquery('incoming')}`
       : subquery(spec.direction);
   const recorded = versions ? ' ?recordedAgainst' : '';
-  // For national_transposition (#221), join the work-level notification date in the
-  // outer query (zero extra round trips) with placeholder filtering inside OPTIONAL.
-  const notificationProjection = includeNotificationDate
-    ? ' (MIN(STR(?notificationDate)) AS ?notificationDateMin)'
+  // For national_transposition, join the work-level journal and notification dates in
+  // the outer query (zero extra round trips) with placeholder filtering inside each
+  // OPTIONAL (#221, #260).
+  const measureDateProjection = includeMeasureDates
+    ? ' (MIN(STR(?publicationDate)) AS ?publicationDateMin) (MIN(STR(?notificationDate)) AS ?notificationDateMin)'
     : '';
-  const notificationBlock = includeNotificationDate
-    ? `\n  ${notificationDateOptional('?relatedWork', '?notificationDate')}`
+  const measureDateBlocks = includeMeasureDates
+    ? `\n  ${measureDateOptional('?relatedWork', JOURNAL_DATE_PREDICATE, '?publicationDate')}\n  ${measureDateOptional('?relatedWork', NOTIFICATION_DATE_PREDICATE, '?notificationDate')}`
     : '';
-  return `SELECT ?relatedWork ?relatedCelexSample ?direction ?relatedDateMax${recorded} (MAX(STR(?relatedTitle)) AS ?relatedTitleMax)${notificationProjection} WHERE {
+  return `SELECT ?relatedWork ?relatedCelexSample ?direction ?relatedDateMax${recorded} (MAX(STR(?relatedTitle)) AS ?relatedTitleMax)${measureDateProjection} WHERE {
   ${page}
   OPTIONAL {
     ?relatedExpr cdm:expression_belongs_to_work ?relatedWork .
     ?relatedExpr cdm:expression_uses_language <${ENG_LANGUAGE_URI}> .
     ?relatedExpr cdm:expression_title ?relatedTitle .
-  }${notificationBlock}
+  }${measureDateBlocks}
 } GROUP BY ?relatedWork ?relatedCelexSample ?direction ?relatedDateMax${recorded} ORDER BY ?direction DESC(?relatedDateMax) ?relatedWork`;
 }
 
@@ -1111,8 +1016,10 @@ const RELATION_CASE_LAW_FACTS = ['countries', 'procedure_types'] as const;
  * a missing English title.
  *
  * `article` narrows `interpreted_by` to the rulings with a recorded provision in
- * that article ({@link articleLocationPattern}), pushed into the paged query and its
- * window-end continuation; every other type ignores it.
+ * that article ({@link articleLocationPattern}), and with `citations` set the incoming
+ * side of `cites` to the works annotated as citing it ({@link citedArticleFilter}),
+ * pushed into the paged query and its window-end continuation; every other type, and
+ * the outgoing side of `cites`, ignores it.
  *
  * `relatedSectors`, when non-empty, keeps the related works whose CELEX opens with
  * one of those sectors, in every type: each arm requires the CELEX and tests its first
@@ -1148,9 +1055,14 @@ const RELATION_CASE_LAW_FACTS = ['countries', 'procedure_types'] as const;
  * names the one act it transposes) reads the edges reaching any of them as one arm —
  * one row per related work, paged as one, its provisions read from the versions its
  * edges reach — and each of its rows carries `recordedAgainst`, the CELEX of those
- * versions. `interpretedByVersions` replaces them for `interpreted_by`, which then reads
- * no provision filter: an article's versions on a whole text, or none, when no query
- * is sent. Outgoing arms read the source work alone.
+ * versions. `articleVersions` replaces them for the types `article` narrows, which then
+ * read no article filter: an article's versions on a whole text, or none, when their
+ * incoming arm is not sent. Outgoing arms read the source work alone.
+ *
+ * With `citations` set (#257), each `cites` page row carries the places CELLAR annotates
+ * its edge with ({@link readCitations}), read in one follow-up beside the others and just
+ * as best-effort: a CELLAR failure sets `citationsUnavailable` and leaves the rows
+ * without them.
  */
 export async function traverseRelations(
   svc: Pick<CellarSparqlService, 'query' | 'queryWithContinuation'>,
@@ -1159,8 +1071,9 @@ export async function traverseRelations(
   ctx: Context,
   options: {
     article?: ArticleFilter | undefined;
+    articleVersions?: readonly TreatyVersion[] | undefined;
     caseLaw?: boolean;
-    interpretedByVersions?: readonly TreatyVersion[] | undefined;
+    citations?: boolean;
     memberStates?: readonly MemberStateCode[] | undefined;
     offset?: number;
     perTypeLimit: number;
@@ -1171,6 +1084,7 @@ export async function traverseRelations(
   },
 ): Promise<{
   caseLawFactsUnavailable: boolean;
+  citationsUnavailable: boolean;
   hasMore: boolean;
   provisionsUnavailable: RelationType[];
   relations: WorkRelation[];
@@ -1178,11 +1092,11 @@ export async function traverseRelations(
 }> {
   const { article, memberStates, offset = 0, perTypeLimit, relatedSectors, sourceCelex } = options;
   const sectors = relatedSectors?.length ? relatedSectors : undefined;
-  const articleFor = (type: RelationType) => (type === 'interpreted_by' ? article : undefined);
+  const narrowedByArticle = (type: RelationType) =>
+    type === 'interpreted_by' || (type === 'cites' && options.citations === true);
+  const articleFor = (type: RelationType) => (narrowedByArticle(type) ? article : undefined);
   const versionsFor = (type: RelationType): readonly TreatyVersion[] | undefined => {
-    if (type === 'interpreted_by' && options.interpretedByVersions) {
-      return options.interpretedByVersions;
-    }
+    if (narrowedByArticle(type) && options.articleVersions) return options.articleVersions;
     return readsIncoming(type) && type !== 'national_transposition' ? options.versions : undefined;
   };
   const sourceActCore = sourceCelex ? celexActCore(sourceCelex) : undefined;
@@ -1197,8 +1111,13 @@ export async function traverseRelations(
         celex?: CelexConstraint;
         versions?: readonly TreatyVersion[];
       }> => {
-        const versions = versionsFor(type);
-        if (versions?.length === 0) return { type, bindings: [] };
+        const armVersions = versionsFor(type);
+        // With no version to read, no incoming edge can match: a symmetric type keeps its
+        // outgoing arm, and any other sends no query.
+        const versions = armVersions?.length ? armVersions : undefined;
+        const { predicate, direction } = RELATION_SPECS[type];
+        const outgoingOnly = armVersions?.length === 0;
+        if (outgoingOnly && direction !== 'both') return { type, bindings: [] };
         /**
          * Push relation-specific CELEX validity into the query before pagination:
          * sector-7 same-act national measures, the caller's sectors, and CELEX-bearing
@@ -1223,7 +1142,7 @@ export async function traverseRelations(
           bindings: await svc.queryWithContinuation(
             buildRelationQuery(
               workUri,
-              RELATION_SPECS[type],
+              { predicate, direction: outgoingOnly ? 'outgoing' : direction },
               fetchLimit,
               offset,
               celex,
@@ -1268,10 +1187,12 @@ export async function traverseRelations(
       const relatedCelex = CellarSparqlService.bindingValue(b, 'relatedCelexSample');
       const sortDate = CellarSparqlService.bindingValue(b, 'relatedDateMax')?.slice(0, 10);
       const relatedDate = cellarDate(sortDate);
-      const notificationDate =
+      const measureDate = (variable: string) =>
         type === 'national_transposition'
-          ? cellarDate(CellarSparqlService.bindingValue(b, 'notificationDateMin')?.slice(0, 10))
+          ? cellarDate(CellarSparqlService.bindingValue(b, variable)?.slice(0, 10))
           : undefined;
+      const publicationDate = measureDate('publicationDateMin');
+      const notificationDate = measureDate('notificationDateMin');
       const relatedTitle = CellarSparqlService.bindingValue(b, 'relatedTitleMax');
       // The version works the grouped incoming row's edges reach, as their CELEX.
       const recordedAgainst = [
@@ -1308,6 +1229,7 @@ export async function traverseRelations(
           ...(relatedCelex ? { relatedCelexNumber: relatedCelex } : {}),
           ...(relatedMemberState ? { relatedMemberState } : {}),
           ...(relatedDate ? { relatedDate } : {}),
+          ...(publicationDate ? { publicationDate } : {}),
           ...(notificationDate ? { notificationDate } : {}),
           ...(relatedTitle ? { relatedTitle } : {}),
           ...(recordedAgainst.length > 0 ? { recordedAgainst } : {}),
@@ -1339,7 +1261,7 @@ export async function traverseRelations(
             direction,
             lastSortDate,
             celex,
-            articleFor(type),
+            direction === 'incoming' ? articleFor(type) : undefined,
             direction === 'incoming' ? versions : undefined,
           ),
         });
@@ -1349,7 +1271,35 @@ export async function traverseRelations(
 
   const provisionsUnavailable: RelationType[] = [];
   let caseLawFactsUnavailable = false;
+  let citationsUnavailable = false;
   const followUps: Promise<void>[] = [];
+
+  const citesRows = options.citations ? pageRowsByType.get('cites') : undefined;
+  if (citesRows) {
+    const versions = versionsFor('cites');
+    followUps.push(
+      (async () => {
+        try {
+          const citations = await readCitations(
+            svc,
+            versions?.length
+              ? { workUri, citedTerm: VERSION_WORK, versionValues: versionValues(versions) }
+              : { workUri, citedTerm: `<${workUri}>` },
+            citesRows,
+            ctx,
+          );
+          for (const [row, places] of citations) row.citations = places;
+        } catch (error) {
+          // Best effort, as the provisions follow-up is: the rows stay, and the notice says so.
+          if (!isDegradableCellarError(error, ctx.signal)) throw error;
+          ctx.log.warning('Citations follow-up failed; rows returned without them', {
+            error: error.message,
+          });
+          citationsUnavailable = true;
+        }
+      })(),
+    );
+  }
 
   if (options.provisions) {
     for (const [type, rows] of pageRowsByType) {
@@ -1426,7 +1376,14 @@ export async function traverseRelations(
   }
 
   if (followUps.length > 0) await Promise.all(followUps);
-  return { relations, hasMore, windowEnds, provisionsUnavailable, caseLawFactsUnavailable };
+  return {
+    relations,
+    hasMore,
+    windowEnds,
+    provisionsUnavailable,
+    caseLawFactsUnavailable,
+    citationsUnavailable,
+  };
 }
 
 /** One member state's national implementing measures of an act. */
@@ -1496,7 +1453,7 @@ export async function summarizeTransposition(
   FILTER(REGEX(STR(?celex), "${nationalMeasureCelexPattern(sourceActCore, memberStates)}"))
   BIND(IRI(CONCAT("${MEMBER_STATE_KEY}", SUBSTR(STRAFTER(STR(?celex), "7${sourceActCore}"), 1, 3))) AS ?memberState)
   OPTIONAL { ?measure cdm:work_date_document ?date . }
-  ${notificationDateOptional('?measure', '?notificationDate')}
+  ${measureDateOptional('?measure', NOTIFICATION_DATE_PREDICATE, '?notificationDate')}
 } GROUP BY ?memberState`;
   let bindings: SparqlBinding[];
   try {

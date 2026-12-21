@@ -321,9 +321,14 @@ function withoutCopyExclusion(query: string): string {
   );
 }
 
-/** `query` with the notification-date clauses (#221) cut from national_transposition and its summary. */
-function withoutNotificationDate(query: string): string {
+/** `query` with the journal-date (#260) and notification-date (#221) clauses cut from national_transposition and its summary. */
+function withoutMeasureDates(query: string): string {
   return query
+    .replace(' (MIN(STR(?publicationDate)) AS ?publicationDateMin)', '')
+    .replace(
+      '\n  OPTIONAL {\n    ?relatedWork cdm:measure_national_implementing_date_official_journal ?publicationDate .\n    FILTER(STR(?publicationDate) NOT IN ("1001-01-01", "1002-02-02"))\n  }',
+      '',
+    )
     .replace(' (MIN(STR(?notificationDate)) AS ?notificationDateMin)', '')
     .replace(
       ' (MIN(STR(?notificationDate)) AS ?firstNotification) (MAX(STR(?notificationDate)) AS ?lastNotification)',
@@ -392,9 +397,9 @@ it('sends the same relation queries as before the treaty version set outside its
   };
   const now: Record<string, { count: number; sha256: string }> = {};
   for (const [label, input] of Object.entries(cases)) {
-    // The copy exclusion (#209) and notification-date join (#221) are taken out.
+    // The copy exclusion (#209) and the measure-date joins (#221, #260) are taken out.
     const queries = (await relationQueriesFor(input))
-      .map((q) => withoutNotificationDate(withoutCopyExclusion(q)))
+      .map((q) => withoutMeasureDates(withoutCopyExclusion(q)))
       .toSorted();
     now[label] = { count: queries.length, sha256: digest(queries) };
   }
@@ -1287,7 +1292,9 @@ it('keeps every relation page and continuation query within CELLAR’s 8,192-byt
       memberStates: MEMBER_STATE_CODES,
       article,
       versions,
-      interpretedByVersions: versions,
+      articleVersions: versions,
+      // Narrows the incoming arm of cites too (#257).
+      citations: true,
       perTypeLimit: 100,
     };
     const page = windowEndService();

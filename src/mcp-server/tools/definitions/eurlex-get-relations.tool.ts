@@ -15,6 +15,12 @@ import {
   ROW_LIMIT_CEILING,
 } from '@/mcp-server/tools/limit-clamp.js';
 import { renderNoticeBlockquote } from '@/mcp-server/tools/markdown-render.js';
+import {
+  ARTICLE_INPUT_PATTERN,
+  type ArticleFilter,
+  articleLabel,
+  parseArticle,
+} from '@/services/cellar-sparql/article-designator.js';
 import { getCellarSparqlService } from '@/services/cellar-sparql/cellar-sparql-service.js';
 import {
   CELEX_PATTERN,
@@ -30,12 +36,8 @@ import {
 } from '@/services/cellar-sparql/held-celex.js';
 import { CELEX_SECTORS } from '@/services/cellar-sparql/keyword-match.js';
 import {
-  ARTICLE_INPUT_PATTERN,
-  type ArticleFilter,
-  articleLabel,
   MEMBER_STATE_CODES,
   PER_TYPE_LIMIT_CEILING,
-  parseArticle,
   RELATION_TYPES,
   type RelationType,
   readsIncoming,
@@ -111,7 +113,13 @@ const RelationsOutputSchema = z.object({
             .string()
             .optional()
             .describe(
-              `Document date of the related work (YYYY-MM-DD), the date rows are ordered by within each relation type and direction. On national_transposition rows this is the national measure's own document date (which can precede the directive for pre-existing national laws), while notification_date gives the measure's work-level notification date. Absent when CELLAR records no real document date — none, or the ${UNDATED_PLACEHOLDER} it records for an undated work; such rows sort last.`,
+              `Document date of the related work (YYYY-MM-DD), the date rows are ordered by within each relation type and direction. On national_transposition rows this is the national measure's own document date (which can precede the directive for pre-existing national laws): usually its publication_date, but where CELLAR records no journal date it can be the notification_date. Absent when CELLAR records no real document date — none, or the ${UNDATED_PLACEHOLDER} it records for an undated work; such rows sort last.`,
+            ),
+          publication_date: z
+            .string()
+            .optional()
+            .describe(
+              `Date a national implementing measure was published in its national official journal (YYYY-MM-DD), matching eurlex_get_document's national_measure.publication_date. Present on national_transposition rows only, and absent when CELLAR records no real journal date (${UNDATED_PLACEHOLDERS.join(', ')} placeholders omitted).`,
             ),
           notification_date: z
             .string()
@@ -159,6 +167,29 @@ const RelationsOutputSchema = z.object({
             .describe(
               "The provisions CELLAR records this edge as targeting, distinct and sorted. They belong to the edge's object: this act on an incoming row (the articles a ruling interprets or annuls, the provisions an amending act changes) — on a treaty article, relative to that article, in the versions recorded_against names — the related work on an outgoing one. Read for amends, amended_by, repeals, repealed_by, implicitly_repeals, implicitly_repealed_by, interprets, interpreted_by, adopts, adopted_by, declares_void, declared_void_by, declares_invalid, declared_invalid_by, confirms, and confirmed_by; absent on other types and on an edge CELLAR records no provision for, which does not mean the edge reaches the whole act. Compact codes read A article, P paragraph, L point letter or subparagraph number, PT numbered point, T indent, and BIS/TER/QUATER… the Latin ordinal of a lettered article (A17P1LC is Article 17(1)(c), A28QUATER Article 28c). Authority codes precede numbers, each {CODE|URI} token written as its CODE: AR article, PA paragraph, PO or PTA point, AN annex, ALN unnumbered paragraph, TIRE indent, CHA chapter, TXT text (AR 43 PA 4 is Article 43(4)).",
             ),
+          citations: z
+            .array(
+              z
+                .object({
+                  cited: z
+                    .string()
+                    .optional()
+                    .describe(
+                      'The provision or paragraph cited, in the compact codes of provisions plus C recital, N a paragraph of a ruling or an annex of an act, SNT sentence, CH chapter, and TIT title: A82P1 is Article 82(1), C146 recital 146, N57 paragraph 57 of a ruling. On a treaty article, relative to that article. Absent when CELLAR records only where the citation is made.',
+                    ),
+                  citing_paragraphs: z
+                    .string()
+                    .optional()
+                    .describe(
+                      'Where the citing work makes the citation, as CELLAR writes it: N and its paragraph numbers and ranges (N 14 - 16 18 is paragraphs 14 to 16 and 18), or P and the report pages of an older ruling (P 314). Absent when CELLAR records only what is cited.',
+                    ),
+                })
+                .describe('One place the citing work cites the other.'),
+            )
+            .optional()
+            .describe(
+              'With include_citation_paragraphs true, every distinct place CELLAR records for this citation, sorted by cited. The cited work is this one on an incoming row and the related work on an outgoing one. Present on cites rows only; absent when CELLAR ties none to this citation, and when it did not return them, which the notice then says.',
+            ),
           recorded_against: z
             .array(z.string())
             .optional()
@@ -201,7 +232,7 @@ const RelationsOutputSchema = z.object({
     .string()
     .optional()
     .describe(
-      'The article interpreted_by rows were narrowed to, normalized from the article input: the number without a prefix or leading zeros, any letter in lower case (17, 28c). Absent when no article filter was given.',
+      'The article interpreted_by rows, and incoming cites rows with include_citation_paragraphs true, were narrowed to, normalized from the article input: the number without a prefix or leading zeros, any letter in lower case (17, 28c). Absent when no article filter was given.',
     ),
   related_sectors: z
     .array(z.string())
@@ -230,7 +261,7 @@ const RelationsOutputSchema = z.object({
                 .string()
                 .optional()
                 .describe(
-                  "Newest document date (YYYY-MM-DD) among this member state's measures: the related_date of its first row under member_states: [this code]. Absent when none of them has a related_date.",
+                  "Newest document date (YYYY-MM-DD) among this member state's measures: the related_date of its first row under member_states: [this code], so for a measure with no journal date it can be the notification date. Absent when none of them has a related_date.",
                 ),
               first_notification: z
                 .string()
@@ -263,7 +294,7 @@ const RelationsOutputSchema = z.object({
   empty_relation_types: z
     .array(z.string())
     .describe(
-      'Requested relation types that returned zero relations in THIS page. Page-scoped: a type can appear here because all its edges sit beyond the current offset/limit window, or because a filter matched none of them (member_states on national_transposition, article on interpreted_by, related_sectors on any type), not only because the act genuinely has none of that relation — so absent-from-here does not prove absent-in-CELLAR. An empty page — a first page with no edges, or an exhausted later page — returns all requested types here.',
+      'Requested relation types that returned zero relations in THIS page. Page-scoped: a type can appear here because all its edges sit beyond the current offset/limit window, or because a filter matched none of them (member_states on national_transposition, article on interpreted_by or cites, related_sectors on any type), not only because the act genuinely has none of that relation — so absent-from-here does not prove absent-in-CELLAR. An empty page — a first page with no edges, or an exhausted later page — returns all requested types here.',
     ),
 });
 
@@ -305,7 +336,7 @@ const relationEnrichment = {
     .string()
     .optional()
     .describe(
-      'Guidance for the next call: when CELLAR cannot check a work for copies, or when work_uri names a copy, an expression, manifestation, or item, or is an alias of a work or of one of those, the work traversed in its place — for a copy, the work its CELEX resolves to — (and any other work CELLAR records the alias for); on an empty first page, how to widen the traversal and, for a treaty article or text, the versions its incoming edges were read against; on a first page where member_states matched no national_transposition measures, the codes it named; on a first page with related_sectors, the sectors and the requested types that returned no related work in them; with article, that interpreted_by leaves out rulings CELLAR records no provision for, or on a first page with none, the article it named — on a treaty text, the versions of the article it read, and on a treaty article naming another article, that the CELEX already names its own; on a page with more rows, the offset to continue from; on a page ending at row 10,000, the relation types and directions that reached it, each with a ready-to-run eurlex_query_sparql query listing its older works; the relation types whose provisions CELLAR did not return; that CELLAR did not return the countries and procedure_types of case-law rows; and on a first page with national_transposition, that CELLAR did not return transposition_summary.',
+      'Guidance for the next call: when CELLAR cannot check a work for copies, or when work_uri names a copy, an expression, manifestation, or item, or is an alias of a work or of one of those, the work traversed in its place — for a copy, the work its CELEX resolves to — (and any other work CELLAR records the alias for); on an empty first page, how to widen the traversal and, for a treaty article or text, the versions its incoming edges were read against; on a first page where member_states matched no national_transposition measures, the codes it named; on a first page with related_sectors, the sectors and the requested types that returned no related work in them; with article, that interpreted_by (and incoming cites, when it narrows them) leaves out works CELLAR records no provision for, or on a first page with none, the article it named — on a treaty text, the versions of the article it read, and on a treaty article naming another article, that the CELEX already names its own; on a page with more rows, the offset to continue from; on a page ending at row 10,000, the relation types and directions that reached it, each with a ready-to-run eurlex_query_sparql query listing its older works; the relation types whose provisions CELLAR did not return; that CELLAR did not return the countries and procedure_types of case-law rows, or the citations of cites rows; that include_citation_paragraphs was given without cites; and on a first page with national_transposition, that CELLAR did not return transposition_summary.',
     ),
   limit_clamp: limitClampEnrichment,
 };
@@ -342,8 +373,23 @@ function treatyScope(
   };
 }
 
+/** The relation types article narrows, and how a notice names their rows and works. */
+const ARTICLE_NAMES = {
+  interpreted_by: {
+    row: 'interpreted_by ruling',
+    onArticle: 'the rulings on',
+    onText: 'the rulings interpreting',
+  },
+  cites: {
+    row: 'incoming cites row',
+    onArticle: 'the works citing',
+    onText: 'the works citing',
+  },
+} as const;
+type ArticleNarrowedType = keyof typeof ARTICLE_NAMES;
+
 /**
- * The notice of a first page with no interpreted_by ruling under `article` on a treaty
+ * The notice of a first page where `types` returned nothing under `article` on a treaty
  * CELEX: on a text, the article's versions read, or that it names none; on an article,
  * that the CELEX already names its own.
  */
@@ -352,24 +398,37 @@ function treatyArticleNotice(
   article: string,
   route: TreatyArticleRoute,
   read: readonly TreatyVersion[],
+  types: readonly ArticleNarrowedType[],
 ): string {
   const text = `${celex.slice(0, 6)}/TXT`;
+  const names = types.map((type) => ARTICLE_NAMES[type]);
+  const row = names.map((name) => name.row).join(' or ');
+  const rows = names.map((name) => `${name.row}s`).join(' or ');
+  const onArticle = names.map((name) => name.onArticle).join(' and ');
+  const onText = names.map((name) => name.onText).join(' and ');
   switch (route.kind) {
     case 'text':
       return read.length > 0
-        ? `No interpreted_by rulings on Article ${article} of ${celex} were found in ${celexList(read.map((v) => v.celex))}. Name another article, or drop article to list the rulings interpreting the text as a whole.`
-        : `Article ${article} names no article of ${celex} in any of its versions, so no interpreted_by ruling is recorded on it. Name an article of the text, or drop article to list the rulings interpreting the text as a whole.`;
+        ? `No ${rows} on Article ${article} of ${celex} were found in ${celexList(read.map((v) => v.celex))}. Name another article, or drop article to list ${onText} the text as a whole.`
+        : `Article ${article} names no article of ${celex} in any of its versions, so no ${row} is recorded on it. Name an article of the text, or drop article to list ${onText} the text as a whole.`;
     case 'same':
-      return `No interpreted_by rulings on ${celex} were found in ${celexList(read.map((v) => v.celex))}.`;
+      return `No ${rows} on ${celex} were found in ${celexList(read.map((v) => v.celex))}.`;
     case 'other':
-      return `${celex} already names Article ${route.celexArticle}, so article ${article} lists no interpreted_by ruling: article narrows a whole-text CELEX to one of its articles. Drop article to list the rulings on Article ${route.celexArticle}, or pass celex_number ${text} with article ${article}.`;
+      return `${celex} already names Article ${route.celexArticle}, so article ${article} lists no ${row}: article narrows a whole-text CELEX to one of its articles. Drop article to list ${onArticle} Article ${route.celexArticle}, or pass celex_number ${text} with article ${article}.`;
   }
+}
+
+/** The notice of a first page where `type` returned nothing under `article` on any other work. */
+function articleNotice(type: ArticleNarrowedType, article: string, source: string): string {
+  return type === 'interpreted_by'
+    ? `No interpreted_by rulings with a recorded provision in Article ${article} were found for ${source}; rulings CELLAR records no provision for are left out. Name another article, or drop article to list every interpreting ruling.`
+    : `No incoming cites rows with a recorded cited provision in Article ${article} were found for ${source}; works CELLAR records none for are left out. Name another article, or drop article to list every citing work.`;
 }
 
 export const eurlex_get_relations = tool('eurlex_get_relations', {
   title: 'Get CELLAR Relationship Graph',
   description:
-    'Traverse the one-hop CDM relationship graph of an EU act: what it amends or is amended by, what it repeals or is repealed by (explicit and implicit), its consolidated versions, national transposition measures (on a first page also counted per member state, naming the member states with none), its legal basis and the works adopted under it, the proposal it adopts (or, for a proposal, the act that adopted it), the CJEU rulings interpreting it (or, for a ruling, the acts it interprets), the rulings that annulled it, declared it invalid, or dismissed an action against it (for a ruling, also those that set it aside or dismissed an appeal against it, and the works it annulled, set aside, declared invalid, or left standing), the corrigenda correcting it (or, for a corrigendum, the act it corrects), and works that cite it. Amendment, repeal, interpretation, adoption, annulment, invalidity, and confirmation rows carry the provisions CELLAR records each edge as targeting, sector-6 case-law rows carry their originating countries, procedure types, referring court, and case reference where recorded, article narrows interpreted_by to the rulings on one article, and related_sectors keeps only the related works of the named CELEX sectors (3 legal acts, 5 preparatory acts, 6 case law, …). Returns direct relations only, paginated per relation type and direction. Requires a CELEX number or CELLAR work URI.',
+    'Traverse the one-hop CDM relationship graph of an EU act: what it amends or is amended by, what it repeals or is repealed by (explicit and implicit), its consolidated versions, national transposition measures (on a first page also counted per member state, naming the member states with none), its legal basis and the works adopted under it, the proposal it adopts (or, for a proposal, the act that adopted it), the CJEU rulings interpreting it (or, for a ruling, the acts it interprets), the rulings that annulled it, declared it invalid, or dismissed an action against it (for a ruling, also those that set it aside or dismissed an appeal against it, and the works it annulled, set aside, declared invalid, or left standing), the corrigenda correcting it (or, for a corrigendum, the act it corrects), and works that cite it. Amendment, repeal, interpretation, adoption, annulment, invalidity, and confirmation rows carry the provisions CELLAR records each edge as targeting, sector-6 case-law rows carry their originating countries, procedure types, referring court, and case reference where recorded, include_citation_paragraphs adds to cites rows the provision or paragraph cited and the paragraphs citing it, article narrows interpreted_by (and, with that input, the works citing this act) to one article, and related_sectors keeps only the related works of the named CELEX sectors (3 legal acts, 5 preparatory acts, 6 case law, …). Returns direct relations only, paginated per relation type and direction. Requires a CELEX number or CELLAR work URI.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     celex_number: z
@@ -430,7 +489,13 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
       )
       .optional()
       .describe(
-        'Narrow interpreted_by to the rulings with a recorded provision in this article of the act: an article number with at most one letter (17, 6a), optionally prefixed "Article", "Art." or "Art", in any case. The article matches at any depth (17 matches provisions recorded in Article 17(1)(c)), leading zeros are ignored, and a letter also matches its Latin ordinal (28c matches Article 28 quater). Rulings CELLAR records no provision for are left out. Paging, has_more, and next_offset then count matching rulings only; other relation types are unaffected. On a TFEU, TEU, or Charter whole text (12016E/TXT), interpreted_by instead lists the rulings on that article in all four versions (12008E102 … 12016E102), every one of them, since CELLAR records no provision on a whole text; on a treaty article (12016E102), naming that article lists its rulings unfiltered and any other article lists none. With an explicit relation_types, include interpreted_by. A blank value is the same as omitting it.',
+        'Narrow interpreted_by to the rulings with a recorded provision in this article of the act and, with include_citation_paragraphs true, incoming cites rows to the works recorded as citing it: an article number with at most one letter (17, 6a), optionally prefixed "Article", "Art." or "Art", in any case. The article matches at any depth (17 matches provisions recorded in Article 17(1)(c)), leading zeros are ignored, and a letter also matches its Latin ordinal (28c matches Article 28 quater). Works CELLAR records no provision for are left out, most legislation citing the act among them. Paging, has_more, and next_offset then count matching works only; outgoing cites rows and other relation types are unaffected. On a TFEU, TEU, or Charter whole text (12016E/TXT), both instead list the works on that article in all four versions (12008E102 … 12016E102), every one of them, since CELLAR records no provision on a whole text; on a treaty article (12016E102), naming that article lists its works unfiltered and any other article lists none. With an explicit relation_types, include interpreted_by, or cites with include_citation_paragraphs true. A blank value is the same as omitting it.',
+      ),
+    include_citation_paragraphs: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Add citations to cites rows: which provision or paragraph each citation names and which paragraphs of the citing work make it (default false). One ruling can cite an act in dozens of places, so rows grow. Lets article narrow incoming cites rows. With an explicit relation_types, include cites.',
       ),
     related_sectors: z
       .array(
@@ -443,7 +508,7 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
       )
       .optional()
       .describe(
-        'Keep only the related works whose CELEX opens with one of these sectors: 0 consolidated texts, 1 treaties, 2 international agreements, 3 legal acts, 4 complementary legislation, 5 preparatory acts, 6 case law, 7 national transposition, 8 national case law, 9 parliamentary questions, C OJ C documents, E EFTA documents. Applies to every requested relation type; related works with no CELEX are left out. Paging, has_more, and next_offset then count matching works only. national_transposition and transposition_summary need 7, member_states needs 7, and article needs 6 (every interpreting ruling is case law). An empty list is the same as omitting it.',
+        'Keep only the related works whose CELEX opens with one of these sectors: 0 consolidated texts, 1 treaties, 2 international agreements, 3 legal acts, 4 complementary legislation, 5 preparatory acts, 6 case law, 7 national transposition, 8 national case law, 9 parliamentary questions, C OJ C documents, E EFTA documents. Applies to every requested relation type; related works with no CELEX are left out. Paging, has_more, and next_offset then count matching works only. national_transposition and transposition_summary need 7, member_states needs 7, and article needs 6 unless it narrows cites (every interpreting ruling is case law). An empty list is the same as omitting it.',
       ),
     offset: z
       .number()
@@ -498,9 +563,9 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
     {
       reason: 'article_not_applicable',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'article was given with a relation_types list that does not include interpreted_by, the only type it filters, or with a related_sectors list that does not include 6, the sector of every interpreting ruling.',
+      when: 'article was given where it narrows nothing: relation_types leaves out interpreted_by, or related_sectors leaves out 6, the sector of every interpreting ruling, and cites is not traversed with include_citation_paragraphs true.',
       recovery:
-        'Add interpreted_by to relation_types or omit relation_types to traverse every type, include 6 in related_sectors when you give it, or drop article.',
+        'Add interpreted_by to relation_types or omit relation_types to traverse every type, and include 6 in related_sectors when you give it; or traverse cites with include_citation_paragraphs true to narrow the works citing the act; or drop article.',
     },
     {
       reason: 'not_found',
@@ -564,16 +629,21 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
     }
     // The schema admitted only an article number and letter; a blank value is absent.
     const article = input.article === undefined ? undefined : parseArticle(input.article);
-    if (article && !requestedTypes.includes('interpreted_by')) {
+    const traversesCites = requestedTypes.includes('cites');
+    // CELLAR annotates citations made by works of several sectors, so article narrows
+    // cites whatever related_sectors holds (#257).
+    const narrowsCites = traversesCites && input.include_citation_paragraphs;
+    const narrowsRulings =
+      requestedTypes.includes('interpreted_by') &&
+      (!relatedSectors || relatedSectors.includes('6'));
+    if (article && !narrowsRulings && !narrowsCites) {
+      const why =
+        requestedTypes.includes('interpreted_by') && relatedSectors
+          ? `whose rulings are sector 6, which related_sectors (${relatedSectors.join(', ')}) does not include`
+          : `which relation_types (${requestedTypes.join(', ')}) does not include`;
       throw ctx.fail(
         'article_not_applicable',
-        `article narrows interpreted_by, which relation_types (${requestedTypes.join(', ')}) does not include.`,
-      );
-    }
-    if (article && relatedSectors && !relatedSectors.includes('6')) {
-      throw ctx.fail(
-        'article_not_applicable',
-        `article narrows interpreted_by, whose rulings are sector 6, which related_sectors (${relatedSectors.join(', ')}) does not include.`,
+        `article narrows interpreted_by, ${why}.${traversesCites ? ' It narrows cites, on its incoming rows, only with include_citation_paragraphs true.' : ''}`,
       );
     }
     // national_transposition can return rows only with sector 7 in scope; its source
@@ -778,6 +848,7 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
         windowEnds,
         provisionsUnavailable,
         caseLawFactsUnavailable,
+        citationsUnavailable,
       },
       transposition,
     ] = await Promise.all([
@@ -790,8 +861,9 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
         relatedSectors,
         provisions: true,
         caseLaw: true,
+        citations: input.include_citation_paragraphs,
         versions,
-        interpretedByVersions: route?.kind === 'other' ? [] : articleVersions,
+        articleVersions: route?.kind === 'other' ? [] : articleVersions,
       }),
       input.offset === 0 && traversesTransposition
         ? summarizeTransposition(svc, workUri, sourceCelexNumber, memberStates, ctx)
@@ -821,8 +893,9 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
      * notice naming the codes, whatever the other types returned (#149): the generic
      * one would point at relation_types when the filter is what emptied the type.
      * The framework keeps one notice, so it joins the continuation guidance below.
-     * An article filter does the same (#168), and on any page with interpreted_by
-     * rows says that rulings CELLAR records no provision for are left out. A
+     * An article filter does the same (#168) for each type it narrows, and on any page
+     * with interpreted_by or incoming cites rows under it says that works CELLAR
+     * records no provision for are left out (#257). A
      * related_sectors filter names the requested types that returned nothing under
      * it (#191), leaving out a type the member_states or article notice already names.
      * With every type traversed, the generic notice has no other type to point at.
@@ -839,6 +912,15 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
         `interpreted_by lists only the rulings with a recorded provision in Article ${articleLabel(articleFilter)}; rulings CELLAR records no provision for are left out.`,
       );
     }
+    // cites runs both ways and article narrows its incoming rows alone (#257).
+    const citingWorks = workRelations.some(
+      (r) => r.relationType === 'cites' && r.direction === 'incoming',
+    );
+    if (articleFilter && narrowsCites && citingWorks) {
+      notices.push(
+        `Incoming cites rows list only the works with a recorded cited provision in Article ${articleLabel(articleFilter)}; works CELLAR records none for are left out.`,
+      );
+    }
     if (input.offset === 0) {
       const source = echoValue(celexNumber ?? workUri);
       const filterNotices: string[] = [];
@@ -848,17 +930,27 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
           `No national_transposition measures of ${memberStates.join(', ')} were found for ${source}. Name other member states in member_states, or drop it to list every member state's measures.`,
         );
       }
-      const articleNotice = article && !interpretingRulings;
-      if (articleNotice) {
+      /** The types article narrowed to nothing on this page. */
+      const unmatchedByArticle: ArticleNarrowedType[] = article
+        ? [
+            ...(narrowsRulings && !interpretingRulings ? (['interpreted_by'] as const) : []),
+            ...(narrowsCites && !citingWorks ? (['cites'] as const) : []),
+          ]
+        : [];
+      if (article && unmatchedByArticle.length > 0) {
+        const label = articleLabel(article);
         filterNotices.push(
-          route
-            ? treatyArticleNotice(
-                celexNumber ?? sourceCelexNumber ?? source,
-                articleLabel(article),
-                route,
-                articleVersions ?? versions ?? [],
-              )
-            : `No interpreted_by rulings with a recorded provision in Article ${articleLabel(article)} were found for ${source}; rulings CELLAR records no provision for are left out. Name another article, or drop article to list every interpreting ruling.`,
+          ...(route
+            ? [
+                treatyArticleNotice(
+                  celexNumber ?? sourceCelexNumber ?? source,
+                  label,
+                  route,
+                  articleVersions ?? versions ?? [],
+                  unmatchedByArticle,
+                ),
+              ]
+            : unmatchedByArticle.map((type) => articleNotice(type, label, source))),
         );
       }
       const unmatchedTypes = relatedSectors
@@ -866,7 +958,7 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
             (type) =>
               !presentTypes.has(type) &&
               !(type === 'national_transposition' && transpositionNotice) &&
-              !(type === 'interpreted_by' && articleNotice),
+              !unmatchedByArticle.some((narrowed) => narrowed === type),
           )
         : [];
       if (relatedSectors && unmatchedTypes.length > 0) {
@@ -890,6 +982,11 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
       if (workRelations.length === 0 && !celexNumber && !aliasNotice) {
         notices.push(
           'The work URI is not checked for existence; confirm it with eurlex_get_document (content_mode "metadata_only").',
+        );
+      }
+      if (input.include_citation_paragraphs && !traversesCites) {
+        notices.push(
+          'include_citation_paragraphs adds citations to cites rows, which relation_types does not include.',
         );
       }
     }
@@ -920,6 +1017,11 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
         'CELLAR did not return the countries and procedure_types of case-law rows; those rows are listed without them. Call again to retry.',
       );
     }
+    if (citationsUnavailable) {
+      notices.push(
+        'CELLAR did not return the citations of cites rows; those rows are listed without them. Call again to retry.',
+      );
+    }
     if (transposition?.status === 'unavailable') {
       notices.push(
         'CELLAR did not return the per-member-state count of national_transposition measures, so this page carries no transposition_summary. Call again to retry.',
@@ -933,6 +1035,7 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
       ...(r.relatedCelexNumber ? { related_celex_number: r.relatedCelexNumber } : {}),
       ...(r.relatedMemberState ? { related_member_state: r.relatedMemberState } : {}),
       ...(r.relatedDate ? { related_date: r.relatedDate } : {}),
+      ...(r.publicationDate ? { publication_date: r.publicationDate } : {}),
       ...(r.notificationDate ? { notification_date: r.notificationDate } : {}),
       ...(r.relatedTitle ? { related_title: r.relatedTitle } : {}),
       ...(r.countries ? { countries: r.countries } : {}),
@@ -940,6 +1043,14 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
       ...(r.referringCourt ? { referring_court: r.referringCourt } : {}),
       ...(r.caseReference ? { case_reference: r.caseReference } : {}),
       ...(r.provisions ? { provisions: r.provisions } : {}),
+      ...(r.citations
+        ? {
+            citations: r.citations.map(({ cited, citing }) => ({
+              ...(cited ? { cited } : {}),
+              ...(citing ? { citing_paragraphs: citing } : {}),
+            })),
+          }
+        : {}),
       ...(r.recordedAgainst ? { recorded_against: r.recordedAgainst } : {}),
     }));
 
@@ -1089,11 +1200,12 @@ function formatRelationsPage(result: RelationsPage): { type: 'text'; text: strin
         ? ` — member state ${item.related_member_state}`
         : '';
       const date = item.related_date ? ` · ${md(item.related_date)}` : '';
+      const publication = item.publication_date ? ` · published ${md(item.publication_date)}` : '';
       const notification = item.notification_date
         ? ` · notified ${md(item.notification_date)}`
         : '';
       const title = item.related_title ? ` · ${md(item.related_title)}` : '';
-      lines.push(`- ${label}${memberState}${date}${notification}${title}`);
+      lines.push(`- ${label}${memberState}${date}${publication}${notification}${title}`);
       if (item.countries) lines.push(`  - countries: ${item.countries.map(md).join(', ')}`);
       if (item.procedure_types) {
         lines.push(`  - procedure types: ${item.procedure_types.map(md).join('; ')}`);
@@ -1101,6 +1213,12 @@ function formatRelationsPage(result: RelationsPage): { type: 'text'; text: strin
       if (item.referring_court) lines.push(`  - referring court: ${md(item.referring_court)}`);
       if (item.case_reference) lines.push(`  - case reference: ${md(item.case_reference)}`);
       if (item.provisions) lines.push(`  - provisions: ${item.provisions.map(md).join(', ')}`);
+      if (item.citations) {
+        const places = item.citations.map(({ cited, citing_paragraphs: citing }) =>
+          [...(cited ? [md(cited)] : []), ...(citing ? [`cited at ${md(citing)}`] : [])].join(' '),
+        );
+        lines.push(`  - citations: ${places.join('; ')}`);
+      }
       if (item.recorded_against) {
         lines.push(`  - recorded against: ${item.recorded_against.map(md).join(', ')}`);
       }

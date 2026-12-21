@@ -3,6 +3,8 @@
  * @module services/cellar-sparql/types
  */
 
+import type { WorkCitation } from './citation-annotations.js';
+
 /**
  * A single SPARQL term: an IRI, a blank node, or a literal. Virtuoso tags every
  * term with `type` and `value`, and adds `datatype` for a typed literal or
@@ -30,6 +32,11 @@ export interface WorkRelation {
   /** Case reference parsed from a sector-6 related work's English title (e.g. "Case C-521/21."). */
   caseReference?: string;
   /**
+   * The distinct places CELLAR annotates a `cites` edge with. Set only when the traversal
+   * reads citations and CELLAR records at least one it ties to this edge.
+   */
+  citations?: WorkCitation[];
+  /**
    * Sorted ISO 3166-1 alpha-3 country codes from `cdm:case-law_originates_in_country`.
    * Set on sector-6 case-law relations only, when the traversal reads case-law facts
    * and CELLAR records at least one non-provisional country.
@@ -55,6 +62,12 @@ export interface WorkRelation {
    * traversal reads provisions and the edge records at least one.
    */
   provisions?: string[];
+  /**
+   * Publication date of a national implementing measure in its national official journal
+   * (`YYYY-MM-DD`). Set on `national_transposition` relations only, and absent when
+   * CELLAR holds none or only an undated placeholder.
+   */
+  publicationDate?: string;
   /**
    * CELEX of the versions of a Lisbon treaty article or text the edge targets, sorted.
    * Set on the incoming rows of a traversal that reads every version (#199).
