@@ -570,7 +570,7 @@ export function labelHoldsEveryWord(label: string, words: readonly string[]): bo
  * or no `#` delimiter at all, and no field is ever fabricated from missing data.
  */
 export interface ParsedCaseTitle {
-  /** Advocate General named by an opinion's leading segment, e.g. "Jääskinen". */
+  /** Advocate General an opinion's or view's title names, as written there, e.g. "Jääskinen". */
   advocateGeneral?: string;
   /** Case reference, e.g. "Case C-97/23 P." or "Joined Cases C-443/14 and C-444/14.". */
   caseReference?: string;
@@ -616,8 +616,11 @@ const MONTH_NUMBERS: ReadonlyMap<string, string> = new Map(
   ].map((month, i) => [month, String(i + 1).padStart(2, '0')]),
 );
 
-/** `{day} {Month} {year}` as three groups, the date form every leading segment uses. */
-const TITLE_DATE = String.raw`(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})`;
+/**
+ * `{day} {Month} {year}` as three groups, the date form every leading segment uses;
+ * CELLAR drops the first space on one (`24May 2012`, 62011CC0170).
+ */
+const TITLE_DATE = String.raw`(\d{1,2})\s*([A-Za-z]+)\s+(\d{4})`;
 const TITLE_COURT =
   '(?:Court of First Instance|General Court|Court(?: of Justice)?|(?:European Union )?Civil Service Tribunal)';
 
@@ -638,11 +641,26 @@ const PRESIDENT_ORDER_DESCRIPTOR = new RegExp(
   'i',
 );
 
-/** Leading segment of an AG opinion: "[Joined] Opinion of [Mr] [First] Advocate General X delivered on DATE." */
-const AG_OPINION_DESCRIPTOR = new RegExp(
-  String.raw`^(?:Joined\s+)?Opinion\s+of\s+(?:(?:Mr|Mrs|Ms)\s+)?(?:First\s+)?Advocate\s+General\s+(.+?)\s+delivered\s+on\s+${TITLE_DATE}\.?$`,
+/**
+ * Descriptor of an AG opinion or view: "[Joined] Opinion(s) | View of [the] [Mr] [First]
+ * Advocate General X", then the date ("[,] delivered [on] DATE", "of DATE"), other text no
+ * field holds ("in Z Denmark"), or nothing. The date groups match only when nothing but the
+ * date follows the name. "Opinion of Mr Advocate General delivered on DATE." names no one
+ * and does not match.
+ */
+const AG_DESCRIPTOR = new RegExp(
+  String.raw`^(?:Joined\s+)?(?:Opinions?|View)\s+of\s+(?:the\s+)?(?:(?:Mr|Mrs|Ms)\s+)?(?:First\s+)?Advocate\s+General\s+(?!(?:delivered|of|in)\s)(\S.*?)(?:,?\s+(?:(?:delivered(?:\s+on)?|of)\s+${TITLE_DATE}|(?:delivered|of|in)\s.*?))?\.?$`,
   'i',
 );
+
+/** Leading segment of an AG opinion that names its Advocate General in a later one: "Advocate General’s Opinion - DATE". */
+const AG_DATE_DESCRIPTOR = new RegExp(
+  String.raw`^Advocate\s+General[’']s\s+Opinion\s+[-–—]\s+${TITLE_DATE}\.?$`,
+  'i',
+);
+
+/** Later segment naming the Advocate General: "Advocate General: X". */
+const AG_SEGMENT = /^Advocate\s+General\s*:\s*(\S.*?)\.?$/i;
 
 /**
  * Referral segment of a preliminary ruling: "Request(s)/Reference(s) for a
@@ -696,10 +714,15 @@ function parseDescriptor(segment: string): TitleDescriptor | undefined {
       formation: office.charAt(0).toUpperCase() + office.slice(1),
     };
   }
-  const opinion = AG_OPINION_DESCRIPTOR.exec(segment);
+  const opinion = AG_DESCRIPTOR.exec(segment);
   if (opinion) {
     const [, advocateGeneral, day, month, year] = opinion;
     return { advocateGeneral, date: titleDateIso(day, month, year) };
+  }
+  const datedOpinion = AG_DATE_DESCRIPTOR.exec(segment);
+  if (datedOpinion) {
+    const [, day, month, year] = datedOpinion;
+    return { date: titleDateIso(day, month, year) };
   }
   return;
 }
@@ -724,6 +747,9 @@ function parseDescriptor(segment: string): TitleDescriptor | undefined {
  *   names no formation, and none is inferred. A descriptor marking publication by
  *   extracts ("… of 15 September 2016 (Extracts).") is read the same way but left
  *   unassigned, since no field says the text is an extract;
+ * - an Advocate General the leading segment does not name is read from the first later
+ *   segment that does: "Advocate General: X", or an AG descriptor in a title led by the
+ *   parties;
  * - the parties are the second segment, unless that segment is the referral, as it
  *   is in a title that names no parties;
  * - the case reference is the trailing "Case …", "Cases …", or "Joined Cases …"
@@ -739,10 +765,14 @@ function parseDescriptor(segment: string): TitleDescriptor | undefined {
  * descriptor's date equals it — so a caller that drops the raw title on a complete
  * parse loses nothing the fields and the record's date do not already carry. A
  * title with no `#` (a plain title, or an older sparse record) yields only
- * `complete: false`, so the caller keeps the raw title untouched.
+ * `complete: false`, so the caller keeps the raw title untouched, and the Advocate
+ * General an AG descriptor names.
  */
 export function parseCaseLawTitle(raw: string | undefined, date?: string): ParsedCaseTitle {
-  if (!raw?.includes('#')) return { complete: false };
+  if (!raw?.includes('#')) {
+    const advocateGeneral = AG_DESCRIPTOR.exec(raw?.trim() ?? '')?.[1];
+    return { complete: false, ...(advocateGeneral ? { advocateGeneral } : {}) };
+  }
   const segments = raw.split('#').map((s) => s.trim());
   const assigned = new Set<number>();
   const result: ParsedCaseTitle = { complete: false };
@@ -751,8 +781,17 @@ export function parseCaseLawTitle(raw: string | undefined, date?: string): Parse
   if (descriptor) {
     if (!descriptor.extracts) assigned.add(0);
     if (descriptor.formation) result.formation = descriptor.formation;
-    if (descriptor.advocateGeneral) result.advocateGeneral = descriptor.advocateGeneral;
   }
+
+  let advocateGeneral = descriptor?.advocateGeneral;
+  for (let i = 1; !advocateGeneral && i < segments.length; i++) {
+    const segment = segments[i] ?? '';
+    const labelled = AG_SEGMENT.exec(segment)?.[1];
+    // The field holds all of a labelled segment, so the rest is placed as if it were empty.
+    if (labelled) segments[i] = '';
+    advocateGeneral = labelled ?? AG_DESCRIPTOR.exec(segment)?.[1];
+  }
+  if (advocateGeneral) result.advocateGeneral = advocateGeneral;
 
   // Parties: the second segment — the reliable display-name position — unless it is
   // the referral, as in a title that names no parties (62023CJ0002).

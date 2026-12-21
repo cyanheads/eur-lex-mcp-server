@@ -246,6 +246,25 @@ describe('eurlex_get_document on case law (#117)', () => {
       expect(result.case_reference).toBe('Case C‑131/12.');
     });
 
+    it('titles an AG View by its parties, as an AG opinion (#261)', async () => {
+      core = {
+        title: literal(
+          'View of Advocate General Kokott delivered on 26\u00a0October 2012.#Thomas Pringle v Government of Ireland and Others.#Reference for a preliminary ruling from the Supreme Court.#Stability mechanism for the Member States whose currency is the euro.#Case C‑370/12.',
+        ),
+        date: literal('2012-10-26'),
+      };
+      const { result, text } = await call({
+        celex_number: '62012CP0370',
+        content_mode: 'metadata_only',
+      });
+      expect(result).toMatchObject({
+        title: 'Thomas Pringle v Government of Ireland and Others.',
+        referring_court: 'Supreme Court',
+        case_reference: 'Case C‑370/12.',
+      });
+      expect(text).toContain('## 62012CP0370 — Thomas Pringle v Government of Ireland and Others.');
+    });
+
     it('asks legislation for no ECLI and leaves its title as CELLAR stores it', async () => {
       core = { title: literal('Regulation (EU) 2024/1689#of the European Parliament') };
       const { result, text } = await call({

@@ -637,7 +637,7 @@ export const eurlex_get_cases = tool('eurlex_get_cases', {
               .string()
               .optional()
               .describe(
-                'Advocate General who delivered the opinion, from an AG opinion title (e.g. "Jääskinen"). Absent on judgments and orders.',
+                'Advocate General who delivered the opinion or view, as its title names them (e.g. "Jääskinen"). Absent on judgments and orders, and when the title names no one.',
               ),
             display_title: z
               .string()

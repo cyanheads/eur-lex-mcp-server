@@ -189,9 +189,12 @@ const CHAMBER_PRESIDENT_ORDER =
 /** 62014CO0123, dated 2015-07-15 — CELLAR's own typo in the referral's first word. */
 const REQEUST_TYPO =
   'Order of the Court (Tenth Chamber) of 15 July 2015.#"Itales" OOD v Direktor na Direktsia.#Reqeust for a preliminary ruling from the Administrativen sad - Varna.#Reference for a preliminary ruling — Taxation — VAT.#Case C-123/14.';
-/** 62014CC0080, dated 2015-02-05 — a leading segment of no known shape. */
+/** 62014CC0080, dated 2015-02-05 — the Advocate General in a labelled last segment. */
 const USDAW_OPINION =
   'Advocate General’s Opinion - 5 February 2015#USDAW and Wilson#Case C-80/14#Advocate General: Wahl';
+/** 61982CC0033(01), dated 1985-02-26 — an opinion title naming no one. */
+const UNNAMED_OPINION =
+  'Opinion of Mr Advocate General delivered on 26 February 1985. # Murri Frères v Commission of the European Communities. # European Development Fund - Non-contractual liability. # Case 33/82.';
 /** 62019CJ0793, a work dated 2022-10-27 whose title dates the judgment 20 September 2022. */
 const SPACENET =
   'Judgment of the Court (Grand Chamber) of 20 September 2022.#Bundesrepublik Deutschland v SpaceNet AG and Telekom Deutschland GmbH.#Requests for a preliminary ruling from the Bundesverwaltungsgericht.#Reference for a preliminary ruling – Processing of personal data.#Joined Cases C-793/19 and C-794/19.';
@@ -344,7 +347,7 @@ describe('parseCaseLawTitle — shared contract (#116)', () => {
 
   describe('complete-parse verdict', () => {
     it('is incomplete when the leading segment has no known shape', () => {
-      const parsed = parseCaseLawTitle(USDAW_OPINION, '2015-02-05');
+      const parsed = parseCaseLawTitle(UNNAMED_OPINION, '1985-02-26');
       expect(parsed.complete).toBe(false);
     });
 
@@ -373,6 +376,163 @@ describe('parseCaseLawTitle — shared contract (#116)', () => {
           '2015-09-08',
         ).complete,
       ).toBe(false);
+    });
+  });
+});
+
+/**
+ * Every form CELLAR's English opinion and view titles name their Advocate General in
+ * (all 11,889, live 2026-12-21), each by a title it holds, segments after the parties cut.
+ */
+describe('parseCaseLawTitle — the Advocate General of an opinion or view (#261)', () => {
+  it.each([
+    [
+      '62012CP0370',
+      '2012-10-26',
+      'View of Advocate General Kokott delivered on 26\u00a0October 2012.#Thomas Pringle v Government of Ireland and Others.',
+      'Kokott',
+    ],
+    [
+      '62014CP0498',
+      '2014-12-16',
+      'View of Advocate General Jääskinen of 16 December 2014.#RG v SF.',
+      'Jääskinen',
+    ],
+    [
+      '62012CP0092',
+      '2012-03-28',
+      'View of Advocate General Kokott delivered 28\u00a0March 2012.#Health Service Executive v S.C. and A.C.',
+      'Kokott',
+    ],
+    [
+      '62011CC0131',
+      '2012-03-29',
+      'Opinion of the Advocate General Sharpston delivered on 29\u00a0March 2012.#Pfeifer & Langen KG v Hauptzollamt Aachen.',
+      'Sharpston',
+    ],
+    [
+      '62011CC0170',
+      '2012-05-24',
+      'Opinion of Advocate General Jääskinen delivered on 24May 2012.#Maurice Robert Josse Marie Ghislain Lippens and Others v Hendrikus Cornelis Kortekaas and Others.',
+      'Jääskinen',
+    ],
+    [
+      '62012CC0082',
+      '2013-10-24',
+      'Opinion of Advocate General Wahl, delivered on 24 October 2013.#Transportes Jordi Besora SL v Generalitat de Catalunya.',
+      'Wahl',
+    ],
+    [
+      '62010CP0497',
+      '2010-12-06',
+      'View of Advocate General Cruz Villalón of 6 December 2010.#Barbara Mercredi v Richard Chaffe.',
+      'Cruz Villalón',
+    ],
+    ['62014CC0080', '2015-02-05', USDAW_OPINION, 'Wahl'],
+  ])('reads %s, and places the title whole', (_celex, date, title, advocateGeneral) => {
+    expect(parseCaseLawTitle(title, date)).toMatchObject({ advocateGeneral, complete: true });
+  });
+
+  it('reads the parties and case reference around a labelled Advocate General segment', () => {
+    expect(parseCaseLawTitle(USDAW_OPINION, '2015-02-05')).toEqual({
+      advocateGeneral: 'Wahl',
+      displayTitle: 'USDAW and Wilson',
+      parties: 'USDAW and Wilson',
+      caseReference: 'Case C-80/14',
+      complete: true,
+    });
+  });
+
+  it.each([
+    [
+      'no date (61979CC0004)',
+      '1980-06-17',
+      'Joined opinion of Mr Advocate General Mayras. # Société coopérative "Providence agricole de la Champagne" v ONIC. # Case 4/79.',
+      'Mayras',
+    ],
+    [
+      'no date (61997CC0085)',
+      '1998-05-14',
+      "Opinion of Mr Advocate General Mischo.#Société financière d'investissements SPRL (SFI) v Belgian State.#Case C-85/97.",
+      'Mischo',
+    ],
+    [
+      'no date or "#", and the case after the person (62016CC0299)',
+      '2018-03-01',
+      'Opinion of Advocate General Kokott in Z Denmark',
+      'Kokott',
+    ],
+    [
+      'no "#" (62014CC0489)',
+      '2015-09-08',
+      'Opinion of Advocate General Cruz Villalón delivered on 8 September 2015.',
+      'Cruz Villalón',
+    ],
+    [
+      'upper case, and two cases (61988CC0177)',
+      '1989-11-14',
+      'JOINED OPINIONS OF MR ADVOCATE GENERAL DARMON DELIVERED ON 14 NOVEMBER 1989. # ELISABETH JOHANNA PACIFICA DEKKER V VJV-CENTRUM PLUS. # REFERENCE FOR A PRELIMINARY RULING: HOGE RAAD - NETHERLANDS. # CASE 177/88. # HANDELS- OG KONTORFUNKTIONAERERNES FORBUND I DANMARK V DANSK ARBEJDSGIVERFORENING. # CASE 179/88.',
+      'DARMON',
+    ],
+    [
+      'a descriptor after the first case (61986CC0305)',
+      '1989-11-08',
+      'Enital SpA v Commission and Council of the European Communities. # Common commercial policy. # Joined cases C-304/86 and C-185/87. # Joined opinion of Mr Advocate General Van Gerven delivered on 8 November 1989. # Neotype Techmashexport GmbH v Commission and Council of the European Communities.',
+      'Van Gerven',
+    ],
+    [
+      'a date the record does not carry',
+      '2012-10-27',
+      'View of Advocate General Kokott delivered on 26 October 2012.#A v B.',
+      'Kokott',
+    ],
+    [
+      'a month that is none',
+      '2012-10-26',
+      'View of Advocate General Kokott delivered on 26 Octobre 2012.#A v B.',
+      'Kokott',
+    ],
+    [
+      'text no field holds after the date',
+      '2012-10-26',
+      'View of Advocate General Kokott delivered on 26 October 2012 (Case C-370/12).#A v B.',
+      'Kokott',
+    ],
+  ])(
+    'names the Advocate General of a title with %s, which stays incomplete',
+    (_form, date, title, advocateGeneral) => {
+      expect(parseCaseLawTitle(title, date)).toMatchObject({ advocateGeneral, complete: false });
+    },
+  );
+
+  it.each([
+    ['61982CC0033(01)', '1985-02-26', UNNAMED_OPINION],
+    [
+      '61955CC0008',
+      '1956-06-12',
+      'Joined opinion of Mr Advocate General delivered on 12 June 1956. # Fédération Charbonnière de Belgique v High Authority. # Case 8-55.',
+    ],
+    [
+      'an unnamed view',
+      '2012-10-26',
+      'View of Advocate General of 26 October 2012.#A v B.#Case C-1/12.',
+    ],
+    [
+      'the office among a judgment’s parties (62014CJ0333)',
+      '2015-12-23',
+      'Judgment of the Court (Second Chamber) of 23 December 2015.#Scotch Whisky Association and Others v The Lord Advocate and The Advocate General for Scotland.#Case C-333/14.',
+    ],
+  ])('names no one for %s', (_celex, date, title) => {
+    expect(parseCaseLawTitle(title, date)).not.toHaveProperty('advocateGeneral');
+  });
+
+  it('keeps a title naming no one incomplete, its other segments read', () => {
+    expect(parseCaseLawTitle(UNNAMED_OPINION, '1985-02-26')).toEqual({
+      displayTitle: 'Murri Frères v Commission of the European Communities.',
+      parties: 'Murri Frères v Commission of the European Communities.',
+      subjectMatter: 'European Development Fund - Non-contractual liability.',
+      caseReference: 'Case 33/82.',
+      complete: false,
     });
   });
 });

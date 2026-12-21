@@ -1285,6 +1285,8 @@ describe('eurlex_get_cases', () => {
     const SPACENET =
       'Judgment of the Court (Grand Chamber) of 20 September 2022.#Bundesrepublik Deutschland v SpaceNet AG.#Requests for a preliminary ruling from the Bundesverwaltungsgericht.#Reference for a preliminary ruling – Processing of personal data.#Joined Cases C-793/19 and C-794/19.';
     const PLAIN = 'Opinion of Advocate General Cruz Villalón delivered on 8 September 2015.';
+    const UNNAMED =
+      'Opinion of Mr Advocate General delivered on 26 February 1985.#Murri Frères v Commission of the European Communities.#Case 33/82.';
     const EXTRACTS =
       'Judgment of the General Court (Eighth Chamber) of 15 September 2016 (Extracts).#Italian Republic v European Commission.#Rules on languages — Notices of open competition.#Cases T-353/14 and T-17/15.';
 
@@ -1343,7 +1345,7 @@ describe('eurlex_get_cases', () => {
     });
 
     it.each([
-      ['a leading segment of no known shape', '62014CC0080', '2015-02-05', USDAW],
+      ['an opinion title naming no one', '61982CC0033(01)', '1985-02-26', UNNAMED],
       ['a leading date that differs from the row date', '62019CJ0793', '2022-10-27', SPACENET],
       ['a title with no "#"', '62014CC0489', '2015-09-08', PLAIN],
       ['a judgment published by extracts', '62014TJ0353', '2016-09-15', EXTRACTS],
@@ -1355,6 +1357,44 @@ describe('eurlex_get_cases', () => {
       const structured = eurlex_get_cases.output.parse(result.structuredContent);
       expect(structured.cases[0]?.title).toBe(title);
       expect(contentText(result)).toContain(`**Full title:** ${title}`);
+    });
+
+    // #261: an AG View, and an opinion naming its Advocate General in the last segment.
+    it.each([
+      [
+        '62012CP0370',
+        '2012-10-26',
+        'View of Advocate General Kokott delivered on 26\u00a0October 2012.#Thomas Pringle v Government of Ireland and Others.#Reference for a preliminary ruling from the Supreme Court.#Stability mechanism for the Member States whose currency is the euro.#Case C‑370/12.',
+        'Kokott',
+        'Thomas Pringle v Government of Ireland and Others.',
+      ],
+      ['62014CC0080', '2015-02-05', USDAW, 'Wahl', 'USDAW and Wilson'],
+    ])(
+      'names the Advocate General of %s and drops its raw title, on both surfaces',
+      async (celex, date, title, advocateGeneral, parties) => {
+        mockQuery.mockResolvedValue([makeCaseBinding(celex, { date, title })]);
+
+        const result = await runToolContract(eurlex_get_cases, { keyword: 'test' });
+
+        const [row] = eurlex_get_cases.output.parse(result.structuredContent).cases;
+        expect(row).toMatchObject({ advocate_general: advocateGeneral, display_title: parties });
+        expect(row).not.toHaveProperty('title');
+        expect(contentText(result)).toContain(`### ${celex} — ${parties}`);
+        expect(contentText(result)).toContain(`**Advocate General:** ${advocateGeneral}`);
+        expect(contentText(result)).not.toContain('**Full title:**');
+      },
+    );
+
+    it('names the Advocate General of a title with no "#", beside the raw title', async () => {
+      mockQuery.mockResolvedValue([
+        makeCaseBinding('62014CC0489', { date: '2015-09-08', title: PLAIN }),
+      ]);
+
+      const result = await runToolContract(eurlex_get_cases, { keyword: 'test' });
+
+      const [row] = eurlex_get_cases.output.parse(result.structuredContent).cases;
+      expect(row).toMatchObject({ advocate_general: 'Cruz Villalón', title: PLAIN });
+      expect(contentText(result)).toContain('**Advocate General:** Cruz Villalón');
     });
 
     it('reads a joined-case reference and keeps the keyword segment as subject matter', async () => {
