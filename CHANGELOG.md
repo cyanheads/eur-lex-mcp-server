@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.21.5](changelog/0.21.x/0.21.5.md) — 2026-12-21
+
+Markdown keeps table columns, superscripts and formula positions, documents name the rulings that annulled an act or declared it invalid, and EuroVoc search can include narrower concepts.
+
 ## [0.21.4](changelog/0.21.x/0.21.4.md) — 2026-12-19
 
 eurlex_lookup_celex distinguishes Decisions that share a year and number and accepts numbered budget adoptions. Relations follow CELLAR copies, and search errors identify rejected phrases.

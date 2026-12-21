@@ -1,6 +1,6 @@
 # eur-lex-mcp-server - Directory Structure
 
-Generated on: 2026-12-20 01:50:25
+Generated on: 2026-12-21 22:23:29
 
 ```text
 eur-lex-mcp-server/
@@ -193,12 +193,16 @@ eur-lex-mcp-server/
 │   ├── services/
 │   │   ├── cellar-sparql/
 │   │   │   ├── act-citation.ts
+│   │   │   ├── article-designator.ts
 │   │   │   ├── case-law-facts.ts
 │   │   │   ├── cdm-labels.ts
 │   │   │   ├── cellar-sparql-service.ts
+│   │   │   ├── citation-annotations.ts
 │   │   │   ├── corrigenda.ts
 │   │   │   ├── eli-resolution.ts
+│   │   │   ├── eurovoc-hierarchy.ts
 │   │   │   ├── held-celex.ts
+│   │   │   ├── in-force.ts
 │   │   │   ├── keyword-match.ts
 │   │   │   ├── legislative-procedures.ts
 │   │   │   ├── oj-reference.ts
@@ -209,14 +213,20 @@ eur-lex-mcp-server/
 │   │   │   ├── sort-window.ts
 │   │   │   ├── sparql-request-body.ts
 │   │   │   ├── types.ts
+│   │   │   ├── voiding-rulings.ts
 │   │   │   ├── work-agents.ts
 │   │   │   ├── work-owner.ts
 │   │   │   └── work-resolution.ts
 │   │   └── eurlex-content/
 │   │       ├── act-structure.ts
+│   │       ├── block-tags.ts
+│   │       ├── dom-elements.ts
 │   │       ├── eurlex-content-service.ts
 │   │       ├── formex-package.ts
-│   │       └── html-to-markdown.ts
+│   │       ├── html-to-markdown.ts
+│   │       ├── image-markers.ts
+│   │       ├── markdown-tables.ts
+│   │       └── script-runs.ts
 │   ├── utils/
 │   │   └── code-point-boundary.ts
 │   └── index.ts
@@ -242,6 +252,7 @@ eur-lex-mcp-server/
 │   │   ├── cellar-wire.ts
 │   │   ├── commonmark.ts
 │   │   ├── cpu-time.ts
+│   │   ├── markdown.ts
 │   │   ├── query-roles.ts
 │   │   ├── resource-wire.ts
 │   │   └── sort-window.ts
@@ -256,6 +267,7 @@ eur-lex-mcp-server/
 │   │   ├── act-citation.test.ts
 │   │   ├── act-structure.case-law.test.ts
 │   │   ├── act-structure.test.ts
+│   │   ├── article-designator.test.ts
 │   │   ├── case-law-facts.test.ts
 │   │   ├── cdm-labels.test.ts
 │   │   ├── cellar-sparql-service.test.ts
@@ -265,12 +277,17 @@ eur-lex-mcp-server/
 │   │   ├── formex-package.test.ts
 │   │   ├── held-celex.test.ts
 │   │   ├── html-to-markdown.test.ts
+│   │   ├── image-markers.test.ts
+│   │   ├── in-force.test.ts
 │   │   ├── keyword-match.test.ts
 │   │   ├── legislative-procedures.test.ts
+│   │   ├── markdown-tables.test.ts
 │   │   ├── oj-reference.test.ts
 │   │   ├── preparatory-reference.test.ts
 │   │   ├── request-chunks.test.ts
+│   │   ├── script-runs.test.ts
 │   │   ├── sort-window.test.ts
+│   │   ├── voiding-rulings.test.ts
 │   │   ├── work-agents.test.ts
 │   │   ├── work-owner.test.ts
 │   │   └── work-resolution.test.ts
@@ -287,8 +304,11 @@ eur-lex-mcp-server/
 │   │   ├── eurlex-get-document.case-law.test.ts
 │   │   ├── eurlex-get-document.corrigenda.test.ts
 │   │   ├── eurlex-get-document.formex-package.test.ts
+│   │   ├── eurlex-get-document.markdown-tables.test.ts
 │   │   ├── eurlex-get-document.tool.test.ts
+│   │   ├── eurlex-get-document.voiding-rulings.test.ts
 │   │   ├── eurlex-get-relations.alias.test.ts
+│   │   ├── eurlex-get-relations.citations.test.ts
 │   │   ├── eurlex-get-relations.service.test.ts
 │   │   ├── eurlex-get-relations.tool.test.ts
 │   │   ├── eurlex-lookup-celex.tool.test.ts
