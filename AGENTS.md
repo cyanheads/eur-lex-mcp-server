@@ -236,11 +236,15 @@ src/
     cellar-sparql/
       cellar-sparql-service.ts          # CELLAR SPARQL POST client, binding mapper, LIMIT enforcement, the trailing-VALUES refusal, per-call query budget, the 8,192-byte request limit
       act-citation.ts                   # ELI, Official Journal reference, typed dates of effect, transposition deadlines of an act, amending acts that changed an article setting a date of effect, and unmerged amending acts on a current consolidated text
+      article-designator.ts             # The article input, and the patterns matching an article in provision and citation codes
       case-law-facts.ts                 # The case-law facts a caller selects (countries, procedure types, subjects, procedure languages, appeals, and the rulings that declared it void or confirmed it): one UNION arm per fact from a per-fact table
       cdm-labels.ts                     # CDM authority URI → label maps, case-law procedure/outcome tables and subject matcher, case-law title parser
+      citation-annotations.ts           # Places a citation is made from and to: the cites article filter and follow-up read
       corrigenda.ts                     # Corrigenda correcting a work: CELEX, date, and expression languages, read best-effort for eurlex_get_document
       eli-resolution.ts                 # ELI → work resolution, CELEX/ELI/work-URI normalizers, case-number grammar, SPARQL-safety and input-validity primitives
+      eurovoc-hierarchy.ts              # EuroVoc narrower-concept match and count, and the broader concepts and narrower counts of a page of concepts
       held-celex.ts                     # The CELEX CELLAR holds one numbering convention away from a CELEX that names no work, and the not_found naming them
+      in-force.ts                       # CELLAR's in-force flag of a resolved work, a consolidated text's read from its base act
       keyword-match.ts                  # Keyword title phrase and its unaccented spellings, NFC reading, empty-page accent test, EuroVoc dash fold, CELEX arm by keyword shape, CELEX sectors and type codes
       legislative-procedures.ts         # Interinstitutional procedures of an act: reference, status, withdrawal date, and the acts produced
       oj-reference.ts                   # Official Journal reference parser and resolution to the act's CELEX
@@ -250,6 +254,7 @@ src/
       search-phrase.ts                  # Attribute full-text refusals to the search predicates sent to CELLAR
       sort-window.ts                    # CELLAR's 10,000-row sort window (page sizing, window-end reading), the date_to-only date floor, and the no-date placeholders every date reader drops (cellarDate)
       sparql-request-body.ts            # PREFIX block, raw UTF-8 application/sparql-query request body, its byte count, and CELLAR's request limit
+      voiding-rulings.ts                # The rulings that annulled an act or declared it invalid, with the provisions recorded: a column of the core query eurlex_get_document and the document resource send
       work-agents.ts                    # Institutions and Advocates General of a work
       work-owner.ts                     # Resolve expression, manifestation, item and alias owners, and identify bare copy works for traversal
       work-resolution.ts                # CELEX → canonical work resolution
@@ -259,6 +264,11 @@ src/
       act-structure.ts                  # Outline and section selection over an act or case-law body
       formex-package.ts                 # Zipped Formex 4 package reader (manifest-ordered parts)
       html-to-markdown.ts               # Server-side HTML → Markdown conversion
+      block-tags.ts                     # HTML tags laid out as blocks
+      dom-elements.ts                   # Tag tests and child lookups over a parsed act body
+      image-markers.ts                  # Markers and count for embedded images in Markdown (#255)
+      markdown-tables.ts                # Data tables as GFM: merged cells written out per row and column, no padding
+      script-runs.ts                    # Superscripts and subscripts as ^ and _ (#254)
   mcp-server/
     tools/
       echo-value.ts                     # Bounded quoting of caller values in notices and errors

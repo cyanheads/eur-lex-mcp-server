@@ -58,7 +58,7 @@ CELLAR stores most relations one way only. The reverse-named predicates (`…ame
 | Subjects | `?work cdm:work_is_about_concept_eurovoc ?concept` |
 | Authors | `?work cdm:work_created_by_agent ?agent . ?agent skos:prefLabel ?name` |
 | Joined cases and their AG opinions | `?ruling cdm:case-law_joins_case_court/owl:sameAs? ?joinedCase` — target IRIs take `/resource/case/celex%3A{CELEX}`, `/resource/case/{CELEX}`, or `/resource/case/{court}-{num}%2F{yy}[%20{suffix}]` (single-digit `{y}` for 2000–2009), either directly or via `owl:sameAs` on a `/resource/cellar/{uuid}` `cdm:case_court` node; a joined ruling's AG opinion is one hop away via `?ruling cdm:case-law_has_conclusions_opinion_advocate-general ?opinion` |
-| Dates | `cdm:work_date_document`, `cdm:resource_legal_date_entry-into-force`, `cdm:resource_legal_date_end-of-validity`, `cdm:directive_date_transposition`, `cdm:measure_national_implementing_date_notification` |
+| Dates | `cdm:work_date_document`, `cdm:resource_legal_date_entry-into-force`, `cdm:resource_legal_date_end-of-validity`, `cdm:directive_date_transposition`, `cdm:measure_national_implementing_date_notification`, `cdm:measure_national_implementing_date_official_journal` |
 
 A consolidated text records no in-force flag, subjects, or legal basis of its own. Read those from the base act through `cdm:act_consolidated_based_on_resource_legal`.
 
@@ -73,7 +73,7 @@ Amendment, repeal, interpretation, adoption, annulment, invalidity, and confirma
     <http://publications.europa.eu/ontology/annotation#reference_to_modified_location> ?loc .
 ```
 
-`?loc` is a compact designator such as `A17P1LD` (Article 17(1)(d)), with article numbers zero-padded (`A04PT7`), or an authority-code form such as `{AR|…} 43 {PA|…} 4`. The decoding table is in the `provisions` description of `eurlex_get_relations`. Some edges carry the same axiom twice, so select `DISTINCT`. Citation, legal-basis, and transposition edges have axioms but no `reference_to_modified_location`; consolidation edges have no axiom at all.
+`?loc` is a compact designator such as `A17P1LD` (Article 17(1)(d)), with article numbers zero-padded (`A04PT7`), or an authority-code form such as `{AR|…} 43 {PA|…} 4`. The decoding table is in the `provisions` description of `eurlex_get_relations`. Some edges carry the same axiom twice, so select `DISTINCT`. Legal-basis and transposition edges have axioms but no `reference_to_modified_location`; consolidation edges have no axiom at all. A `cdm:work_cites_work` axiom carries `<http://publications.europa.eu/ontology/annotation#fragment_cited_target>` (the provision or paragraph cited: `A82P1`, `C146` a recital, `N57` a paragraph of a ruling) and `<http://publications.europa.eu/ontology/annotation#fragment_citing_source>` (where the citing work cites it: `N 14 - 16 18`, or `P 314`, a report page, in older rulings). Either can be missing. The axiom's source can be the `do_not_index` copy of the citing CELEX, so match the citing work by CELEX, not by its canonical work URI.
 
 ## EuroVoc
 
