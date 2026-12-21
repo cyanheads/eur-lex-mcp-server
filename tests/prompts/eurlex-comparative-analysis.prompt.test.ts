@@ -146,7 +146,7 @@ describe('eurlex_comparative_analysis', () => {
       const second = step(text, 2);
 
       expect(second).toContain('eurlex_search_documents');
-      expect(second).toContain('`eurovoc_concept`');
+      expect(second).toMatch(/`eurovoc_concept`[^.]*with `include_narrower: true`/);
       expect(second).toContain('`keyword`');
       expect(second).toMatch(/one `document_type` per call/);
       expect(second).not.toContain('REG or DIR');

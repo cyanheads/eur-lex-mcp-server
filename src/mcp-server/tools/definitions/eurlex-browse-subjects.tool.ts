@@ -24,6 +24,7 @@ import {
   getCellarSparqlService,
 } from '@/services/cellar-sparql/cellar-sparql-service.js';
 import { escapeSparqlLiteral } from '@/services/cellar-sparql/eli-resolution.js';
+import { readConceptPositions } from '@/services/cellar-sparql/eurovoc-hierarchy.js';
 import {
   dashFolded,
   isUnaccentedText,
@@ -54,7 +55,7 @@ function isSparqlTimeout(error: unknown, signal: AbortSignal): boolean {
 export const eurlex_browse_subjects = tool('eurlex_browse_subjects', {
   title: 'Browse EuroVoc Subjects',
   description:
-    'Search the EuroVoc thesaurus, resolving a keyword into concept URIs usable in the eurovoc_concept subject filter of eurlex_search_documents. CELLAR indexes no judgment, order, or Advocate General opinion of the Court of Justice or General Court by EuroVoc concept; only EFTA Court judgments carry one, so search case law by subject with eurlex_get_cases subject. Matches both preferred and alternative (non-preferred) labels, so a common synonym reaches the concept it stands for. Returns each concept URI, its preferred label in the requested language, code, broader (parent) label, and the alternative label that matched when one did. Concepts with an exact label match come first, then those whose label or one of its words starts with the keyword, then other substring matches, each group ordered by preferred label.',
+    'Search the EuroVoc thesaurus, resolving a keyword into concept URIs usable in the eurovoc_concept subject filter of eurlex_search_documents, which matches that exact concept unless include_narrower is set. CELLAR indexes no judgment, order, or Advocate General opinion of the Court of Justice or General Court by EuroVoc concept; only EFTA Court judgments carry one, so search case law by subject with eurlex_get_cases subject. Matches both preferred and alternative (non-preferred) labels, so a common synonym reaches the concept it stands for. Returns each concept URI, its preferred label in the requested language, code, broader (parent) label and URI, number of concepts directly below it, and the alternative label that matched when one did. Concepts with an exact label match come first, then those whose label or one of its words starts with the keyword, then other substring matches, each group ordered by preferred label.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z.object({
     keyword: nonBlankText('keyword must be a search term, not empty or whitespace only.').describe(
@@ -104,6 +105,19 @@ export const eurlex_browse_subjects = tool('eurlex_browse_subjects', {
               .string()
               .optional()
               .describe('Preferred label of the broader (parent) concept, if available.'),
+            broader_uri: z
+              .string()
+              .optional()
+              .describe(
+                'URI of the broader concept broader_label names (a concept can have several). Absent for a concept with none.',
+              ),
+            narrower_count: z
+              .number()
+              .int()
+              .optional()
+              .describe(
+                'Number of concepts directly below this one; 0 when it has none. eurlex_search_documents include_narrower matches these and every concept below them.',
+              ),
             matched_label: z
               .string()
               .optional()
@@ -140,7 +154,7 @@ export const eurlex_browse_subjects = tool('eurlex_browse_subjects', {
       .string()
       .optional()
       .describe(
-        'Guidance for the next call: on an empty first page, the keyword and language that matched nothing and how to broaden them; on a page with more rows, the offset to continue from; on a page ending at row 10,000, that no later page can be read and how to narrow the keyword; when the full substring scan times out and the text-index fallback answers instead, that only full-word/exact-phrase matches are returned, and when more of them match than limit, that the list was cut there.',
+        'Guidance for the next call: on an empty first page, the keyword and language that matched nothing and how to broaden them; on a page with more rows, the offset to continue from; on a page ending at row 10,000, that no later page can be read and how to narrow the keyword; when the full substring scan times out and the text-index fallback answers instead, that only full-word/exact-phrase matches are returned, and when more of them match than limit, that the list was cut there; when CELLAR did not answer the hierarchy lookup, that broader_uri and narrower_count were left out.',
       ),
     limit_clamp: limitClampEnrichment,
   },
@@ -322,7 +336,25 @@ ${conceptOptionals}
         ? foldedQueries
         : thesaurusQueries(keyword, false);
 
-    let bindings: SparqlBinding[];
+    /**
+     * A route's rows with the hierarchy positions of the concepts its page serves (#258).
+     * The positions are read after the rows, in a keyed query of their own: joined into the
+     * thesaurus query, they changed which parent its `SAMPLE` picked for a concept with
+     * several, and so `broader_label`.
+     */
+    const withPositions = async (rows: SparqlBinding[], routeCtx: typeof ctx) => ({
+      rows,
+      positions: await readConceptPositions(
+        svc,
+        rows
+          .slice(0, pageLimit)
+          .flatMap((row) => CellarSparqlService.bindingValue(row, 'concept') ?? []),
+        lang,
+        routeCtx,
+      ),
+    });
+
+    let answer: Awaited<ReturnType<typeof withPositions>>;
     let usedFallback = false;
 
     if (input.offset === 0 && phrase.length > 0) {
@@ -331,7 +363,9 @@ ${conceptOptionals}
        * whenever it succeeds (keeping mid-word substrings and `<4`-char prefixes) and
        * aborts the in-flight `bif:contains` fetch immediately so a slow stopword lookup
        * never delays a completed substring page. Fallback fires only on substring
-       * `sparql_timeout` at `offset === 0` with non-empty index hits.
+       * `sparql_timeout` at `offset === 0` with non-empty index hits. It reads its
+       * positions while the scan still runs, since a scan that times out leaves the
+       * call no budget to read them in.
        */
       const bifController = new AbortController();
       const bifCtx = {
@@ -350,24 +384,25 @@ ${conceptOptionals}
       );
       const [substringResult, bifResult] = await Promise.allSettled([
         substringPromise,
-        svc.queryWithContinuation(bifSparql, bifCtx),
+        svc.queryWithContinuation(bifSparql, bifCtx).then((rows) => withPositions(rows, bifCtx)),
       ]);
 
       if (substringResult.status === 'fulfilled') {
-        bindings = substringResult.value;
+        answer = await withPositions(substringResult.value, ctx);
       } else if (
         isSparqlTimeout(substringResult.reason, ctx.signal) &&
         bifResult.status === 'fulfilled' &&
-        bifResult.value.length > 0
+        bifResult.value.rows.length > 0
       ) {
-        bindings = bifResult.value;
+        answer = bifResult.value;
         usedFallback = true;
       } else {
         throw substringResult.reason;
       }
     } else {
-      bindings = await svc.queryWithContinuation(substringSparql, ctx);
+      answer = await withPositions(await svc.queryWithContinuation(substringSparql, ctx), ctx);
     }
+    const { rows: bindings, positions } = answer;
 
     ctx.log.info('EuroVoc subject browse', {
       keyword,
@@ -390,22 +425,22 @@ ${conceptOptionals}
      * broaden it, and a retry in English only when the search was in another language.
      * A page past the end stays silent — the caller already has rows.
      */
+    let guidance: string | undefined;
     if (usedFallback) {
       const scope =
         'The full substring scan timed out on CELLAR, so this partial list returns only full-word and exact-phrase matches from the text index (mid-word substrings and short prefixes may be omitted)';
-      if (page.hasMore) {
-        const higherLimit =
-          pageLimit < maxPageLimit
-            ? `; a higher limit (up to ${maxPageLimit}) also returns more of these matches if the scan times out again`
-            : '';
-        ctx.enrich.truncated({
-          shown: pageLimit,
-          cap: pageLimit,
-          guidance: `${scope}, and more of those matches exist than the ${pageLimit} shown; no later page continues this list. Retry the search to fetch the full substring list, which can be paged${higherLimit}.`,
-        });
-      } else {
-        ctx.enrich.notice(`${scope}. Retry the search to fetch the full substring list.`);
-      }
+      const higherLimit =
+        pageLimit < maxPageLimit
+          ? `; a higher limit (up to ${maxPageLimit}) also returns more of these matches if the scan times out again`
+          : '';
+      guidance = page.hasMore
+        ? `${scope}, and more of those matches exist than the ${pageLimit} shown; no later page continues this list. Retry the search to fetch the full substring list, which can be paged${higherLimit}.`
+        : `${scope}. Retry the search to fetch the full substring list.`;
+    } else if (hasMore) {
+      guidance = `More concepts match beyond this page; call again with offset=${input.offset + pageLimit}.`;
+    } else if (page.atWindowEnd) {
+      guidance =
+        'This page ends at row 10,000, the last row CELLAR sorts for one search, so no later page can be read and more concepts may match. Use a more specific keyword to reach them.';
     } else if (bindings.length === 0 && input.offset === 0) {
       const broaden =
         lang === 'en'
@@ -415,10 +450,17 @@ ${conceptOptionals}
       const accents = isUnaccentedText(input.keyword)
         ? ' An unaccented keyword misses labels spelled with accents: retry with the accented spelling if there is one (vie privée, not vie privee).'
         : '';
-      ctx.enrich.notice(
-        `No EuroVoc concepts matched "${echoValue(input.keyword)}" in language "${lang}". ${broaden}${accents}`,
-      );
+      guidance = `No EuroVoc concepts matched "${echoValue(input.keyword)}" in language "${lang}". ${broaden}${accents}`;
     }
+    // The enrichment keeps one notice, so the unread hierarchy is said after the page's own.
+    const notice = [
+      guidance,
+      positions
+        ? undefined
+        : 'CELLAR did not answer the lookup of where these concepts stand in the EuroVoc hierarchy, so broader_uri and narrower_count are left out.',
+    ]
+      .filter(Boolean)
+      .join(' ');
 
     const concepts = bindings.slice(0, pageLimit).map((b) => {
       const entry: {
@@ -426,6 +468,8 @@ ${conceptOptionals}
         pref_label: string;
         concept_code?: string;
         broader_label?: string;
+        broader_uri?: string;
+        narrower_count?: number;
         matched_label?: string;
       } = {
         concept_uri: CellarSparqlService.bindingValue(b, 'concept') ?? '',
@@ -435,21 +479,25 @@ ${conceptOptionals}
       if (code) entry.concept_code = code;
       const broaderLabel = CellarSparqlService.bindingValue(b, 'broaderLabel');
       if (broaderLabel) entry.broader_label = broaderLabel;
+      const position = positions?.get(entry.concept_uri);
+      if (position) {
+        // The parent broader_label names, the lowest URI if two share the label, or for a
+        // concept whose parents carry no label in this language, the lowest of them.
+        const [broaderUri] = position.broader
+          .flatMap(({ label, uri }) => (label === entry.broader_label ? [uri] : []))
+          .sort();
+        if (broaderUri) entry.broader_uri = broaderUri;
+        entry.narrower_count = position.narrowerCount;
+      }
       const matchedKey = CellarSparqlService.bindingValue(b, 'matchedKey');
       if (matchedKey) entry.matched_label = matchedKey.slice(1);
       return entry;
     });
 
-    if (hasMore) {
-      ctx.enrich.truncated({
-        shown: concepts.length,
-        cap: pageLimit,
-        guidance: `More concepts match beyond this page; call again with offset=${input.offset + pageLimit}.`,
-      });
-    } else if (page.atWindowEnd) {
-      ctx.enrich.notice(
-        'This page ends at row 10,000, the last row CELLAR sorts for one search, so no later page can be read and more concepts may match. Use a more specific keyword to reach them.',
-      );
+    if (page.hasMore) {
+      ctx.enrich.truncated({ shown: concepts.length, cap: pageLimit, guidance: notice });
+    } else if (notice) {
+      ctx.enrich.notice(notice);
     }
 
     return {
@@ -473,6 +521,10 @@ ${conceptOptionals}
       lines.push(`**URI:** ${escapeMarkdownInline(c.concept_uri)}`);
       if (c.concept_code) lines.push(`**Code:** ${escapeMarkdownInline(c.concept_code)}`);
       if (c.broader_label) lines.push(`**Broader:** ${escapeMarkdownInline(c.broader_label)}`);
+      if (c.broader_uri) lines.push(`**Broader URI:** ${escapeMarkdownInline(c.broader_uri)}`);
+      if (c.narrower_count !== undefined) {
+        lines.push(`**Narrower concepts:** ${c.narrower_count}`);
+      }
       if (c.matched_label) lines.push(`**Matched via:** ${escapeMarkdownInline(c.matched_label)}`);
       lines.push('');
     }

@@ -30,6 +30,8 @@ vi.mock('@/services/cellar-sparql/cellar-sparql-service.js', () => ({
   CellarSparqlService: {
     bindingValue: (binding: Record<string, { value?: string }> | undefined, field: string) =>
       binding?.[field]?.value,
+    parseBoolean: (lexical: string | undefined) =>
+      lexical === '1' ? true : lexical === '0' ? false : undefined,
   },
 }));
 
@@ -3730,11 +3732,15 @@ describe('eurlex_lookup_celex sparql_timeout recovery (#177)', () => {
 describe('eurlex_lookup_celex reads every row of the resolved work (#197, #202)', () => {
   /** A CELLAR work as the lookup's three queries reach it. */
   interface LookupWork {
+    /** The flag on the base act of a consolidated text. */
+    baseInForce?: '0' | '1' | undefined;
     canonical?: boolean;
     celex: string;
     date?: string;
     ecli?: string;
     eli?: string;
+    /** The flag CELLAR records on the work, in Virtuoso's `1`/`0` lexical form. */
+    inForce?: '0' | '1' | undefined;
     /** English expression titles, as CELLAR stores them (an empty literal included). */
     titles?: string[];
     /** Resource-type codes, e.g. `REG`. */
@@ -3781,6 +3787,14 @@ describe('eurlex_lookup_celex reads every row of the resolved work (#197, #202)'
             : {}),
           ...(w.canonical && q.includes('owl#sameAs')
             ? { canonicalAlias: iri(`http://publications.europa.eu/resource/celex/${w.celex}`) }
+            : {}),
+          ...(w.inForce && q.includes('?work cdm:resource_legal_in-force ?inForce .')
+            ? { inForce: literal(w.inForce) }
+            : {}),
+          ...(w.baseInForce &&
+          q.includes('?work cdm:act_consolidated_based_on_resource_legal ?inForceBase .') &&
+          q.includes('?inForceBase cdm:resource_legal_in-force ?baseInForce .')
+            ? { baseInForce: literal(w.baseInForce) }
             : {}),
         })),
       );
@@ -4144,6 +4158,158 @@ describe('eurlex_lookup_celex reads every row of the resolved work (#197, #202)'
 
       expect(structured.title).toBe(title);
       expect(readCommonMark(text)).toContain(`⟨strong⟩Title:⟨/strong⟩ ${title}`);
+    });
+  });
+
+  // Flags read live on 2026-12-21; the ECLI and COM cases carry one only here, to reach the branch.
+  describe('in-force flag (#259)', () => {
+    const DPD: LookupWork = {
+      celex: '31995L0046',
+      uri: `${CELLAR}31995L0046`,
+      canonical: true,
+      types: ['DIR'],
+      date: '1995-10-24',
+      eli: 'http://data.europa.eu/eli/dir/1995/46/oj',
+      inForce: '0',
+    };
+    const GDPR_IN_FORCE: LookupWork = { ...GDPR, titles: [GDPR_TITLE], inForce: '1' };
+    const GDPR_CONSOLIDATED: LookupWork = {
+      celex: '02016R0679-20160504',
+      uri: `${CELLAR}02016R0679-20160504`,
+      canonical: true,
+      types: ['CONS_TEXT'],
+      date: '2016-05-04',
+      eli: 'http://data.europa.eu/eli/reg/2016/679/2016-05-04',
+      baseInForce: '1',
+    };
+    const COMPETITION_ARTICLE: LookupWork = {
+      celex: '12016E102',
+      uri: `${CELLAR}12016E102`,
+      canonical: true,
+      types: ['TREATY'],
+      inForce: '1',
+    };
+    const AI_PROPOSAL: LookupWork = {
+      celex: '52021PC0206',
+      uri: `${CELLAR}52021PC0206`,
+      canonical: true,
+      types: ['PROP_REG'],
+      inForce: '0',
+    };
+
+    it.each([
+      ['a CELEX', '31995L0046', [DPD], false, 1],
+      ['a CELEX of an act in force', '32016R0679', [GDPR_IN_FORCE], true, 1],
+      ['an ELI', 'http://data.europa.eu/eli/dir/1995/46/oj', [DPD], false, 1],
+      ['a bare ELI, after its /oj retry', 'http://data.europa.eu/eli/dir/1995/46', [DPD], false, 2],
+      ['an OJ citation', 'Directive 95/46/EC', [DPD], false, 1],
+      ['a treaty article', 'Article 102 TFEU', [COMPETITION_ARTICLE], true, 1],
+      ['a consolidated CELEX, its base act’s', '02016R0679-20160504', [GDPR_CONSOLIDATED], true, 1],
+      [
+        'a consolidated ELI, its base act’s',
+        'http://data.europa.eu/eli/reg/2016/679/2016-05-04',
+        [GDPR_CONSOLIDATED],
+        true,
+        1,
+      ],
+      [
+        'an ECLI',
+        'ECLI:EU:C:2014:317',
+        [GOOGLE_SPAIN[0], { ...GOOGLE_SPAIN[1], inForce: '0' }],
+        false,
+        1,
+      ],
+    ] as [string, string, LookupWork[], boolean, number][])(
+      'reports it for %s on both surfaces, beside the date, in the queries already sent',
+      async (_label, identifier, works, inForce, queryCount) => {
+        const { structured, text, queries } = await lookup(works, identifier);
+
+        expect(structured).toMatchObject({ found: true, in_force: inForce });
+        const lines = readLines(text).filter((line) => /^⟨strong⟩(Type|Date|In Force)/.test(line));
+        expect(lines.at(-1)).toBe(`⟨strong⟩In Force:⟨/strong⟩ ${inForce}`);
+        expect(queries).toHaveLength(queryCount);
+      },
+    );
+
+    it.each([
+      [
+        'an OJ reference',
+        'OJ L 281, 23.11.1995, p. 31',
+        DPD,
+        [
+          {
+            published: literal('1995-11-23'),
+            englishPaged: literal('1'),
+            celex: literal('31995L0046'),
+            english: literal('1'),
+          },
+        ],
+      ],
+      [
+        'a Commission document number',
+        'COM(2021) 206 final',
+        AI_PROPOSAL,
+        [{ celex: literal('52021PC0206') }],
+      ],
+      [
+        'a procedure reference',
+        '2021/0106(COD)',
+        AI_PROPOSAL,
+        [{ dossier: iri(`${CELLAR}dossier`), celex: literal('52021PC0206') }],
+      ],
+    ])(
+      'reports it for %s, whose CELEX lookup reads it',
+      async (_label, identifier, work, referenceRows) => {
+        const answer = lookupCellar([work]);
+        mockQuery.mockImplementation(async (q: string) =>
+          q.includes('?canonicalAlias') ? answer(q) : referenceRows,
+        );
+
+        const result = await runToolContract(eurlex_lookup_celex, { identifier });
+
+        expect(result.structuredContent).toMatchObject({
+          celex_number: work.celex,
+          in_force: false,
+        });
+        expect(contentText(result)).toContain('**In Force:** false');
+      },
+    );
+
+    it('leaves it out on both surfaces for a work CELLAR flags neither way, and on found false', async () => {
+      const unflagged = await lookup(
+        [{ ...GDPR_CONSOLIDATED, baseInForce: undefined }],
+        '02016R0679-20160504',
+      );
+      expect(unflagged.structured.found).toBe(true);
+      expect(unflagged.structured).not.toHaveProperty('in_force');
+      expect(unflagged.text).not.toContain('In Force');
+
+      const miss = await lookup([], '31995L0046');
+      expect(miss.structured).toEqual({ found: false });
+      expect(miss.text).not.toContain('In Force');
+    });
+
+    it('reads the resolved work, not another work holding the CELEX', async () => {
+      const { structured } = await lookup(
+        [{ ...DPD, uri: `${CELLAR}00000000-copy`, canonical: false, inForce: '1' }, DPD],
+        '31995L0046',
+      );
+      expect(structured).toMatchObject({ work_uri: DPD.uri, in_force: false });
+
+      const unflagged = await lookup(
+        [
+          { ...DPD, uri: `${CELLAR}00000000-copy`, canonical: false, inForce: '1' },
+          { ...DPD, inForce: undefined },
+        ],
+        '31995L0046',
+      );
+      expect(unflagged.structured).not.toHaveProperty('in_force');
+    });
+
+    it('says that an absent flag does not mean false', () => {
+      expect(eurlex_lookup_celex.output.shape.in_force.description).toMatch(
+        /absent.*does not mean false/i,
+      );
     });
   });
 });

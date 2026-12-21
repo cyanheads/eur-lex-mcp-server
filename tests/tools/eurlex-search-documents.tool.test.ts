@@ -155,6 +155,8 @@ vi.mock('@/services/cellar-sparql/cellar-sparql-service.js', () => ({
   CellarSparqlService: {
     bindingValue: (binding: Record<string, { value?: string }> | undefined, field: string) =>
       binding?.[field]?.value,
+    parseBoolean: (lexical: string | undefined) =>
+      lexical === '1' ? true : lexical === '0' ? false : undefined,
   },
 }));
 
@@ -201,6 +203,17 @@ function searchQueries(): string[] {
     .map((c) => c[0] as string)
     .filter((q) => q.includes('GROUP BY ?celexNumber'));
 }
+
+/** True for the count of narrower concepts sent beside an exact-concept search (#258). */
+const isNarrowerCount = (q: string) => q.includes('skos:broader+');
+
+/** The one row CELLAR answers that count with. */
+const narrowerCountRow = (count: number) => [
+  { narrowerCount: { type: 'literal', value: String(count) } },
+];
+
+/** CELLAR holding no match for any query, and no narrower concept under any concept. */
+const answerNothing = async (q: string) => (isNarrowerCount(q) ? narrowerCountRow(0) : []);
 
 describe('eurlex_search_documents', () => {
   beforeEach(() => {
@@ -819,7 +832,7 @@ describe('eurlex_search_documents', () => {
     });
     await eurlex_search_documents.handler(input, ctx);
 
-    const sparql = mockQuery.mock.calls[0]?.[0] as string;
+    const [sparql] = searchQueries();
     expect(sparql).toContain('http://eurovoc.europa.eu/2828');
     expect(sparql).toContain('cdm:work_is_about_concept_eurovoc');
   });
@@ -1233,7 +1246,7 @@ describe('eurlex_search_documents', () => {
     });
     await eurlex_search_documents.handler(input, ctx);
 
-    const sparql = mockQuery.mock.calls[0]?.[0] as string;
+    const [sparql] = searchQueries();
     expect(sparql).toContain('cdm:work_is_about_concept_eurovoc <http://eurovoc.europa.eu/2828>');
     expect(sparql).toContain('resource-type/REG');
   });
@@ -1901,7 +1914,12 @@ describe('eurlex_search_documents', () => {
       total: 1,
       offset: 0,
       has_more: false,
-      query_echo: { keyword: 'gdpr', include_consolidated: false, include_corrigenda: false },
+      query_echo: {
+        keyword: 'gdpr',
+        include_consolidated: false,
+        include_corrigenda: false,
+        include_narrower: false,
+      },
     };
     const blocks = eurlex_search_documents.format!(output);
     expect(blocks[0]?.type).toBe('text');
@@ -1931,7 +1949,11 @@ describe('eurlex_search_documents', () => {
       total: 1,
       offset: 0,
       has_more: false,
-      query_echo: { include_consolidated: false, include_corrigenda: false },
+      query_echo: {
+        include_consolidated: false,
+        include_corrigenda: false,
+        include_narrower: false,
+      },
     };
     const blocks = eurlex_search_documents.format!(output);
     const text = (blocks[0] as { text: string }).text;
@@ -1952,7 +1974,11 @@ describe('eurlex_search_documents', () => {
       total: 1,
       offset: 0,
       has_more: false,
-      query_echo: { include_consolidated: false, include_corrigenda: false },
+      query_echo: {
+        include_consolidated: false,
+        include_corrigenda: false,
+        include_narrower: false,
+      },
     };
     const blocks = eurlex_search_documents.format!(output);
     const text = (blocks[0] as { text: string }).text;
@@ -2587,6 +2613,428 @@ describe('eurlex_search_documents', () => {
     });
   });
 
+  // --- #259: each row carries the in-force flag of the work it resolves to ---
+
+  describe('row in-force flag (#259)', () => {
+    /** The works CELLAR holds under a CELEX, with the flags it records on each or on its base act. */
+    interface FlaggedWork {
+      baseInForce?: '0' | '1';
+      canonical?: boolean;
+      inForce?: '0' | '1';
+      types?: string[];
+      uri: string;
+    }
+
+    const literal = (value: string) => ({ type: 'literal', value });
+    const iri = (value: string) => ({ type: 'uri', value });
+
+    /** Flags read live on 2026-12-21, but for the two-work CELEX, which no live CELEX flags. */
+    const WORKS: Record<string, FlaggedWork[]> = {
+      '32016R0679': [{ uri: `${CELLAR}gdpr`, canonical: true, inForce: '1' }],
+      '31995L0046': [
+        { uri: `${CELLAR}dpd`, canonical: true, inForce: '0', types: ['DIR', 'DIR_IMPL'] },
+      ],
+      '02016R0679-20160504': [{ uri: `${CELLAR}gdpr-cons`, canonical: true, baseInForce: '1' }],
+      '02003T0000-20040501': [{ uri: `${CELLAR}cons-unflagged`, canonical: true }],
+      '52021DC0001': [{ uri: `${CELLAR}com`, canonical: true }],
+      '32099D0001': [
+        { uri: `${CELLAR}00000000-copy`, inForce: '1' },
+        { uri: `${CELLAR}ffffffff-main`, canonical: true, inForce: '0' },
+      ],
+      '32099D0002': [
+        { uri: `${CELLAR}00000000-copy2`, inForce: '1' },
+        { uri: `${CELLAR}ffffffff-main2`, canonical: true },
+      ],
+    };
+
+    /** CELLAR answering the page with `celexNumbers`, and its resolution with the columns the query reads. */
+    function answer(celexNumbers: string[]): void {
+      mockQuery.mockImplementation(async (q: string) => {
+        if (q.includes('GROUP BY ?celexNumber')) {
+          return celexNumbers.map((celex) => makeDocBinding(celex, { date: '2016-04-27' }));
+        }
+        if (!isResolutionQuery(q)) return [];
+        const readsOwn = q.includes('?work cdm:resource_legal_in-force ?inForce .');
+        const readsBase =
+          q.includes('?work cdm:act_consolidated_based_on_resource_legal ?inForceBase .') &&
+          q.includes('?inForceBase cdm:resource_legal_in-force ?baseInForce .');
+        return requestedCelex(q).flatMap((celex) =>
+          (WORKS[celex] ?? []).flatMap((work) =>
+            (work.types ?? ['REG']).map((type) => ({
+              celexNumber: literal(celex),
+              work: iri(work.uri),
+              type: iri(`${RESOURCE_TYPE_BASE}${type}`),
+              ...(work.canonical ? { canonicalAlias: iri('alias') } : {}),
+              ...(readsOwn && work.inForce ? { inForce: literal(work.inForce) } : {}),
+              ...(readsBase && work.baseInForce ? { baseInForce: literal(work.baseInForce) } : {}),
+            })),
+          ),
+        );
+      });
+    }
+
+    async function search(celexNumbers: string[], input: Record<string, unknown> = {}) {
+      answer(celexNumbers);
+      const result = await runToolContract(eurlex_search_documents, {
+        keyword: 'personal data',
+        ...input,
+      });
+      expect(result.isError).toBeFalsy();
+      return {
+        structured: eurlex_search_documents.output.parse(result.structuredContent),
+        text: contentText(result),
+      };
+    }
+
+    /** The lines of a row's block in `content[]`, from its heading to the next one's. */
+    const block = (text: string, celex: string) =>
+      (text.split('\n### ').find((part) => part.startsWith(celex)) ?? '').split('\n');
+
+    it.each([
+      ['32016R0679', true],
+      ['31995L0046', false],
+      ['02016R0679-20160504', true],
+    ])('reports %s as %s on both surfaces, beside its date', async (celex, inForce) => {
+      const { structured, text } = await search([celex]);
+
+      expect(structured.documents[0]).toMatchObject({ celex_number: celex, in_force: inForce });
+      const lines = block(text, celex);
+      expect(lines[lines.indexOf('**Date:** 2016-04-27') + 1]).toBe(`**In Force:** ${inForce}`);
+    });
+
+    it.each(['52021DC0001', '02003T0000-20040501'])(
+      'leaves it out on both surfaces for %s, which CELLAR flags neither way',
+      async (celex) => {
+        const { structured, text } = await search([celex]);
+
+        expect(structured.documents[0]).not.toHaveProperty('in_force');
+        expect(text).not.toContain('In Force');
+      },
+    );
+
+    it('reads the work the CELEX resolves to, never a copy’s flag', async () => {
+      const { structured } = await search(['32099D0001', '32099D0002']);
+
+      expect(structured.documents.map((d) => [d.work_uri, d.in_force])).toEqual([
+        [`${CELLAR}ffffffff-main`, false],
+        [`${CELLAR}ffffffff-main2`, undefined],
+      ]);
+    });
+
+    it('leaves it out of a row the resolution misses', async () => {
+      const { structured } = await search(['32099D0003']);
+      expect(structured.documents).toHaveLength(1);
+      expect(structured.documents[0]).not.toHaveProperty('in_force');
+    });
+
+    it('reads it in the page’s one resolution query, and sends the page query it always sent', async () => {
+      const celex = ['32016R0679', '31995L0046', '52021DC0001'];
+      const { structured } = await search(celex, { limit: 2 });
+
+      expect(structured).toMatchObject({ total: 2, has_more: true, next_offset: 2 });
+      expect(structured.documents.map((d) => d.celex_number)).toEqual(celex.slice(0, 2));
+      expect(mockQuery).toHaveBeenCalledTimes(2);
+      expect(searchQueries()[0]).not.toContain('in-force');
+    });
+
+    it('says that an absent flag does not mean false, and that the filter returns no consolidated text', () => {
+      const { description } = eurlex_search_documents.output.shape.documents.element.shape.in_force;
+      expect(description).toMatch(/absent.*does not mean false/i);
+      expect(description).toMatch(/in_force filter.*no consolidated text/i);
+    });
+  });
+
+  // --- #258: the concepts below eurovoc_concept, matched on request and counted otherwise ---
+
+  describe('narrower EuroVoc concepts (#258)', () => {
+    const POLLUTION = 'http://eurovoc.europa.eu/2524';
+    const PATH = `?aboutConcept skos:broader* <${POLLUTION}> .`;
+    const leftOut = (concepts: string, pronoun: string) =>
+      `This search matched the exact EuroVoc concept alone, leaving out ${concepts}; set include_narrower to true to match ${pronoun} too.`;
+    const POLLUTION_LEFT_OUT = leftOut('27 narrower concepts', 'them');
+    const UNCHECKED =
+      'This search matched the exact EuroVoc concept alone, and CELLAR did not say in time whether it has narrower concepts; set include_narrower to true to match any it has.';
+
+    const rowsOf = (count: number) =>
+      Array.from({ length: count }, (_, i) =>
+        makeDocBinding(`32024R${String(1000 + i)}`, { date: '2024-04-24' }),
+      );
+
+    /** CELLAR answering the page with `rows` and the narrower-concept count with `count`. */
+    function answer(
+      rows: ReturnType<typeof makeDocBinding>[],
+      count: (signal: AbortSignal) => unknown,
+    ): void {
+      mockQuery.mockImplementation(async (q: string, ctx: { signal: AbortSignal }) => {
+        if (isNarrowerCount(q)) return count(ctx.signal);
+        return q.includes('GROUP BY ?celexNumber') ? rows : [];
+      });
+    }
+
+    async function search(input: Record<string, unknown>) {
+      const result = await runToolContract(eurlex_search_documents, input);
+      expect(result.isError).toBeFalsy();
+      return {
+        structured: eurlex_search_documents.output.parse(result.structuredContent),
+        notice: (result.structuredContent as { notice?: string }).notice,
+        text: contentText(result),
+      };
+    }
+
+    const countQueries = () =>
+      mockQuery.mock.calls.map((c) => c[0] as string).filter(isNarrowerCount);
+
+    it('counts the concepts below an exact concept and names include_narrower, on both surfaces', async () => {
+      answer(rowsOf(1), () => narrowerCountRow(27));
+
+      const { structured, notice, text } = await search({
+        eurovoc_concept: POLLUTION,
+        document_type: 'REG',
+      });
+
+      expect(structured.query_echo.include_narrower).toBe(false);
+      expect(notice).toBe(POLLUTION_LEFT_OUT);
+      expect(readCommonMark(text)).toContain(POLLUTION_LEFT_OUT);
+      expect(countQueries()).toEqual([
+        `\nSELECT (COUNT(DISTINCT ?narrower) AS ?narrowerCount) WHERE {\n  ?narrower skos:broader+ <${POLLUTION}> .\n}`,
+      ]);
+      const [page] = searchQueries();
+      expect(page).toContain(`?work cdm:work_is_about_concept_eurovoc <${POLLUTION}> .`);
+      expect(page).not.toContain('skos:broader');
+    });
+
+    it.each([
+      [1, leftOut('1 narrower concept', 'it')],
+      [0, undefined],
+    ])('says so for %i narrower concepts, and nothing for none', async (count, expected) => {
+      answer(rowsOf(1), () => narrowerCountRow(count));
+      const { notice, text } = await search({ eurovoc_concept: POLLUTION });
+      expect(notice).toBe(expected);
+      if (expected === undefined) expect(text).not.toMatch(/^> /m);
+    });
+
+    it('adds the count after the guidance of a page with more rows, a page ending the window, and an empty first page', async () => {
+      answer(rowsOf(3), () => narrowerCountRow(27));
+      const more = await search({ eurovoc_concept: POLLUTION, limit: 2 });
+      expect(more.structured.next_offset).toBe(2);
+      expect(more.notice).toBe(
+        `More documents match beyond this page; call again with offset=2. ${POLLUTION_LEFT_OUT}`,
+      );
+
+      answer(rowsOf(2), () => narrowerCountRow(27));
+      const windowEnd = await search({ eurovoc_concept: POLLUTION, limit: 2, offset: 9_998 });
+      expect(windowEnd.notice).toMatch(/^This page ends at row 10,000/);
+      expect(windowEnd.notice?.endsWith(` ${POLLUTION_LEFT_OUT}`)).toBe(true);
+
+      answer([], () => narrowerCountRow(27));
+      const empty = await search({ eurovoc_concept: POLLUTION });
+      expect(empty.notice).toMatch(/^No documents matched/);
+      expect(empty.notice).toContain(
+        `Broaden the search by trying a different eurovoc_concept. ${POLLUTION_LEFT_OUT}`,
+      );
+    });
+
+    it('keeps the case-law guidance as written, the count after it, since EFTA Court judgments sit under narrower concepts too', async () => {
+      answer([], () => narrowerCountRow(27));
+      const { notice } = await search({ eurovoc_concept: POLLUTION, document_type: 'JUDG' });
+      expect(notice).toMatch(
+        /CELLAR indexes no judgment, order.*each naming the case number eurlex_get_cases takes\. This search/,
+      );
+      expect(notice?.endsWith(POLLUTION_LEFT_OUT)).toBe(true);
+    });
+
+    it('offers no widening of an Advocate General opinion search, which no concept can match', async () => {
+      answer([], () => narrowerCountRow(27));
+      const { notice } = await search({ eurovoc_concept: POLLUTION, document_type: 'OPIN_AG' });
+      expect(notice).toMatch(/each naming the case number eurlex_get_cases takes\.$/);
+    });
+
+    it('stays silent on a page past the end', async () => {
+      answer([], () => narrowerCountRow(27));
+      const { notice } = await search({ eurovoc_concept: POLLUTION, offset: 40 });
+      expect(notice).toBeUndefined();
+    });
+
+    it('sends no count without a concept, or with include_narrower', async () => {
+      answer(rowsOf(1), () => narrowerCountRow(27));
+      expect((await search({ keyword: 'pollution' })).notice).toBeUndefined();
+      expect((await search({ keyword: 'pollution', eurovoc_concept: '' })).notice).toBeUndefined();
+      expect(
+        (await search({ eurovoc_concept: POLLUTION, include_narrower: true })).notice,
+      ).toBeUndefined();
+      expect(countQueries()).toEqual([]);
+    });
+
+    describe('a count CELLAR does not answer', () => {
+      const outage = () => {
+        throw serviceUnavailable('CELLAR SPARQL HTTP 503', { status: 503 });
+      };
+
+      it.each([
+        ['fails', outage],
+        ['answers with no row', () => []],
+        ['answers with no number', () => [{ narrowerCount: { type: 'literal', value: '' } }]],
+        ['never answers', () => new Promise(() => {})],
+      ])(
+        'that %s changes nothing in the answer but the notice, which claims no count',
+        async (_label, count) => {
+          answer(rowsOf(3), () => narrowerCountRow(0));
+          const answered = await search({ eurovoc_concept: POLLUTION, limit: 2 });
+          answer(rowsOf(3), count);
+          const unanswered = await search({ eurovoc_concept: POLLUTION, limit: 2 });
+
+          expect(unanswered.structured).toEqual(answered.structured);
+          expect(unanswered.notice).toBe(`${answered.notice} ${UNCHECKED}`);
+          expect(unanswered.text).toContain(UNCHECKED);
+        },
+      );
+
+      it('is aborted once the answer is ready', async () => {
+        let signal: AbortSignal | undefined;
+        answer(rowsOf(1), (s) => {
+          signal = s;
+          expect(s.aborted).toBe(false);
+          return new Promise(() => {});
+        });
+        await search({ eurovoc_concept: POLLUTION });
+        expect(signal?.aborted).toBe(true);
+      });
+
+      it('is aborted when the search fails, whose own error the call reports', async () => {
+        let signal: AbortSignal | undefined;
+        mockQuery.mockImplementation(async (q: string, ctx: { signal: AbortSignal }) => {
+          if (isNarrowerCount(q)) {
+            signal = ctx.signal;
+            return new Promise(() => {});
+          }
+          throw serviceUnavailable('page timed out', { reason: 'sparql_timeout', retryable: true });
+        });
+
+        const result = await runToolContract(eurlex_search_documents, {
+          eurovoc_concept: POLLUTION,
+        });
+
+        expect(result.isError).toBe(true);
+        expect(contentText(result)).toContain('page timed out');
+        expect(signal?.aborted).toBe(true);
+      });
+    });
+
+    it('propagates the caller’s cancellation, never an answer without the count', async () => {
+      const controller = new AbortController();
+      mockQuery.mockImplementation(
+        (_q: string, ctx: { signal: AbortSignal }) =>
+          new Promise((_resolve, reject) => {
+            ctx.signal.addEventListener('abort', () => reject(ctx.signal.reason));
+          }),
+      );
+      const pending = eurlex_search_documents.handler(
+        eurlex_search_documents.input.parse({ eurovoc_concept: POLLUTION }),
+        createMockContext({ errors: eurlex_search_documents.errors, signal: controller.signal }),
+      );
+      controller.abort();
+      await expect(pending).rejects.toBe(controller.signal.reason);
+    });
+
+    it.each([
+      ['no date bound', {}],
+      ['a date window', { date_from: '2010-01-01', date_to: '2020-12-31' }],
+    ])(
+      'matches the concept and everything below it in the page subquery alone, grouped by CELEX, with %s',
+      async (_label, dates) => {
+        answer(rowsOf(2), () => narrowerCountRow(27));
+
+        const { structured, text } = await search({
+          eurovoc_concept: POLLUTION,
+          include_narrower: true,
+          keyword: 'emission',
+          document_type: 'REG',
+          author_institution: 'Council',
+          in_force: true,
+          offset: 20,
+          ...dates,
+        });
+
+        expect(structured.query_echo).toMatchObject({
+          eurovoc_concept: POLLUTION,
+          include_narrower: true,
+        });
+        expect(text).toContain('include_narrower=true');
+        const [page = ''] = searchQueries();
+        expect(page.split(PATH)).toHaveLength(2);
+        expect(page).toContain('?work cdm:work_is_about_concept_eurovoc ?aboutConcept .');
+        // The page is cut inside the subquery that groups the matches, one row per CELEX.
+        const subquery = /\{\n {4}SELECT \?celexNumber[\s\S]*?LIMIT \d+ OFFSET \d+\n {2}\}/.exec(
+          page,
+        )?.[0];
+        expect(subquery).toContain(PATH);
+        expect(subquery).toMatch(
+          /\} GROUP BY \?celexNumber ORDER BY DESC\(\?pageDate\) \?celexNumber LIMIT 21 OFFSET 20\n {2}\}$/,
+        );
+        for (const filter of ['?agentLabel', '?kwTitle', '?inForce = true', '?selectedType']) {
+          expect(subquery, filter).toContain(filter);
+        }
+      },
+    );
+
+    it.each([
+      [{ include_narrower: true }],
+      [{ include_narrower: true, keyword: 'emission' }],
+      [{ include_narrower: true, eurovoc_concept: '', document_type: 'REG' }],
+    ])('rejects include_narrower without eurovoc_concept, naming it: %j', async (input) => {
+      const result = await runToolContract(eurlex_search_documents, input);
+
+      expect(result.isError).toBe(true);
+      const { error } = result.structuredContent as {
+        error: { code: number; data: { reason: string; recovery: { hint: string } } };
+      };
+      expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(error.data.reason).toBe('narrower_without_concept');
+      expect(error.data.recovery.hint).toMatch(/^Set eurovoc_concept to/);
+      expect(contentText(result)).toContain(error.data.recovery.hint);
+      expect(mockQuery).not.toHaveBeenCalled();
+    });
+
+    it('offers a timed-out or too-deep include_narrower search the exact or a narrower concept', async () => {
+      const NARROWER_HINT =
+        'Setting include_narrower to false, or eurovoc_concept to a narrower concept, also narrows it.';
+      const hintOf = (result: { structuredContent?: unknown }) =>
+        (result.structuredContent as { error: { data: { recovery: { hint: string } } } }).error.data
+          .recovery.hint;
+      mockQuery.mockRejectedValue(
+        serviceUnavailable('timed out', { reason: 'sparql_timeout', retryable: true }),
+      );
+
+      const timedOut = await runToolContract(eurlex_search_documents, {
+        eurovoc_concept: POLLUTION,
+        include_narrower: true,
+        document_type: 'REG',
+      });
+      expect(
+        hintOf(timedOut).endsWith(` Setting author_institution also narrows it. ${NARROWER_HINT}`),
+      ).toBe(true);
+
+      const tooDeep = await runToolContract(eurlex_search_documents, {
+        eurovoc_concept: POLLUTION,
+        include_narrower: true,
+        document_type: 'REG',
+        author_institution: 'Council',
+        offset: 10_000,
+      });
+      expect(hintOf(tooDeep).endsWith(`from offset 0. ${NARROWER_HINT}`)).toBe(true);
+    });
+
+    it('says in the descriptions that the filter matches the exact concept and what widens it', () => {
+      const { eurovoc_concept, include_narrower } = eurlex_search_documents.input.shape;
+      expect(eurovoc_concept.description).toContain('that exact concept');
+      expect(eurovoc_concept.description).toContain('include_narrower');
+      expect(include_narrower.description).toContain('Requires eurovoc_concept');
+      expect(eurlex_search_documents.enrichment?.notice?.description).toContain(
+        'narrower concepts (not works)',
+      );
+    });
+  });
+
   // --- #112: an empty first page is an empty page, not an error ---
 
   describe('empty first page (#112)', () => {
@@ -2615,7 +3063,7 @@ describe('eurlex_search_documents', () => {
       const notice = structured.notice as string;
       // It names the one filter the call set (#186).
       expect(notice).toBe(
-        'No documents matched the search criteria (keyword=zzqxunmatchablephrase, include_consolidated=false, include_corrigenda=false). Broaden the search by trying a shorter keyword. An unaccented keyword misses names spelled with accents: retry with the accented spelling if there is one (Société, not Societe).',
+        'No documents matched the search criteria (keyword=zzqxunmatchablephrase, include_consolidated=false, include_corrigenda=false, include_narrower=false). Broaden the search by trying a shorter keyword. An unaccented keyword misses names spelled with accents: retry with the accented spelling if there is one (Société, not Societe).',
       );
 
       const text = contentText(result);
@@ -2672,7 +3120,7 @@ describe('eurlex_search_documents', () => {
 
       const notice = (result.structuredContent as { notice: string }).notice;
       expect(notice).toBe(
-        'No documents matched the search criteria (document_type=REG, include_consolidated=false, include_corrigenda=false, author_institution=Supremo Tribunal de Justiça). Broaden the search by removing document_type or author_institution.',
+        'No documents matched the search criteria (document_type=REG, include_consolidated=false, include_corrigenda=false, include_narrower=false, author_institution=Supremo Tribunal de Justiça). Broaden the search by removing document_type or author_institution.',
       );
       expect(readCommonMark(contentText(result))).toContain(
         `⟨blockquote_open⟩\n\n${notice}\n\n⟨blockquote_close⟩`,
@@ -2680,7 +3128,7 @@ describe('eurlex_search_documents', () => {
     });
 
     it('lists every broadening step a call set in one sentence', async () => {
-      mockQuery.mockResolvedValue([]);
+      mockQuery.mockImplementation(answerNothing);
 
       const result = await runToolContract(eurlex_search_documents, {
         keyword: 'zzqx',
@@ -2715,7 +3163,7 @@ describe('eurlex_search_documents', () => {
 
         const notice = (result.structuredContent as { notice: string }).notice;
         expect(notice).toBe(
-          `No documents matched the search criteria (include_consolidated=false, include_corrigenda=false, ${echoed}). Broaden the search by ${step}.`,
+          `No documents matched the search criteria (include_consolidated=false, include_corrigenda=false, include_narrower=false, ${echoed}). Broaden the search by ${step}.`,
         );
         // Removing the one filter leaves a call the no_filters gate rejects.
         expect(notice).not.toContain('removing');
@@ -2831,7 +3279,7 @@ describe('eurlex_search_documents', () => {
       it.each(['JUDG', 'OPIN_AG'])(
         'points an empty first page of %s under a concept to eurlex_get_cases subject on both surfaces',
         async (documentType) => {
-          mockQuery.mockResolvedValue([]);
+          mockQuery.mockImplementation(answerNothing);
 
           const result = await runToolContract(eurlex_search_documents, {
             eurovoc_concept: CONCEPT,
@@ -2850,7 +3298,7 @@ describe('eurlex_search_documents', () => {
           });
           const notice = structured.notice as string;
           expect(notice).toBe(
-            `No documents matched the search criteria (document_type=${documentType}, include_consolidated=false, include_corrigenda=false, eurovoc_concept=${CONCEPT}). ${CASE_LAW_GUIDANCE}`,
+            `No documents matched the search criteria (document_type=${documentType}, include_consolidated=false, include_corrigenda=false, include_narrower=false, eurovoc_concept=${CONCEPT}). ${CASE_LAW_GUIDANCE}`,
           );
           expect(notice).not.toContain('Broaden the search');
 
@@ -2861,7 +3309,7 @@ describe('eurlex_search_documents', () => {
               'EU Documents (0 results, offset 0)',
               '⟨heading_close⟩',
               '⟨strong⟩Has more:⟨/strong⟩ false',
-              `⟨em⟩Filters: document_type="${documentType}", include_consolidated=false, include_corrigenda=false, eurovoc_concept="${CONCEPT}"⟨/em⟩`,
+              `⟨em⟩Filters: document_type="${documentType}", include_consolidated=false, include_corrigenda=false, include_narrower=false, eurovoc_concept="${CONCEPT}"⟨/em⟩`,
               '⟨blockquote_open⟩',
               notice,
               '⟨blockquote_close⟩',
@@ -2878,7 +3326,7 @@ describe('eurlex_search_documents', () => {
                 makeDocBinding('E2008J0006', { types: `${RESOURCE_TYPE_BASE}JUDG` }),
                 makeDocBinding('E2008J0002', { types: `${RESOURCE_TYPE_BASE}JUDG` }),
               ]
-            : [],
+            : answerNothing(q),
         );
 
         const result = await runToolContract(eurlex_search_documents, {
@@ -2939,7 +3387,7 @@ describe('eurlex_search_documents', () => {
           'trying a different eurovoc_concept',
         ],
       ])('keeps the generic broadening notice for %s', async (_label, args, steps) => {
-        mockQuery.mockResolvedValue([]);
+        mockQuery.mockImplementation(answerNothing);
 
         const result = await runToolContract(eurlex_search_documents, args);
 
@@ -3796,6 +4244,7 @@ SELECT
         keyword: '*data* [x](y) <b>z</b> \\ "q"',
         include_consolidated: false,
         include_corrigenda: false,
+        include_narrower: false,
         author_institution: '_European_ Parliament',
       };
 
@@ -3805,7 +4254,7 @@ SELECT
           'EU Documents (1 results, offset 0)',
           '⟨heading_close⟩',
           '⟨strong⟩Has more:⟨/strong⟩ false',
-          `⟨em⟩Filters: keyword=${JSON.stringify(query_echo.keyword)}, include_consolidated=false, include_corrigenda=false, author_institution="_European_ Parliament"⟨/em⟩`,
+          `⟨em⟩Filters: keyword=${JSON.stringify(query_echo.keyword)}, include_consolidated=false, include_corrigenda=false, include_narrower=false, author_institution="_European_ Parliament"⟨/em⟩`,
           '⟨heading_open⟩',
           `${doc.celex_number} — ${doc.title}`,
           '⟨heading_close⟩',
@@ -3832,7 +4281,7 @@ SELECT
             title,
           },
         ],
-        { include_consolidated: false, include_corrigenda: false },
+        { include_consolidated: false, include_corrigenda: false, include_narrower: false },
       );
 
       expect(readCommonMark(text)).toContain(
@@ -3855,7 +4304,7 @@ SELECT
           'EU Documents (0 results, offset 0)',
           '⟨heading_close⟩',
           '⟨strong⟩Has more:⟨/strong⟩ false',
-          `⟨em⟩Filters: include_consolidated=false, include_corrigenda=false, author_institution=${JSON.stringify(author)}⟨/em⟩`,
+          `⟨em⟩Filters: include_consolidated=false, include_corrigenda=false, include_narrower=false, author_institution=${JSON.stringify(author)}⟨/em⟩`,
           '⟨blockquote_open⟩',
           notice,
           '⟨blockquote_close⟩',
@@ -4553,7 +5002,7 @@ describe('eurlex_search_documents author_institution echo (#223)', () => {
       };
       expect(structured.query_echo).not.toHaveProperty('author_institution');
       expect(structured.notice).toBe(
-        'No documents matched the search criteria (include_consolidated=false, include_corrigenda=false, date_from=2026-11-01). Broaden the search by expanding the date range.',
+        'No documents matched the search criteria (include_consolidated=false, include_corrigenda=false, include_narrower=false, date_from=2026-11-01). Broaden the search by expanding the date range.',
       );
       const text = contentText(result);
       expect(text).toContain(`> ${structured.notice}`);
@@ -4577,7 +5026,7 @@ describe('eurlex_search_documents author_institution echo (#223)', () => {
     };
     expect(structured.query_echo.author_institution).toBe('Council');
     expect(structured.notice).toBe(
-      'No documents matched the search criteria (include_consolidated=false, include_corrigenda=false, date_from=2026-11-01, author_institution=Council). Broaden the search by expanding the date range or removing author_institution. An unaccented author_institution misses names spelled with accents: retry with the accented spelling if there is one (Société, not Societe).',
+      'No documents matched the search criteria (include_consolidated=false, include_corrigenda=false, include_narrower=false, date_from=2026-11-01, author_institution=Council). Broaden the search by expanding the date range or removing author_institution. An unaccented author_institution misses names spelled with accents: retry with the accented spelling if there is one (Société, not Societe).',
     );
     expect(readCommonMark(contentText(padded))).toContain('author_institution="Council"');
     expect(padded.structuredContent).toStrictEqual(plain.structuredContent);

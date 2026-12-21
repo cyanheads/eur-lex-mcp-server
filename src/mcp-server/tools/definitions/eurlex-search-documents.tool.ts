@@ -34,6 +34,15 @@ import {
 } from '@/services/cellar-sparql/cellar-sparql-service.js';
 import { isSafeSparqlIri, isValidCalendarDate } from '@/services/cellar-sparql/eli-resolution.js';
 import {
+  eurovocConceptClause,
+  startNarrowerCount,
+} from '@/services/cellar-sparql/eurovoc-hierarchy.js';
+import {
+  IN_FORCE_PATTERNS,
+  IN_FORCE_VARIABLES,
+  readInForce,
+} from '@/services/cellar-sparql/in-force.js';
+import {
   type CelexSector,
   isUnaccentedText,
   keywordMatchPattern,
@@ -278,13 +287,14 @@ const TYPE_COLUMN = 'OPTIONAL { ?work cdm:work_has_resource-type ?type . }';
 
 /**
  * What a row reads from the work its CELEX resolves to, in the page's resolution
- * follow-up (#204): its resource types and English titles. Titles live on
- * expressions, not works: ?expr cdm:expression_belongs_to_work ?work (inverse of
+ * follow-up (#204): its resource types, English titles, and in-force flag. Titles live
+ * on expressions, not works: ?expr cdm:expression_belongs_to_work ?work (inverse of
  * cdm:work_has_expression), in English, carrying cdm:expression_title.
  */
 const SEARCH_WORK_COLUMNS: PerWorkColumns = {
-  variables: ['?type', '?title'],
+  variables: ['?type', '?title', ...IN_FORCE_VARIABLES],
   patterns: [
+    ...IN_FORCE_PATTERNS,
     TYPE_COLUMN,
     `OPTIONAL {
     ?expr cdm:expression_belongs_to_work ?work .
@@ -319,10 +329,27 @@ const CASE_LAW_EUROVOC_GUIDANCE =
  */
 const NARROWING_FILTERS = ['document_type', 'eurovoc_concept', 'author_institution'] as const;
 
+/** The narrowing step only an include_narrower search has, offered after the filters it left unset. */
+const NARROWER_CONCEPT_HINT =
+  'Setting include_narrower to false, or eurovoc_concept to a narrower concept, also narrows it.';
+
+/**
+ * What a search on one exact concept says of the concepts below it (#258): how many it
+ * left out, nothing when there are none, and that they went unchecked when `count` is
+ * undefined.
+ */
+function narrowerConceptsNotice(count: number | undefined): string | undefined {
+  if (count === undefined) {
+    return 'This search matched the exact EuroVoc concept alone, and CELLAR did not say in time whether it has narrower concepts; set include_narrower to true to match any it has.';
+  }
+  if (count === 0) return;
+  return `This search matched the exact EuroVoc concept alone, leaving out ${count} narrower ${count === 1 ? 'concept' : 'concepts'}; set include_narrower to true to match ${count === 1 ? 'it' : 'them'} too.`;
+}
+
 export const eurlex_search_documents = tool('eurlex_search_documents', {
   title: 'Search EU Documents',
   description:
-    'Search EU legislation, treaties, international agreements, preparatory acts, and Commission communications, reports, and staff working documents across the CELLAR corpus by document type, date range, EuroVoc subject, author institution, and in-force status. Keyword matches English titles and CELEX strings only — there is no full-text body search. Corrigenda are excluded by default so primary acts fill the page (set include_corrigenda to include them). Returns a page of CELEX numbers, work URIs, type labels, dates, and titles, newest first, each flagged with is_consolidated and is_corrigendum. At least one filter is required.',
+    'Search EU legislation, treaties, international agreements, preparatory acts, and Commission communications, reports, and staff working documents across the CELLAR corpus by document type, date range, EuroVoc subject, author institution, and in-force status. Keyword matches English titles and CELEX strings only — there is no full-text body search. Corrigenda are excluded by default so primary acts fill the page (set include_corrigenda to include them). Returns a page of CELEX numbers, work URIs, type labels, dates, and titles, newest first, each flagged with is_consolidated and is_corrigendum, and with in_force where CELLAR records it. At least one filter is required.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     keyword: z
@@ -408,7 +435,13 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
       ])
       .optional()
       .describe(
-        'EuroVoc concept URI to filter by subject (e.g. http://eurovoc.europa.eu/2828), obtained from eurlex_browse_subjects. Only EuroVoc concept URIs are accepted; https://eurovoc.europa.eu/… and an upper-case host are read as the http://eurovoc.europa.eu/… form CELLAR stores. CELLAR indexes no judgment, order, or Advocate General opinion of the Court of Justice or General Court by EuroVoc concept; only EFTA Court judgments carry one. Search case law by subject with eurlex_get_cases subject. Omit for no subject filter.',
+        'EuroVoc concept URI to filter by subject (e.g. http://eurovoc.europa.eu/2828), obtained from eurlex_browse_subjects. Matches the works indexed under that exact concept; set include_narrower to match its narrower concepts too. Only EuroVoc concept URIs are accepted; https://eurovoc.europa.eu/… and an upper-case host are read as the http://eurovoc.europa.eu/… form CELLAR stores. CELLAR indexes no judgment, order, or Advocate General opinion of the Court of Justice or General Court by EuroVoc concept; only EFTA Court judgments carry one. Search case law by subject with eurlex_get_cases subject. Omit for no subject filter.',
+      ),
+    include_narrower: z
+      .boolean()
+      .default(false)
+      .describe(
+        'When true, match the works indexed under eurovoc_concept or under any concept below it in the EuroVoc hierarchy, at any depth, each work once. Requires eurovoc_concept. Default false: the exact concept alone, and the notice says how many narrower concepts that left out.',
       ),
     author_institution: z
       .string()
@@ -471,6 +504,12 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
               .describe(
                 `Document date in ISO 8601 format (YYYY-MM-DD). Absent when CELLAR records no real document date — none, or the ${UNDATED_PLACEHOLDER} it records for an undated work; such documents sort last.`,
               ),
+            in_force: z
+              .boolean()
+              .optional()
+              .describe(
+                'Whether the act is in force, as CELLAR flags it; for a consolidated text, whether its base act is. False covers a repealed or expired act and one not yet in force: eurlex_get_document gives the reason where CELLAR records one. Absent when CELLAR records no flag, as for most works; absent does not mean false. The in_force filter reads the flag on the work itself, so it returns no consolidated text.',
+              ),
             title: z
               .string()
               .optional()
@@ -510,6 +549,11 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
           .describe(
             'Effective include_corrigenda value after the false default is applied — whether corrigenda were admitted alongside primary acts. Always present, since the default shapes which records can appear.',
           ),
+        include_narrower: z
+          .boolean()
+          .describe(
+            'Effective include_narrower value after the false default is applied — whether works indexed under the narrower concepts of eurovoc_concept were matched too. Always present, since the default shapes which records can appear; has effect only when eurovoc_concept is set.',
+          ),
         date_from: z.string().optional().describe('Start date filter applied.'),
         date_to: z.string().optional().describe('End date filter applied.'),
         eurovoc_concept: z
@@ -535,7 +579,7 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
       .string()
       .optional()
       .describe(
-        'Guidance for the next call: on an empty first page, the filters that matched nothing and how to broaden them, or, for eurovoc_concept with document_type JUDG or OPIN_AG, how to search case law by subject with eurlex_get_cases instead; on a page with more rows, the offset to continue from; on a page ending at row 10,000, that no later page can be read and the closed date_from/date_to window that continues past it.',
+        'Guidance for the next call: on an empty first page, the filters that matched nothing and how to broaden them, or, for eurovoc_concept with document_type JUDG or OPIN_AG, how to search case law by subject with eurlex_get_cases instead; on a page with more rows, the offset to continue from; on a page ending at row 10,000, that no later page can be read and the closed date_from/date_to window that continues past it. For eurovoc_concept without include_narrower, it also says how many narrower concepts (not works) were left out, or that CELLAR did not say in time.',
       ),
     limit_clamp: limitClampEnrichment,
   },
@@ -561,6 +605,13 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
       when: 'No effective narrowing filter was supplied — an unfiltered search would scan the entire corpus.',
       recovery:
         'Supply at least one filter: keyword, document_type, date_from/date_to, eurovoc_concept, author_institution, or in_force.',
+    },
+    {
+      reason: 'narrower_without_concept',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'include_narrower is true and eurovoc_concept is not set, so there is no concept to widen.',
+      recovery:
+        'Set eurovoc_concept to the EuroVoc concept URI to widen (eurlex_browse_subjects finds one by keyword), or omit include_narrower.',
     },
     {
       reason: 'invalid_date_range',
@@ -617,7 +668,13 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
   ],
 
   async handler(input, ctx) {
-    const narrowingHint = unsetFiltersHint(NARROWING_FILTERS, input);
+    const narrowingHint =
+      [
+        unsetFiltersHint(NARROWING_FILTERS, input),
+        input.include_narrower ? NARROWER_CONCEPT_HINT : undefined,
+      ]
+        .filter(Boolean)
+        .join(' ') || undefined;
     if (isPastSortWindow(input.offset)) {
       throw ctx.fail(
         'offset_past_window',
@@ -704,8 +761,15 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
       ? canonicalEurovocConceptUri(input.eurovoc_concept)
       : undefined;
     const eurovocClause = eurovocConcept
-      ? `?work cdm:work_is_about_concept_eurovoc <${eurovocConcept}> .`
+      ? eurovocConceptClause(eurovocConcept, input.include_narrower)
       : '';
+    // Checked ahead of the no_filters gate, which would name every filter but the one missing.
+    if (input.include_narrower && !eurovocConcept) {
+      throw ctx.fail(
+        'narrower_without_concept',
+        'include_narrower widens eurovoc_concept to its narrower concepts, and this call sets no eurovoc_concept.',
+      );
+    }
 
     /**
      * Author institution filter — a REQUIRED graph pattern (not OPTIONAL) so the
@@ -867,12 +931,14 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
      * match is sent once, which leaves the room under CELLAR's 8,192-byte request
      * limit to the keyword and the other filters.
      *
-     * A date-less search keeps the flat form: finding a broad browse's page keys
+     * An include_narrower search pages first too, dated or not: the 142,000 works under
+     * a broad concept and its narrower ones took 14 s flat and 2 to 5 s paged first.
+     * Any other date-less search keeps the flat form: finding a broad browse's page keys
      * costs about as much as the whole query, and a keyword-only search ran faster
      * flat than paged first.
      */
     const searchSparql = (keywordClause: string) =>
-      dateFrom || dateTo
+      dateFrom || dateTo || input.include_narrower
         ? `
 ${projection('?pageDate')} WHERE {
   {
@@ -906,6 +972,16 @@ ${projection('?date')} WHERE {
 } GROUP BY ?celexNumber ORDER BY DESC(?docDate) ?celexNumber ${paging}`;
 
     /**
+     * How many concepts an exact-concept search leaves out, counted beside it. The answer
+     * never waits for the count: whatever has not arrived when the notice is written is
+     * aborted there, or when the search fails.
+     */
+    using narrowerCount =
+      eurovocConcept && !input.include_narrower
+        ? startNarrowerCount(svc, eurovocConcept, ctx)
+        : undefined;
+
+    /**
      * The keyword's CELLAR lookups run only once the input has passed validation. Its
      * title arm drops the unaccented spellings when they would take this search past
      * CELLAR's request limit (#240).
@@ -921,6 +997,7 @@ ${projection('?date')} WHERE {
       // a boolean) — a defaulted false still describes the search semantics (#57).
       include_consolidated: input.include_consolidated,
       include_corrigenda: input.include_corrigenda,
+      include_narrower: input.include_narrower,
       ...(input.date_from ? { date_from: input.date_from } : {}),
       ...(input.date_to ? { date_to: input.date_to } : {}),
       ...(eurovocConcept ? { eurovoc_concept: eurovocConcept } : {}),
@@ -949,6 +1026,7 @@ ${projection('?date')} WHERE {
      * the end stays silent — the caller already has rows. Each echoed value is
      * bounded; query_echo keeps it whole.
      */
+    let emptyPageNotice: string | undefined;
     if (bindings.length === 0 && input.offset === 0) {
       const filterSummary = Object.entries(queryEcho)
         .map(([k, v]) => `${k}=${echoValue(String(v))}`)
@@ -990,9 +1068,7 @@ ${projection('?date')} WHERE {
         unaccented.length > 0
           ? ` An unaccented ${OR_LIST.format(unaccented)} misses names spelled with accents: retry with the accented spelling if there is one (Société, not Societe).`
           : '';
-      ctx.enrich.notice(
-        `No documents matched the search criteria (${filterSummary}). ${guidance}${accents}`,
-      );
+      emptyPageNotice = `No documents matched the search criteria (${filterSummary}). ${guidance}${accents}`;
     }
 
     const { hasMore, atWindowEnd } = readWindowedPage(bindings.length, input.offset, pageLimit);
@@ -1031,6 +1107,7 @@ ${projection('?date')} WHERE {
         is_corrigendum: boolean;
         resource_type?: string;
         date?: string;
+        in_force?: boolean;
         title?: string;
       } = {
         work_uri:
@@ -1048,22 +1125,37 @@ ${projection('?date')} WHERE {
       if (resourceType) doc.resource_type = resourceType;
       const date = cellarDate(CellarSparqlService.bindingValue(b, 'docDate'));
       if (date) doc.date = date;
+      const inForce = resolved && readInForce(resolved.workRows);
+      if (inForce !== undefined) doc.in_force = inForce;
       if (title) doc.title = title;
       return doc;
     });
 
+    /**
+     * What an exact-concept search left out (#258), after the page's own guidance: the
+     * enrichment keeps one notice. A page past the end stays silent here too. An
+     * unanswered count is said rather than dropped: silence reads as "no narrower
+     * concepts". No concept at any level holds an Advocate General opinion, so a search
+     * for them is not offered the wider match.
+     */
+    const leftOut =
+      narrowerCount &&
+      input.document_type !== 'OPIN_AG' &&
+      (documents.length > 0 || input.offset === 0)
+        ? narrowerConceptsNotice(narrowerCount.value)
+        : undefined;
+    // Rows run newest first, so the last row's date continues a search past the window;
+    // documents of that date are read again.
+    const pageGuidance = hasMore
+      ? `More documents match beyond this page; call again with offset=${input.offset + pageLimit}.`
+      : atWindowEnd
+        ? `This page ends at row 10,000, the last row CELLAR sorts for one search, so no later page can be read and more documents may match. ${windowEndRoute('documents', documents.at(-1)?.date, dateFrom)}`
+        : emptyPageNotice;
+    const notice = [pageGuidance, leftOut].filter(Boolean).join(' ');
     if (hasMore) {
-      ctx.enrich.truncated({
-        shown: documents.length,
-        cap: pageLimit,
-        guidance: `More documents match beyond this page; call again with offset=${input.offset + pageLimit}.`,
-      });
-    } else if (atWindowEnd) {
-      // Rows run newest first, so the last row's date continues the search past the
-      // window; documents of that date are read again.
-      ctx.enrich.notice(
-        `This page ends at row 10,000, the last row CELLAR sorts for one search, so no later page can be read and more documents may match. ${windowEndRoute('documents', documents.at(-1)?.date, dateFrom)}`,
-      );
+      ctx.enrich.truncated({ shown: documents.length, cap: pageLimit, guidance: notice });
+    } else if (notice) {
+      ctx.enrich.notice(notice);
     }
 
     return {
@@ -1093,6 +1185,7 @@ ${projection('?date')} WHERE {
         `### ${escapeMarkdownHeading(doc.celex_number)}${doc.title ? ` — ${escapeMarkdownHeading(doc.title)}` : ''}`,
       );
       if (doc.date) lines.push(`**Date:** ${escapeMarkdownInline(doc.date)}`);
+      if (doc.in_force !== undefined) lines.push(`**In Force:** ${doc.in_force}`);
       if (doc.resource_type) lines.push(`**Type:** ${escapeMarkdownInline(doc.resource_type)}`);
       lines.push(`**Consolidated:** ${doc.is_consolidated}`);
       lines.push(`**Corrigendum:** ${doc.is_corrigendum}`);

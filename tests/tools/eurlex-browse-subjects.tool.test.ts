@@ -62,6 +62,13 @@ function sentQuery(): string {
   return mockQuery.mock.calls[0]?.[0] as string;
 }
 
+/** True for the read of where a page's concepts stand in the hierarchy (#258), sent after its rows. */
+const isPositionsQuery = (sparql: string) => sparql.includes('?narrower skos:broader ?concept');
+
+/** The thesaurus searches sent, without the hierarchy reads that follow them. */
+const thesaurusQueries = () =>
+  mockQuery.mock.calls.map(([q]) => q as string).filter((q) => !isPositionsQuery(q));
+
 /** Every text block of a tool result's content[], joined. */
 function contentText(result: { content: unknown[] }): string {
   return result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
@@ -1214,7 +1221,7 @@ describe('eurlex_browse_subjects input aliases (#194)', () => {
     });
     expect(viaQuery.structuredContent).toStrictEqual(viaKeyword.structuredContent);
     expect(viaQuery.content).toStrictEqual(viaKeyword.content);
-    expect(mockQuery).toHaveBeenCalledTimes(2);
+    expect(thesaurusQueries()).toHaveLength(2);
     expect(mockQuery.mock.calls.map(([q]) => q as string)).toStrictEqual(keywordQueries);
     expect(keywordQueries[0]).toContain('"data protection"');
   });
@@ -1325,7 +1332,7 @@ describe('eurlex_browse_subjects bif:contains fallback (#218)', () => {
     });
 
     expect(result.isError).toBeFalsy();
-    expect(mockQuery).toHaveBeenCalledTimes(1);
+    expect(thesaurusQueries()).toHaveLength(1);
     expect(isBifQuery(sentQuery())).toBe(false);
   });
 
@@ -1353,8 +1360,8 @@ describe('eurlex_browse_subjects bif:contains fallback (#218)', () => {
       limit: 3,
     });
 
-    expect(mockQuery).toHaveBeenCalledTimes(2);
-    const [substringSparql, bifSparql] = mockQuery.mock.calls.map(([q]) => q as string);
+    expect(thesaurusQueries()).toHaveLength(2);
+    const [substringSparql, bifSparql] = thesaurusQueries();
     expect(isBifQuery(substringSparql ?? '')).toBe(false);
     expect(isBifQuery(bifSparql ?? '')).toBe(true);
     expect(bifSparql).toContain('VALUES ?labelProp { skos:prefLabel skos:altLabel }');
@@ -1485,6 +1492,7 @@ describe('eurlex_browse_subjects bif:contains fallback (#218)', () => {
           }),
         );
       }
+      if (isPositionsQuery(sparql)) return [];
       throw serviceUnavailable('CELLAR SPARQL request exceeded the 55000 ms client timeout', {
         reason: 'sparql_timeout',
         retryable: true,
@@ -1784,6 +1792,157 @@ describe('eurlex_browse_subjects bif:contains fallback (#218)', () => {
 });
 
 // --- #223: a blank keyword is refused at parse; a padded one is the same search ---
+
+describe('eurlex_browse_subjects hierarchy fields (#258)', () => {
+  const EV = 'http://eurovoc.europa.eu/';
+  const literal = (value: string) => ({ type: 'literal', value });
+  const iri = (id: string) => ({ type: 'uri', value: `${EV}${id}` });
+  /** One row per broader concept, as CELLAR groups them. */
+  const positionRow = (id: string, narrower: number, broader?: string, label?: string) => ({
+    concept: iri(id),
+    narrowerCount: literal(String(narrower)),
+    ...(broader ? { broader: iri(broader) } : {}),
+    ...(label ? { broaderLabel: literal(label) } : {}),
+  });
+
+  /** Read live on 2026-12-21: pollution heads its tree, the United States has nine parents. */
+  const ROWS = [
+    makeConceptBinding({ uri: `${EV}888`, label: 'United States', broaderLabel: 'OAS countries' }),
+    makeConceptBinding({ uri: `${EV}2524`, label: 'pollution' }),
+    makeConceptBinding({ uri: `${EV}451912`, label: 'Bonaire', broaderLabel: 'shared label' }),
+    makeConceptBinding({ uri: `${EV}9001`, label: 'parent unlabelled in this language' }),
+  ];
+  const POSITIONS = [
+    positionRow('888', 0, '1615', 'North America'),
+    positionRow('888', 0, '2119', 'OAS countries'),
+    positionRow('888', 0, '7207', 'NAFTA countries'),
+    positionRow('2524', 22),
+    positionRow('451912', 3, '2287', 'shared label'),
+    positionRow('451912', 3, '2042', 'shared label'),
+    positionRow('9001', 1, '9000'),
+  ];
+  const UNREAD =
+    'CELLAR did not answer the lookup of where these concepts stand in the EuroVoc hierarchy, so broader_uri and narrower_count are left out.';
+  const timeout = () =>
+    serviceUnavailable('timed out', { reason: 'sparql_timeout', retryable: true });
+
+  /** CELLAR answering each query kind; a thrown or rejected answer fails that query alone. */
+  function answer(kinds: {
+    bif?: () => unknown;
+    positions: () => unknown;
+    substring: () => unknown;
+  }): void {
+    mockQuery.mockImplementation(async (q: string) =>
+      isPositionsQuery(q)
+        ? kinds.positions()
+        : q.includes('bif:contains')
+          ? (kinds.bif ?? (() => []))()
+          : kinds.substring(),
+    );
+  }
+
+  async function browse(input: Record<string, unknown> = {}) {
+    const result = await runToolContract(eurlex_browse_subjects, { keyword: 'x-word', ...input });
+    expect(result.isError).toBeFalsy();
+    return {
+      concepts: eurlex_browse_subjects.output.parse(result.structuredContent).concepts,
+      notice: (result.structuredContent as { notice?: string }).notice,
+      text: contentText(result),
+    };
+  }
+
+  beforeEach(() => {
+    mockQuery.mockReset();
+    mockMaxResults = 100;
+  });
+
+  it('gives the URI of the parent broader_label names, and the direct narrower count, on both surfaces', async () => {
+    answer({ substring: () => ROWS, positions: () => POSITIONS });
+
+    const { concepts, notice, text } = await browse({ language: 'fr' });
+
+    expect(concepts.map((c) => [c.broader_label, c.broader_uri, c.narrower_count])).toEqual([
+      ['OAS countries', `${EV}2119`, 0],
+      [undefined, undefined, 22],
+      // Two parents share the label: the lowest URI, whatever the row order.
+      ['shared label', `${EV}2042`, 3],
+      [undefined, `${EV}9000`, 1],
+    ]);
+    expect(notice).toBeUndefined();
+    expect(text).toContain(
+      `**Broader:** OAS countries\n**Broader URI:** ${EV}2119\n**Narrower concepts:** 0`,
+    );
+    expect(text).toContain('**Narrower concepts:** 22');
+    const [positions = ''] = mockQuery.mock.calls
+      .map(([q]) => q as string)
+      .filter(isPositionsQuery)
+      .slice(-1);
+    expect(positions).toContain(
+      `VALUES ?concept { ${['888', '2524', '451912', '9001'].map((id) => `<${EV}${id}>`).join(' ')} }`,
+    );
+    expect(positions).toContain('FILTER(LANG(?broaderLabel) = "fr")');
+  });
+
+  it('carries the same fields on a text-index fallback page', async () => {
+    answer({
+      substring: () => {
+        throw timeout();
+      },
+      bif: () => ROWS,
+      positions: () => POSITIONS,
+    });
+
+    const { concepts, notice } = await browse();
+
+    expect(concepts[0]).toMatchObject({ broader_uri: `${EV}2119`, narrower_count: 0 });
+    expect(concepts[1]?.narrower_count).toBe(22);
+    expect(notice).toMatch(/^The full substring scan timed out/);
+    expect(notice).not.toContain(UNREAD);
+  });
+
+  it('serves the page without them, and says so after its guidance, when CELLAR does not answer the read', async () => {
+    answer({
+      substring: () => ROWS,
+      positions: () => {
+        throw timeout();
+      },
+    });
+
+    const { concepts, notice, text } = await browse({ limit: 3 });
+
+    expect(concepts.map((c) => [c.pref_label, c.broader_label])).toEqual([
+      ['United States', 'OAS countries'],
+      ['pollution', undefined],
+      ['Bonaire', 'shared label'],
+    ]);
+    for (const concept of concepts) {
+      expect(concept).not.toHaveProperty('broader_uri');
+      expect(concept).not.toHaveProperty('narrower_count');
+    }
+    expect(notice).toBe(
+      `More concepts match beyond this page; call again with offset=3. ${UNREAD}`,
+    );
+    expect(text).toContain(UNREAD);
+  });
+
+  it('sends no hierarchy read for an empty page', async () => {
+    answer({ substring: () => [], positions: () => POSITIONS });
+    const { notice } = await browse();
+    expect(notice).toMatch(/^No EuroVoc concepts matched/);
+    expect(mockQuery.mock.calls.some(([q]) => isPositionsQuery(q as string))).toBe(false);
+  });
+
+  it('propagates a failure of the read that is not a CELLAR outage', async () => {
+    answer({
+      substring: () => ROWS,
+      positions: () => {
+        throw new TypeError('bug');
+      },
+    });
+    const result = await runToolContract(eurlex_browse_subjects, { keyword: 'x-word' });
+    expect(result.isError).toBe(true);
+  });
+});
 
 describe('eurlex_browse_subjects blank and padded keyword (#223)', () => {
   /** Call the tool with arguments as a client sends them, keys the schema omits included. */

@@ -483,6 +483,24 @@ describe('SPARQL lexical safety of caller input', () => {
     },
   );
 
+  it('lexes the hierarchy path eurlex_search_documents builds from eurovoc_concept under include_narrower (#258)', async () => {
+    const target = targets.find((t) => t.name === 'eurlex_search_documents');
+    if (!target) throw new Error('eurlex_search_documents is not defined');
+    const build = (v: string) => ({ eurovoc_concept: v, include_narrower: true });
+    const { findings } = await runCase({ id: 'include_narrower', target, build });
+    expect(findings).toEqual([]);
+
+    const uri = `http://eurovoc.europa.eu/${MARKER}`;
+    captured.length = 0;
+    await target.handler(
+      target.schema.parse(build(uri)) as never,
+      createMockContext({ errors: target.errors } as never) as never,
+    );
+    const page = captured.find((query) => query.includes('skos:broader*')) ?? '';
+    expect(page).toContain(`skos:broader* <${uri}> .`);
+    expect(sparqlLexicalIssues(page)).toEqual([]);
+  });
+
   it.each(['eurlex_search_documents', 'eurlex_get_cases'])(
     '%s sends the head lookups of the type-letter keyword variant, the marker in each',
     async (name) => {

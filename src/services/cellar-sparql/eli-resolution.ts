@@ -32,6 +32,7 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import { LANGUAGE_TO_ISO_639_2 } from '@/services/eurlex-content/eurlex-content-service.js';
 import { ENG_LANGUAGE_URI } from './cdm-labels.js';
 import type { CellarSparqlService } from './cellar-sparql-service.js';
+import { IN_FORCE_PATTERNS, IN_FORCE_VARIABLES } from './in-force.js';
 import type { SparqlBinding } from './types.js';
 
 /** ELI namespace prefix — all European Legislation Identifiers share this root. */
@@ -374,8 +375,8 @@ export function isSafeSparqlIri(value: string): boolean {
 /**
  * ELI exact-match query: the work whose canonical ELI literal
  * (`cdm:resource_legal_eli`, an `xsd:anyURI` literal) equals `safeEli`, one row per
- * combination of its types and English titles, each with its CELEX and date.
- * `safeEli` must be pre-escaped.
+ * combination of its types and English titles, each with its CELEX, date, and in-force
+ * flag. `safeEli` must be pre-escaped.
  *
  * It has no `LIMIT`: every row counts, and the literal bounds the result to one work
  * — CELLAR holds each of its 294,684 ELI literals on one work, and no work carrying
@@ -383,7 +384,7 @@ export function isSafeSparqlIri(value: string): boolean {
  */
 export function buildEliQuery(safeEli: string): string {
   return `
-SELECT ?work ?celexNumber ?type ?date ?title WHERE {
+SELECT ?work ?celexNumber ?type ?date ?title ${IN_FORCE_VARIABLES.join(' ')} WHERE {
   ?work cdm:resource_legal_eli "${safeEli}"^^xsd:anyURI .
   ?work cdm:resource_legal_id_celex ?celexNumber .
   OPTIONAL { ?work cdm:work_has_resource-type ?type . }
@@ -393,6 +394,7 @@ SELECT ?work ?celexNumber ?type ?date ?title WHERE {
     ?expr cdm:expression_uses_language <${ENG_LANGUAGE_URI}> .
     ?expr cdm:expression_title ?title .
   }
+  ${IN_FORCE_PATTERNS.join('\n  ')}
 }`;
 }
 
@@ -406,7 +408,8 @@ SELECT ?work ?celexNumber ?type ?date ?title WHERE {
  * version) never silently falls back to the original act.
  *
  * Returns every row {@link buildEliQuery} reads (`?work ?celexNumber ?type ?date
- * ?title`), all of one work, or none when the ELI resolves to no work.
+ * ?title` and the in-force columns), all of one work, or none when the ELI resolves to
+ * no work.
  */
 export async function resolveEliToWork(
   svc: Pick<CellarSparqlService, 'query'>,

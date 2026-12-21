@@ -33,6 +33,11 @@ import {
 } from '@/services/cellar-sparql/eli-resolution.js';
 import { findHeldCelex, type HeldCelex } from '@/services/cellar-sparql/held-celex.js';
 import {
+  IN_FORCE_PATTERNS,
+  IN_FORCE_VARIABLES,
+  readInForce,
+} from '@/services/cellar-sparql/in-force.js';
+import {
   FIRST_CELEX_YEAR,
   isCelexYear,
   lastCelexYear,
@@ -486,7 +491,7 @@ const ENGLISH_TITLE_PATTERN = `OPTIONAL {
 function buildEcliQuery(literals: readonly string[]): string {
   const values = literals.map((literal) => `"${literal}"^^xsd:string`).join(' ');
   return `
-SELECT ?work ?celexNumber ?type ?date ?ecli ?canonicalAlias ?title WHERE {
+SELECT ?work ?celexNumber ?type ?date ?ecli ?canonicalAlias ?title ${IN_FORCE_VARIABLES.join(' ')} WHERE {
   VALUES ?ecli { ${values} }
   ?work cdm:case-law_ecli ?ecli .
   ?work cdm:resource_legal_id_celex ?celexNumber .
@@ -494,6 +499,7 @@ SELECT ?work ?celexNumber ?type ?date ?ecli ?canonicalAlias ?title WHERE {
   OPTIONAL { ?work cdm:work_has_resource-type ?type . }
   OPTIONAL { ?work cdm:work_date_document ?date . }
   ${ENGLISH_TITLE_PATTERN}
+  ${IN_FORCE_PATTERNS.join('\n  ')}
 } LIMIT 100`;
 }
 
@@ -517,13 +523,14 @@ function buildCelexQuery(celex: string, alternatives: readonly string[] = []): s
     : `?work cdm:resource_legal_id_celex ${literal} .
   BIND(${literal} AS ?celexNumber)`;
   return `
-SELECT ?work ?celexNumber ?type ?date ?ecli ?canonicalAlias ?title WHERE {
+SELECT ?work ?celexNumber ?type ?date ?ecli ?canonicalAlias ?title ${IN_FORCE_VARIABLES.join(' ')} WHERE {
   ${match}
   ${canonicalAliasPattern(several ? '?celexNumber' : literal)}
   OPTIONAL { ?work cdm:work_has_resource-type ?type . }
   OPTIONAL { ?work cdm:work_date_document ?date . }
   OPTIONAL { ?work cdm:case-law_ecli ?ecli . }
   ${ENGLISH_TITLE_PATTERN}
+  ${IN_FORCE_PATTERNS.join('\n  ')}
 } LIMIT 100`;
 }
 
@@ -566,7 +573,7 @@ const CELEX_LOOKUP_ALTERNATIVE =
 export const eurlex_lookup_celex = tool('eurlex_lookup_celex', {
   title: 'Resolve EU Legal Citation',
   description:
-    'Resolve an EU legal citation — a CELEX number, ELI URI, ECLI, an OJ citation naming its act type and year (e.g. "Regulation (EU) 2016/679", "Directive 95/46/EC"), an Official Journal reference naming its issue, date, and first page (e.g. "OJ L 119, 4.5.2016, p. 1"), a Commission document number (e.g. "COM(2021) 206 final", also SEC, SWD, JOIN), an interinstitutional procedure reference (e.g. "2021/0106(COD)", resolved to the act that initiated it), or a treaty-article citation naming one article of the TFEU, the TEU, or the Charter of Fundamental Rights (e.g. "Article 102 TFEU", "Article 47 of the Charter", resolved to that article in the current consolidated version) — to its canonical CELLAR work, confirming it exists before you fetch or traverse it. Returns the work URI, confirmed CELEX number, document type, date, English title, and the ECLI of a case that carries one. A CELEX that CELLAR holds under several works resolves to the one the EUR-Lex content resolver serves. An ECLI shared by several records (a judgment and its abstract or extract, or a joined AG opinion) resolves to the primary record with the lowest CELEX. An OJ reference whose first page starts several acts, a document number CELLAR holds in several parts, and a procedure with several initiating acts return found false, the notice naming each CELEX; a procedure with no initiating act returns found false, the notice naming the CELEX of each act it produced.',
+    'Resolve an EU legal citation — a CELEX number, ELI URI, ECLI, an OJ citation naming its act type and year (e.g. "Regulation (EU) 2016/679", "Directive 95/46/EC"), an Official Journal reference naming its issue, date, and first page (e.g. "OJ L 119, 4.5.2016, p. 1"), a Commission document number (e.g. "COM(2021) 206 final", also SEC, SWD, JOIN), an interinstitutional procedure reference (e.g. "2021/0106(COD)", resolved to the act that initiated it), or a treaty-article citation naming one article of the TFEU, the TEU, or the Charter of Fundamental Rights (e.g. "Article 102 TFEU", "Article 47 of the Charter", resolved to that article in the current consolidated version) — to its canonical CELLAR work, confirming it exists before you fetch or traverse it. Returns the work URI, confirmed CELEX number, document type, date, English title, whether the act is in force where CELLAR flags it, and the ECLI of a case that carries one. A CELEX that CELLAR holds under several works resolves to the one the EUR-Lex content resolver serves. An ECLI shared by several records (a judgment and its abstract or extract, or a joined AG opinion) resolves to the primary record with the lowest CELEX. An OJ reference whose first page starts several acts, a document number CELLAR holds in several parts, and a procedure with several initiating acts return found false, the notice naming each CELEX; a procedure with no initiating act returns found false, the notice naming the CELEX of each act it produced.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     identifier: nonBlankText(
@@ -622,6 +629,12 @@ export const eurlex_lookup_celex = tool('eurlex_lookup_celex', {
       .optional()
       .describe(
         `Document date in ISO 8601 format (YYYY-MM-DD). Absent when CELLAR records no real document date — none, or the ${UNDATED_PLACEHOLDER} it records for an undated work.`,
+      ),
+    in_force: z
+      .boolean()
+      .optional()
+      .describe(
+        'Whether the act is in force, as CELLAR flags it; for a consolidated text, whether its base act is. False covers a repealed or expired act and one not yet in force: eurlex_get_document gives the reason where CELLAR records one. Absent when CELLAR records no flag, as for most works; absent does not mean false.',
       ),
     title: z
       .string()
@@ -927,6 +940,7 @@ export const eurlex_lookup_celex = tool('eurlex_lookup_celex', {
      */
     const resourceType = resolveResourceTypeLabels(columnValues(rows, 'type').join(' '));
     const title = columnValues(rows, 'title').at(-1);
+    const inForce = readInForce(rows);
     /**
      * A found citation names the swap of its numbers (#234) and its type-B filing
      * (#232) in one notice: the enrichment keeps only the last value it is given.
@@ -940,6 +954,7 @@ export const eurlex_lookup_celex = tool('eurlex_lookup_celex', {
       ...(ecli ? { ecli } : {}),
       ...(resourceType ? { resource_type: resourceType } : {}),
       date: cellarDate(CellarSparqlService.bindingValue(resolved, 'date')),
+      ...(inForce === undefined ? {} : { in_force: inForce }),
       ...(title ? { title } : {}),
     };
   },
@@ -955,6 +970,7 @@ export const eurlex_lookup_celex = tool('eurlex_lookup_celex', {
     field('Work URI', result.work_uri);
     field('Type', result.resource_type);
     field('Date', result.date);
+    field('In Force', result.in_force?.toString());
     field('Title', result.title);
     return [{ type: 'text', text: lines.join('\n') }];
   },
