@@ -1331,4 +1331,50 @@ describe('eurlex_document_resource', () => {
       expect(queryRoles(sent())).toEqual(roles('resolution', ...READ_ROLES));
     });
   });
+
+  describe('the rulings that annulled an act or declared it invalid (#256)', () => {
+    const read = async (celex: string) => {
+      mockQuery.mockImplementation(fakeConsolidationCellar);
+      const response = await readOverWire(`eurlex://document/${encodeURIComponent(celex)}`);
+      return JSON.parse(response.result?.contents[0]?.text ?? '{}') as Record<string, unknown>;
+    };
+    const sent = () => mockQuery.mock.calls.map((c) => c[0] as string);
+
+    it.each([
+      ['32004L0113', undefined, ['62009CJ0236']],
+      ['32006L0024', undefined, ['62012CJ0293']],
+      ['32016D1250', undefined, ['62018CJ0311']],
+      ['32013R1194', ['62014TJ0080', '62014TJ0111', '62014TJ0117', '62014TJ0118'], ['62022CJ0268']],
+      ['52015XC1204(01)', ['62015TJ0522'], undefined],
+      /** A consolidated text reports its base act's. */
+      ['02004L0113-20260619', undefined, ['62009CJ0236']],
+    ])(
+      '%s lists them as eurlex_get_document does',
+      async (celex, declaredVoid, declaredInvalid) => {
+        const result = await read(celex);
+
+        expect(result.celex_number).toBe(celex);
+        expect(result.declared_void_by).toEqual(declaredVoid);
+        expect(result.declared_invalid_by).toEqual(declaredInvalid);
+      },
+    );
+
+    it('reads them in the core query, sending no query of its own', async () => {
+      await read('32004L0113');
+      expect(queryRoles(sent())).toEqual(roles('resolution', ...READ_ROLES, 'procedures'));
+    });
+
+    it('leaves both fields off an act no ruling struck down', async () => {
+      const result = await read('32016R0679');
+      expect(result.celex_number).toBe('32016R0679');
+      expect(result).not.toHaveProperty('declared_void_by');
+      expect(result).not.toHaveProperty('declared_invalid_by');
+    });
+
+    it('asks nothing about rulings on a case-law record', async () => {
+      const result = await read('62012CJ0131');
+      expect(result).not.toHaveProperty('declared_void_by');
+      expect(sent().some((q) => q.includes('declares_void'))).toBe(false);
+    });
+  });
 });

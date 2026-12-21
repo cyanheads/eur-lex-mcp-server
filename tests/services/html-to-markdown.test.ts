@@ -10,13 +10,13 @@
 
 import { NodeHtmlMarkdown } from 'node-html-markdown';
 import { describe, expect, it, vi } from 'vitest';
-import { htmlToMarkdown } from '@/services/eurlex-content/html-to-markdown.js';
 import { AI_ACT_HEADINGS, actHtml } from '../fixtures/eurlex-act-headings.js';
 import { ACT_XHTML, NESTED_TABLE_XHTML } from '../fixtures/eurlex-act-html.js';
 import { AMENDING_HTML, CRR2_EXCERPT_HTML } from '../fixtures/eurlex-amending-act.js';
 import { CONSOLIDATED_ACT_HTML } from '../fixtures/eurlex-consolidated-act.js';
 import { LEGACY_ACT_HTML } from '../fixtures/eurlex-legacy-act.js';
 import { CPU_TIMED_TEST_TIMEOUT_MS, expectLinearScaling } from '../helpers/cpu-time.js';
+import { htmlToMarkdown } from '../helpers/markdown.js';
 
 describe('htmlToMarkdown', () => {
   const md = htmlToMarkdown(ACT_XHTML);
@@ -168,10 +168,10 @@ describe('OJ CONVEX conversion (#120)', () => {
         'Article 1',
         '1\\. This Regulation lays down rules relating to the protection of natural persons.',
         [
-          '| CN code | Description            |',
-          '| ------- | ---------------------- |',
-          '| 0203    | Meat of swine          |',
-          '| 0204    | Meat of sheep or goats |',
+          '| CN code | Description |',
+          '| --- | --- |',
+          '| 0203 | Meat of swine |',
+          '| 0204 | Meat of sheep or goats |',
         ].join('\n'),
       ].join('\n\n'),
     );
@@ -179,9 +179,9 @@ describe('OJ CONVEX conversion (#120)', () => {
       [
         '7\\. The indication shall be given in the following terms:',
         '',
-        '| Language | Term        |',
-        '| -------- | ----------- |',
-        '| English  | formed meat |',
+        '| Language | Term |',
+        '| --- | --- |',
+        '| English | formed meat |',
       ].join('\n'),
     );
   });
@@ -300,4 +300,24 @@ describe('consolidated-text point labels (#120)', () => {
       }, 100),
     CPU_TIMED_TEST_TIMEOUT_MS,
   );
+});
+
+describe('a table is told apart on its source text, not on the marks written into it', () => {
+  const layout = (...markers: string[]) =>
+    `<table>${markers.map((marker, i) => `<tr><td>${marker}</td><td><p>point ${i + 1}</p></td></tr>`).join('')}</table>`;
+
+  it.each([
+    [
+      'a raised letter in the marker (#254)',
+      layout('(ii<sup>a</sup>)', '(iii<sup>a</sup>)'),
+      '(ii^a) point 1\n\n(iii^a) point 2',
+    ],
+    [
+      'an image as the marker (#255)',
+      layout('<img src="data:image/gif;base64,AA" alt="Bullet"/>', '(b)'),
+      '\\[Bullet: image not shown\\] point 1\n\n(b) point 2',
+    ],
+  ])('keeps a numbering layout with %s flat', (_label, html, markdown) => {
+    expect(htmlToMarkdown(html)).toBe(markdown);
+  });
 });

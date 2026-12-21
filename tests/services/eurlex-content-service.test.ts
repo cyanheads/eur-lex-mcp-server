@@ -26,7 +26,6 @@ import {
   EurLexContentService,
   normalizeLanguageCode,
 } from '@/services/eurlex-content/eurlex-content-service.js';
-import { htmlToMarkdown } from '@/services/eurlex-content/html-to-markdown.js';
 import { AWS_WAF_CHALLENGE_HTML } from '../fixtures/aws-waf-challenge.js';
 import {
   DIRECTIVE_OJ_HTML,
@@ -65,6 +64,7 @@ vi.mock('node-html-parser', async (importOriginal) => {
 });
 
 import { bestCpuMs, CPU_TIMED_TEST_TIMEOUT_MS } from '../helpers/cpu-time.js';
+import { htmlToMarkdown } from '../helpers/markdown.js';
 
 /** A representative (non-stub) xhtml act body — well over the empty-body floor. */
 const GDPR_XHTML =
@@ -349,6 +349,107 @@ describe('EurLexContentService', () => {
       timeout.mockRestore();
       vi.useRealTimers();
     }
+  });
+
+  describe('embedded images (#255)', () => {
+    const IMAGE = '<img class="oj-formula" alt="Formula" src="data:image/jpg;base64,/9j/4AAQ"/>';
+    const FLAG = '<img alt="European flag" src="europeanflag.gif"/>';
+    const source = (extra = '') =>
+      `<html><body><p>${'ordinary text '.repeat(12)}${FLAG}</p><p>${IMAGE}</p><p>RW = ${IMAGE}</p>${extra}</body></html>`;
+    const PDF_URL = 'http://publications.europa.eu/resource/cellar/example.0006.01/DOC_1';
+
+    /** Every request but the PDF lookup gets `body`; the lookup gets `pdf`. */
+    const serve = (body: string, pdf: (options: RequestInit) => Promise<Response>) =>
+      mockFetch.mockImplementation(async (_url, options) =>
+        options.headers.Accept === PDF_ACCEPT ? pdf(options) : new Response(body),
+      );
+    const pdfIndex = async () =>
+      new Response(
+        `<ul><li title="item"><a href="${PDF_URL}">PDF</a><ul><li title="stream_name">act.pdf</li></ul></li></ul>`,
+        { status: 300 },
+      );
+    const fetchAs = (service: EurLexContentService, format: 'html' | 'markdown' | 'xml') =>
+      service.fetchContent('32013R0575', 'EN', format, createMockContext());
+
+    it('counts the images a markdown body marks, lists the PDF, and serves both from the cache', async () => {
+      serve(source(), pdfIndex);
+      const service = makeService();
+      const first = await fetchAs(service, 'markdown');
+      expect(first.contentOmissions).toEqual({ tables: 0, images: 2 });
+      expect(first.alternativeRepresentations).toEqual([
+        { format: 'pdf', language: 'EN', url: PDF_URL },
+      ]);
+      expect(first.content).toContain('RW = \\[Formula: image not shown\\]');
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(await fetchAs(service, 'markdown')).toEqual(first);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('counts missing tables beside images, and adds no images to a tables-only omission', async () => {
+      const none = async () => new Response(null, { status: 404 });
+      serve(source('<p>&gt;TABLE&gt; &gt;TABLE&gt;</p>'), none);
+      const both = await fetchAs(makeService(), 'markdown');
+      expect(both.contentOmissions).toEqual({ tables: 2, images: 2 });
+      serve(`<html><body><p>${'text '.repeat(25)}&gt;TABLE&gt;</p></body></html>`, none);
+      const tables = await fetchAs(makeService(), 'markdown');
+      expect(tables.contentOmissions).toStrictEqual({ tables: 1 });
+    });
+
+    it.each(['html', 'xml'] as const)(
+      'serves %s with its images, claiming no omission and looking up no PDF',
+      async (format) => {
+        serve(source(), pdfIndex);
+        const result = await fetchAs(makeService(), format);
+        expect(result.content).toBe(source());
+        expect(result).not.toHaveProperty('contentOmissions');
+        expect(result).not.toHaveProperty('alternativeRepresentations');
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it.each<[string, () => Promise<Response>]>([
+      ['a refused lookup', async () => new Response('busy', { status: 429 })],
+      ['a server error', async () => new Response('down', { status: 503 })],
+      ['a network failure', () => Promise.reject(new TypeError('network unavailable'))],
+    ])('changes nothing but the PDF listing on %s, and does not repeat it', async (_name, pdf) => {
+      serve(source(), pdfIndex);
+      const { alternativeRepresentations: _listed, ...expected } = await fetchAs(
+        makeService(),
+        'markdown',
+      );
+      mockFetch.mockClear();
+      serve(source(), pdf);
+      const service = makeService();
+      expect(await fetchAs(service, 'markdown')).toEqual(expected);
+      expect(await fetchAs(service, 'markdown')).toEqual(expected);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('serves the body after three seconds of a stalled lookup', async () => {
+      vi.useFakeTimers();
+      const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+        const controller = new AbortController();
+        setTimeout(() => controller.abort(new DOMException('timed out', 'TimeoutError')), ms);
+        return controller.signal;
+      });
+      try {
+        serve(
+          source(),
+          ({ signal }) =>
+            new Promise((_resolve, reject) =>
+              signal?.addEventListener('abort', () => reject(signal.reason), { once: true }),
+            ),
+        );
+        const pending = fetchAs(makeService(), 'markdown');
+        await vi.advanceTimersByTimeAsync(3_000);
+        const result = await pending;
+        expect(result.contentOmissions).toEqual({ tables: 0, images: 2 });
+        expect(result.alternativeRepresentations).toBeUndefined();
+      } finally {
+        timeout.mockRestore();
+        vi.useRealTimers();
+      }
+    });
   });
 
   it.each(['html', 'markdown', 'xml'] as const)(

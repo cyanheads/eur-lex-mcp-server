@@ -25,7 +25,6 @@ import {
   EURLEX_LANGUAGES,
   type EurLexLanguage,
 } from '@/services/eurlex-content/eurlex-content-service.js';
-import { htmlToMarkdown } from '@/services/eurlex-content/html-to-markdown.js';
 import {
   AI_ACT_ANNEX_HTML,
   AI_ACT_FORMEX,
@@ -54,6 +53,7 @@ import {
   LEGACY_TWO_CHAPTER_ACT_HTML,
 } from '../fixtures/eurlex-legacy-act.js';
 import { bestCpuMs, CPU_TIMED_TEST_TIMEOUT_MS, expectLinearScaling } from '../helpers/cpu-time.js';
+import { htmlToMarkdown } from '../helpers/markdown.js';
 
 /** A structured act: two preamble recitals, two chapters, three articles, one annex. */
 const STRUCTURED_HTML = [
@@ -2394,6 +2394,114 @@ describe('a lone unnumbered annex is selected as "ANNEX" (#156)', () => {
     },
     CPU_TIMED_TEST_TIMEOUT_MS,
   );
+});
+
+describe('headings beside superscripts, subscripts, and images (#254, #255)', () => {
+  const up = (run: string) => `<span class="oj-super">${run}</span>`;
+  const co2 = 'CO<span class="oj-sub">2</span>';
+  const image = '<img class="oj-img" alt="Image 1" src="data:image/jpg;base64,/9j/"/>';
+  const inBody = (lines: string[]) => `<html><body>\n${lines.join('\n')}\n</body></html>`;
+  const markdownOutline = (html: string, language: EurLexLanguage = 'EN') => {
+    const md = htmlToMarkdown(html);
+    const { headings, boundaries } = readActStructure(md, 'markdown', language, html);
+    const rows = headings.map((h) => [h.label, h.title]);
+    return { md, headings, boundaries, rows };
+  };
+
+  const HTML = inBody([
+    '<p class="oj-normal">(1) Whereas.</p>',
+    `<p class="oj-ti-grseq-1">CHAPTER I ${co2} EMISSIONS</p>`,
+    '<p class="oj-ti-art">Article 1</p>',
+    `<p class="oj-sti-art">Real-world ${co2} emissions below 10${up('6')} g and W/m${up('2')}K</p>`,
+    '<p class="oj-normal">First text.</p>',
+    `<p class="oj-ti-art">Article 2 ${image}</p>`,
+    `<p>${image}</p>`,
+    '<p class="oj-sti-art">Test results</p>',
+    '<p class="oj-normal">Second text.</p>',
+    `<p class="oj-doc-ti">ANNEX I ${image}</p>`,
+    `<p class="oj-doc-ti">Limits (${up('1')})</p>`,
+    `<p>3 × 10${up('12')}</p>`,
+  ]);
+
+  it('reports the same outline, titles written flat and an image read past', () => {
+    expect(markdownOutline(HTML).rows).toEqual([
+      ['Recital 1', undefined],
+      ['CHAPTER I', 'CO2 EMISSIONS'],
+      ['Article 1', 'Real-world CO2 emissions below 106 g and W/m2K'],
+      ['Article 2', 'Test results'],
+      ['ANNEX I', 'Limits (1)'],
+    ]);
+  });
+
+  it('selects the same sections, the marks kept in their text', () => {
+    const { md, headings } = markdownOutline(HTML);
+    const article = extractSections(md, headings, { articles: '1' }, 'EN');
+    expect(article.matched).toEqual(['Article 1']);
+    expect(article.text).toContain('Real-world CO\\_2 emissions below 10^6 g and W/m^{2}K');
+    expect(article.text).not.toContain('Article 2');
+    const annex = extractSections(md, headings, { annexes: 'I' }, 'EN');
+    expect(annex.text).toBe('ANNEX I \\[Image 1: image not shown\\]\n\nLimits (1)\n\n3 × 10^12');
+  });
+
+  it.each<[EurLexLanguage, string, string]>([
+    ['PT', `Artigo 1.${up('o')}`, `Artigo 2.${up('º')}`],
+    // Consolidated Portuguese (02016R1628-20220717) leaves a space after the ordinal.
+    ['PT', 'Artigo 1.<span class="superscript">o</span> ', `Artigo 2.${up('o')}`],
+    ['ES', `Artículo 1.${up('o')}`, 'Artículo 2'],
+  ])('%s: reads "%s" by its number', (language, first, second) => {
+    const html = inBody([
+      `<p class="oj-ti-art">${first}</p>`,
+      '<p class="oj-sti-art">A</p>',
+      `<p class="oj-ti-art">${second}</p>`,
+      '<p class="oj-sti-art">B</p>',
+    ]);
+    expect(markdownOutline(html, language).rows).toEqual([
+      ['Article 1', 'A'],
+      ['Article 2', 'B'],
+    ]);
+  });
+
+  it('does not read a raised character into an article number', () => {
+    const html = inBody([
+      '<p class="oj-ti-art">Article 5</p>',
+      '<p class="oj-sti-art">Own</p>',
+      `<p class="oj-normal">Article 2${up('1')}</p>`,
+    ]);
+    expect(markdownOutline(html).rows).toEqual([['Article 5', 'Own']]);
+  });
+
+  it.each([
+    ['a raised note number', '<span class="superscript">1</span> OJ L 119, 4.5.2016, p. 1.'],
+    ['an underscore of its own', '(1) See https://example.eu/a_b_c for the text.'],
+    ['a lowered run between spaces', 'Table <sub>2</sub> gives the values.'],
+    ['an image', `${image} OJ L 119, 4.5.2016, p. 1.`],
+  ])('ends the last article at trailing notes that open with %s', (_name, note) => {
+    const { md, boundaries } = markdownOutline(
+      inBody([
+        '<p class="title-article-norm">Article 1</p>',
+        '<p class="stitle-article-norm">Scope</p>',
+        '<p class="norm">The text.</p>',
+        '<hr class="separator-short"/>',
+        `<p class="note">${note}</p>`,
+      ]),
+    );
+    expect(boundaries).toEqual([md.indexOf('The text.') + 'The text.\n\n'.length]);
+  });
+
+  it('finds a case-law heading that holds a raised run or an image', () => {
+    const html = inBody([
+      '<h2>Grounds</h2>',
+      '<p>1 First.</p>',
+      `<h2>The limit of x <sup>2</sup> ${image}</h2>`,
+      '<p>2 Second.</p>',
+    ]);
+    const md = htmlToMarkdown(html);
+    const headings = readDocumentStructure('62012CC0061', md, 'markdown', 'EN', html).headings;
+    expect(headings.map((h) => [h.label, md.slice(h.offset, h.offset + 5)])).toEqual([
+      ['Grounds', '## Gr'],
+      ['The limit of x 2', '## Th'],
+    ]);
+  });
 });
 
 describe('a select sent as one string (#195)', () => {

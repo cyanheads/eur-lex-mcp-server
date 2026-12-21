@@ -73,6 +73,12 @@ export interface FixtureAct {
    * one; `null` for a repealing work that carries no CELEX.
    */
   repealedBy?: (string | null)[];
+  /**
+   * Each ruling whose `case-law_declares_void_resource_legal` (`void`) or
+   * `case-law_declares_void_by_preliminary_ruling_resource_legal` (`invalid`) names this
+   * act (#256), with the provisions its axioms record.
+   */
+  struckDownBy?: { edge: 'invalid' | 'void'; celex: string; provisions?: string[] }[];
   title: string;
   /** `cdm:directive_date_transposition` values. */
   transposition?: string[];
@@ -178,6 +184,11 @@ export const WORK = {
   placeholderEnd: `${CELLAR}fixture-31977R0256`,
   placeholderOnly: `${CELLAR}fixture-31980D0032`,
   dotAmended: `${CELLAR}fixture-32099R0050`,
+  goodsAndServices: `${CELLAR}6453f632-1c70-4449-b8b8-be25c8045a79`,
+  dataRetention: `${CELLAR}ffb36add-fa42-4da4-9988-7ac8ba5551f4`,
+  privacyShield: `${CELLAR}c183d956-57a6-11e6-89bd-01aa75ed71a1`,
+  footwear: `${CELLAR}2ec2fcdc-5680-11e3-a8cb-01aa75ed71a1`,
+  competitionNotice: `${CELLAR}cbeafdc0-9a59-11e5-b3b7-01aa75ed71a1`,
 } as const;
 
 /** The Official Journal reference facts of an act (#169), as CELLAR held them on 2026-10-24. */
@@ -200,6 +211,12 @@ const withAmendments = (
   ...act,
   amendedBy,
 });
+
+/** The rulings that annulled an act or declared it invalid (#256), as CELLAR held them on 2026-12-21. */
+const withRulings = (
+  act: FixtureAct,
+  struckDownBy: NonNullable<FixtureAct['struckDownBy']>,
+): FixtureAct => ({ ...act, struckDownBy });
 
 /** CELLAR's end-of-validity placeholder for an act with no end date. */
 const OPEN_ENDED = '9999-12-31';
@@ -670,6 +687,53 @@ export const ACTS: Record<string, FixtureAct> = {
       { celex: '32099R0061', locations: ['AR 50', 'AR 5a', 'AR 15 PA 5', 'A5P2'] },
     ],
   ),
+  /** One provision declared invalid; still flagged in force. */
+  '32004L0113': withRulings(
+    withReasons(base(WORK.goodsAndServices, '2004-12-13', '1', ['CONSIL'], 5, 1, 'DIR'), {
+      entryIntoForce: ['2004-12-21'],
+      endOfValidity: [OPEN_ENDED],
+    }),
+    [{ edge: 'invalid', celex: '62009CJ0236', provisions: ['A05P2'] }],
+  ),
+  '02004L0113-20260619': consolidation(
+    `${CELLAR}fixture-02004L0113-2026`,
+    WORK.goodsAndServices,
+    '2026-06-19',
+  ),
+  /** Declared invalid, no provision recorded: its validity ends the day it entered into force. */
+  '32006L0024': withRulings(
+    withReasons(base(WORK.dataRetention, '2006-03-15', '0', ['EP', 'CONSIL'], 5, 1, 'DIR'), {
+      entryIntoForce: ['2006-05-03'],
+      endOfValidity: ['2006-05-03'],
+    }),
+    [{ edge: 'invalid', celex: '62012CJ0293' }],
+  ),
+  '32016D1250': withRulings(
+    withReasons(base(WORK.privacyShield, '2016-07-12', '0', ['COM'], 5, 1, 'DEC_IMPL'), {
+      entryIntoForce: ['2016-07-12'],
+      endOfValidity: ['2016-07-12'],
+    }),
+    [{ edge: 'invalid', celex: '62018CJ0311' }],
+  ),
+  /** Annulled in named provisions by four rulings, then declared invalid by a fifth that names none. */
+  '32013R1194': withRulings(
+    withReasons(base(WORK.footwear, '2013-11-19', '0', ['CONSIL'], 5, 1, 'REG_IMPL'), {
+      entryIntoForce: ['2013-11-27'],
+      endOfValidity: ['2013-11-26', '2018-10-19'],
+    }),
+    [
+      { edge: 'invalid', celex: '62022CJ0268' },
+      { edge: 'void', celex: '62014TJ0111', provisions: ['A02', 'A01'] },
+      { edge: 'void', celex: '62014TJ0080', provisions: ['A01', 'A02'] },
+      { edge: 'void', celex: '62014TJ0118', provisions: ['A01', 'A02'] },
+      { edge: 'void', celex: '62014TJ0117', provisions: ['A01', 'A02'] },
+    ],
+  ),
+  /** A competition notice, annulled in part: a sector-5 work, which carries no in-force flag. */
+  '52015XC1204(01)': withRulings(
+    { ...proposal(WORK.competitionNotice, '2015-06-24'), type: `${RT}NOTICE` },
+    [{ edge: 'void', celex: '62015TJ0522', provisions: ['A02P1LF', 'A02P1LG'] }],
+  ),
 };
 
 /** A procedure dossier: one carrying `procedure_code_interinstitutional_reference_procedure` (#180). */
@@ -997,7 +1061,34 @@ function coreRow(sparql: string): Row {
     ...(status?.inForce ? { inForce: literal(status.inForce) } : {}),
     ...reasonColumns(sparql),
     ...citationColumns(sparql),
+    ...rulingColumns(sparql),
   };
+}
+
+/**
+ * The rulings column (#256): a line for each ruling and provision of every edge the query
+ * reads, written `field ruling provision` as the query's `CONCAT` does, and an empty
+ * string when none binds. A query that carries no such edge gets no column.
+ */
+function rulingColumns(sparql: string): Row {
+  const edges = [
+    ['void', 'declared_void_by', 'cdm:case-law_declares_void_resource_legal'],
+    [
+      'invalid',
+      'declared_invalid_by',
+      'cdm:case-law_declares_void_by_preliminary_ruling_resource_legal',
+    ],
+  ] as const;
+  if (!sparql.includes('AS ?voidingRulings)')) return {};
+  const lines = edges.flatMap(([edge, field, predicate]) => {
+    const work = new RegExp(`\\?ruling ${predicate} <([^>]+)>`).exec(sparql)?.[1] ?? '';
+    return (byUri.get(work)?.act.struckDownBy ?? [])
+      .filter((ruling) => ruling.edge === edge)
+      .flatMap(({ celex, provisions = [''] }) =>
+        provisions.map((provision) => `${field} ${celex} ${provision}`),
+      );
+  });
+  return { voidingRulings: literal(lines.join('\n')) };
 }
 
 const FD_335 = 'http://publications.europa.eu/resource/authority/fd_335/';

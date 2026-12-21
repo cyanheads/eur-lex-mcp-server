@@ -14,7 +14,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { eurlex_get_document } from '@/mcp-server/tools/definitions/eurlex-get-document.tool.js';
 import { parseActStructure, readActStructure } from '@/services/eurlex-content/act-structure.js';
 import { EURLEX_LANGUAGES } from '@/services/eurlex-content/eurlex-content-service.js';
-import { htmlToMarkdown } from '@/services/eurlex-content/html-to-markdown.js';
 import {
   ACTS,
   encodedComment,
@@ -55,6 +54,7 @@ import { CONSOLIDATED_ACT_HTML } from '../fixtures/eurlex-consolidated-act.js';
 import { LEGACY_ACT_HTML, LEGACY_TWO_CHAPTER_ACT_HTML } from '../fixtures/eurlex-legacy-act.js';
 import { readCommonMark, readCommonMarkTarget } from '../helpers/commonmark.js';
 import { bestCpuMs, CPU_TIMED_TEST_TIMEOUT_MS } from '../helpers/cpu-time.js';
+import { htmlToMarkdown } from '../helpers/markdown.js';
 import { queryRoles, roles } from '../helpers/query-roles.js';
 
 // --- Service mocks ---
@@ -8115,6 +8115,48 @@ describe('eurlex_get_document states each piece of notice guidance once in conte
         expect(continuations(wire(response))).toEqual(next);
       },
     );
+
+    it.each([
+      [
+        'images alone (#255)',
+        { tables: 0, images: 107 },
+        'The Markdown body leaves out 107 embedded image(s), such as formulas and figures, each marked "image not shown" where it stood. This count covers the full source, including sections outside this view; pagination does not recover those images. Consult an alternative representation where available.',
+        '**Source omissions:** 107 image(s) of the full source body are not shown.',
+      ],
+      [
+        'tables and images (#255)',
+        { tables: 3, images: 2 },
+        'The source body omits 3 table(s), represented by table placeholders. The Markdown body leaves out 2 embedded image(s), such as formulas and figures, each marked "image not shown" where it stood. These counts cover the full source, including sections outside this view; pagination does not recover those tables and images. Consult an alternative representation where available.',
+        '**Source omissions:** 3 table(s) are missing from the full source body. 2 image(s) of the full source body are not shown.',
+      ],
+      [
+        'tables alone, worded as before',
+        { tables: 31 },
+        'The source body omits 31 table(s), represented by table placeholders. This count covers the full source, including sections outside this view; pagination does not recover those tables. Consult an alternative representation where available.',
+        '**Source omissions:** 31 table(s) are missing from the full source body.',
+      ],
+    ])('names only what is missing: %s', async (_name, omissions, notice, line) => {
+      serve();
+      mockFetchContent.mockResolvedValue({
+        content: 'ordinary text '.repeat(20),
+        contentAvailable: true,
+        format: 'markdown',
+        language: 'EN',
+        headings: [],
+        boundaries: [],
+        contentOmissions: omissions,
+      });
+      const response = await runToolContract(eurlex_get_document, {
+        celex_number: '31992L0043',
+        format: 'markdown',
+      });
+      expect(
+        (response.structuredContent as { content_omissions: unknown }).content_omissions,
+      ).toStrictEqual(omissions);
+      expect(noticeOf(response)).toBe(notice);
+      expect(formatted(response).split('\n')).toContain(line);
+      expect(trailerNotice(response)).toBe(quoted(notice));
+    });
   });
 });
 

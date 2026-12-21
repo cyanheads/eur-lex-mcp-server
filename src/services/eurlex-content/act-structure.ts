@@ -52,6 +52,8 @@
  */
 
 import type { ContentFormat, EurLexLanguage } from './eurlex-content-service.js';
+import { withoutImageMarkers } from './image-markers.js';
+import { flattenScriptMarks } from './script-runs.js';
 
 /**
  * The structural unit kinds detected in a body: an act's chapters, sections,
@@ -556,12 +558,13 @@ const BLOCK_TAG_RE =
  * otherwise stand alone on its line. A tag preceded only by whitespace on its line
  * does not split it, so a CONVEX line — one indented tag per line — keeps its
  * offset. Each segment keeps its offset in the string as served, which is never
- * rewritten (#12, #48).
+ * rewritten (#12, #48). A Markdown line's visible text leaves out image markers
+ * (#255), so an image beside or below a heading reads as it does in HTML.
  */
 function splitLines(content: string, html: boolean): RawLine[] {
   const out: RawLine[] = [];
   const push = (raw: string, offset: number) =>
-    out.push({ raw, visible: visibleText(raw), offset });
+    out.push({ raw, visible: visibleText(html ? raw : withoutImageMarkers(raw)), offset });
   let offset = 0;
   for (const line of content.split('\n')) {
     let start = 0;
@@ -772,15 +775,20 @@ function parseTextStructure(
 
   // Titles: the OJ layout puts an article's subtitle / a chapter's title on the
   // line after the heading. Take the first following non-empty line that isn't
-  // itself a heading.
+  // itself a heading. A title is reported without the marks Markdown writes on a
+  // superscript or subscript ("the CO2 emissions", #254).
+  const titleText = (visible: string) => (html ? visible : flattenScriptMarks(visible));
   for (const h of structural) {
-    if (h.title) continue;
+    if (h.title) {
+      h.title = titleText(h.title);
+      continue;
+    }
     for (let j = h.lineIndex + 1; j < lines.length; j++) {
       const line = lines[j];
       if (!line) continue;
-      const v = line.visible;
-      if (!v) continue;
-      if (!classifyStructural(v, vocabulary) && v.length <= 200) h.title = v;
+      if (!line.visible) continue;
+      const title = titleText(line.visible);
+      if (!classifyStructural(line.visible, vocabulary) && title.length <= 200) h.title = title;
       break;
     }
   }
@@ -877,9 +885,14 @@ function openingWords(html: string, at: number): string {
   return '';
 }
 
-/** A Markdown line's visible text with its backslash escapes removed. */
-function unescapedMarkdown(visible: string): string {
-  return visible.replace(/\\([!-/:-@[-`{-~])/g, '$1');
+/** A Markdown line's visible text with its script marks and backslash escapes removed. */
+function plainMarkdown(visible: string): string {
+  return withoutScriptChars(flattenScriptMarks(visible).replace(/\\([!-/:-@[-`{-~])/g, '$1'));
+}
+
+/** Text without `^` or `_`: either may be the act's own or a script mark in Markdown. */
+function withoutScriptChars(text: string): string {
+  return text.replace(/[\^_]/g, '');
 }
 
 /**
@@ -903,13 +916,13 @@ function markdownBoundaries(
   for (const at of htmlBoundaries(html)) {
     const before = own.filter((h) => h.offset < at).length;
     const from = structural[before - 1];
-    const words = openingWords(html, at);
+    const words = withoutScriptChars(openingWords(html, at));
     if (!from || !words) continue;
     const until = structural[before]?.offset ?? Number.POSITIVE_INFINITY;
     for (let i = from.lineIndex + 1; i < lines.length; i++) {
       const line = lines[i] as RawLine;
       if (line.offset >= until) break;
-      if (unescapedMarkdown(line.visible).startsWith(words)) {
+      if (plainMarkdown(line.visible).startsWith(words)) {
         boundaries.push(line.offset);
         break;
       }
@@ -1337,13 +1350,13 @@ function outermostOpenTable(content: string, at: number): number | undefined {
 
 /**
  * Text as a Markdown line and the HTML element it renders both read: no ATX marker,
- * backslash escapes, or emphasis marks, and whitespace collapsed.
+ * backslash escapes, emphasis marks, or carets, and whitespace collapsed.
  */
 function landmarkText(text: string): string {
   return text
     .replace(/^\s*#{1,6}\s+/, '')
     .replace(/\\(.)/g, '$1')
-    .replace(/[*_]/g, '')
+    .replace(/[*_^]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -1473,7 +1486,8 @@ function markdownCaseLawStructure(
   const lines: { atx: boolean; offset: number; text: string }[] = [];
   let offset = 0;
   for (const line of markdown.split('\n')) {
-    lines.push({ atx: ATX_LINE_RE.test(line), offset, text: landmarkText(line) });
+    const text = landmarkText(flattenScriptMarks(withoutImageMarkers(line)));
+    lines.push({ atx: ATX_LINE_RE.test(line), offset, text });
     offset += line.length + 1;
   }
   const byText = Map.groupBy(lines.keys(), (i) => lines[i]?.text ?? '');

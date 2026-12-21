@@ -81,6 +81,14 @@ import {
   UNDATED_PLACEHOLDERS,
 } from '@/services/cellar-sparql/sort-window.js';
 import type { SparqlBinding } from '@/services/cellar-sparql/types.js';
+import {
+  readVoidingRulings,
+  VOIDING_RULINGS_SELECT,
+  type VoidingRuling,
+  type VoidingRulings,
+  voidingRulingFields,
+  voidingRulingsPattern,
+} from '@/services/cellar-sparql/voiding-rulings.js';
 import { fetchWorkAgents } from '@/services/cellar-sparql/work-agents.js';
 import {
   describeOwner,
@@ -103,6 +111,7 @@ import {
 } from '@/services/eurlex-content/act-structure.js';
 import {
   type ContentFormat,
+  type ContentOmissions,
   type ContentUnavailabilityReason,
   EURLEX_LANGUAGE_BY_AUTHORITY_CODE,
   EURLEX_LANGUAGES,
@@ -251,6 +260,24 @@ const NO_DATE_VALUES = UNDATED_PLACEHOLDERS.join(', ');
 const LIST = new Intl.ListFormat('en', { style: 'long', type: 'conjunction' });
 
 /**
+ * The notice for what an available body leaves out: tables the source replaces with
+ * placeholders, embedded images Markdown only marks (#255), or both.
+ */
+function contentOmissionNotice({ tables, images }: ContentOmissions): string {
+  const omitted = [
+    tables
+      ? `The source body omits ${tables} table(s), represented by table placeholders.`
+      : undefined,
+    images
+      ? `The Markdown body leaves out ${images} embedded image(s), such as formulas and figures, each marked "image not shown" where it stood.`
+      : undefined,
+  ].filter(Boolean);
+  const missing = LIST.format([...(tables ? ['tables'] : []), ...(images ? ['images'] : [])]);
+  const count = omitted.length > 1 ? 'These counts cover' : 'This count covers';
+  return `${omitted.join(' ')} ${count} the full source, including sections outside this view; pagination does not recover those ${missing}. Consult an alternative representation where available.`;
+}
+
+/**
  * The notice for the amending acts that changed an article setting a listed date of
  * effect (#188), each named by CELEX with its articles. CELLAR may not have moved the
  * dates since, so it points to the current consolidated version (`currentCelex`) and,
@@ -327,6 +354,27 @@ function corrigendaNotice(
     ? `before relying on ${wordingCorrected}`
     : "alongside that version's text";
   return `${lead} the ${language} version of this act; read ${pronoun} with eurlex_get_document ${when}.`;
+}
+
+/**
+ * The notice for the rulings CELLAR records against `act` (#256), each with the provisions
+ * recorded as voided. A ruling with none recorded is said to have none, since its scope is
+ * then unknown: the whole act or part of it.
+ */
+function voidingNotice(rulings: VoidingRulings, act: string): string | undefined {
+  const describe = ({ ruling, provisions }: VoidingRuling) =>
+    `${ruling} (${provisions.length === 0 ? 'no provision recorded' : `${provisions.length === 1 ? 'provision' : 'provisions'} ${provisions.join(', ')}`})`;
+  const { declared_void_by: annulling = [], declared_invalid_by: invalidating = [] } = rulings;
+  const count = annulling.length + invalidating.length;
+  if (count === 0) return;
+  const outcomes = [
+    annulling.length > 0 ? `annulled by ${LIST.format(annulling.map(describe))}` : undefined,
+    invalidating.length > 0
+      ? `declared invalid by ${LIST.format(invalidating.map(describe))}`
+      : undefined,
+  ].filter(Boolean);
+  const [those, their] = count === 1 ? ['that ruling', 'its'] : ['those rulings', 'their'];
+  return `CELLAR records ${act} as ${outcomes.join(', and ')}. Read ${those} before relying on the act, whatever in_force says: ${their} text settles what is void and whether the effects are limited in time.`;
 }
 
 /** Sparse national-measure citation facts retain CELLAR's lexical strings. */
@@ -489,7 +537,7 @@ const NON_WORK_RECOVERY =
 export const eurlex_get_document = tool('eurlex_get_document', {
   title: 'Get EU Document',
   description:
-    'Fetch the metadata and full text of an EU act or case-law record by CELEX number, ELI URI, or work URI. Returns structured metadata (title, date, type, ELI, Official Journal reference, typed dates of effect, transposition deadlines, author institution, Advocates General, legal basis, EuroVoc subjects, in-force status and, for an act not in force, its repealing acts, end of validity, or pending entry into force; the legislative procedures the act belongs to, each with its status — adopted, withdrawn, pending, or not adopted — and the acts it produced; the corrigenda correcting it, each with its date and the language versions it corrects; for case law, the ECLI, the formation, referring court, subject matter, and case reference parsed from the title, and what CELLAR records on it: countries, procedure types with their outcome, subjects, procedure languages, appeals, and the rulings that set it aside or confirmed it) plus the body as HTML, Markdown, or Formex4 XML, defaulting to English with automatic fallback, and naming the languages the work is held in when no language tried has a body. Every body returned in one call is capped at 100,000 characters — paged and full windows page onward with offset/limit; use outline: true for a heading map and select to pull specific articles, chapters, recitals, or annexes of an act, or the headed sections and operative part of a judgment or order, reading a selected section on its own from the offset and chars in selected_sections.',
+    'Fetch the metadata and full text of an EU act or case-law record by CELEX number, ELI URI, or work URI. Returns structured metadata (title, date, type, ELI, Official Journal reference, typed dates of effect, transposition deadlines, author institution, Advocates General, legal basis, EuroVoc subjects, in-force status and, for an act not in force, its repealing acts, end of validity, or pending entry into force; the rulings that annulled an act or declared it invalid; the legislative procedures the act belongs to, each with its status — adopted, withdrawn, pending, or not adopted — and the acts it produced; the corrigenda correcting it, each with its date and the language versions it corrects; for case law, the ECLI, the formation, referring court, subject matter, and case reference parsed from the title, and what CELLAR records on it: countries, procedure types with their outcome, subjects, procedure languages, appeals, and the rulings that set it aside or confirmed it) plus the body as HTML, Markdown, or Formex4 XML, defaulting to English with automatic fallback, and naming the languages the work is held in when no language tried has a body. Every body returned in one call is capped at 100,000 characters — paged and full windows page onward with offset/limit; use outline: true for a heading map and select to pull specific articles, chapters, recitals, or annexes of an act, or the headed sections and operative part of a judgment or order, reading a selected section on its own from the offset and chars in selected_sections.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     celex_number: z
@@ -558,7 +606,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
         .enum(CONTENT_FORMATS)
         .default('html')
         .describe(
-          'Content format: "html" for the act text as served by EUR-Lex (default), "markdown" for that HTML converted to clean Markdown server-side, or "xml" for Formex4 structured XML.',
+          'Content format: "html" for the act text as served by EUR-Lex (default), "markdown" for that HTML converted to clean Markdown server-side, or "xml" for Formex4 structured XML. Markdown writes a superscript after ^ and a subscript after _ (10^12, CO_{2}e). In a Markdown table, a cell the source merges down several rows is repeated on each, and "←" marks a column merged with the cell to its left.',
         ),
     ),
     content_mode: enumInput(
@@ -718,7 +766,13 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       .array(z.string().describe('CELEX number of a ruling, e.g. "62014CJ0413".'))
       .optional()
       .describe(
-        "Case law: CELEX numbers of the rulings CELLAR records as declaring this one void, sorted: it was set aside or annulled, in whole or in part, and no longer stands as given — read those rulings before relying on it. The relation eurlex_get_relations names declared_void_by; a ruling with no CELEX is listed by its work URI. Absent for legislation, and for case law with none recorded. An act's annulling rulings are listed by eurlex_get_relations under declared_void_by, and those declaring it invalid under declared_invalid_by.",
+        "CELEX numbers of the rulings CELLAR records as declaring this work void, in whole or in part, sorted: a ruling so listed was set aside or annulled and no longer stands as given; any other act was annulled, and notice names the provisions CELLAR records. Read those rulings before relying on the work. The relation eurlex_get_relations names declared_void_by; a ruling with no CELEX is listed by its work URI. For a consolidated text, its base act's. Absent when none is recorded.",
+      ),
+    declared_invalid_by: z
+      .array(z.string().describe('CELEX number of a ruling, e.g. "62018CJ0311".'))
+      .optional()
+      .describe(
+        "CELEX numbers of the rulings CELLAR records as declaring this act invalid, in whole or in part, on a reference for a preliminary ruling, sorted; notice names the provisions CELLAR records. Read those rulings before relying on the act, whatever in_force says. The relation eurlex_get_relations names declared_invalid_by; a ruling with no CELEX is listed by its work URI. For a consolidated text, its base act's. Absent for case law, and when none is recorded.",
       ),
     confirmed_by: z
       .array(z.string().describe('CELEX number of a ruling, e.g. "62022CJ0240".'))
@@ -819,7 +873,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       .boolean()
       .optional()
       .describe(
-        'Whether the act is currently in force — for a consolidated text, whether its base act is. When false, repealed_by, entry_into_force, and end_of_validity give the reason where CELLAR records one: an explicit repeal, an entry into force still ahead, or an end of validity — past for an expired act, possibly still ahead for one not yet in force. Some acts not in force carry none of them.',
+        'Whether the act is currently in force — for a consolidated text, whether its base act is. When false, repealed_by, entry_into_force, end_of_validity, declared_void_by, and declared_invalid_by give the reason where CELLAR records one: an explicit repeal, an entry into force still ahead, an end of validity — past for an expired act, possibly still ahead for one not yet in force — or a court ruling. Some acts not in force carry none of them. True does not rule out a ruling: an act can stay flagged in force after one voids it or part of it.',
       ),
     repealed_by: z
       .array(z.string().describe('CELEX number of a repealing act.'))
@@ -861,7 +915,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       .string()
       .optional()
       .describe(
-        `Date (YYYY-MM-DD) the act's validity ends or ended: past for an expired act, and possibly in the future for one not yet in force (read it with entry_into_force), so on its own it does not mean the act expired. Present only when in_force is false and CELLAR records an actual date rather than its open-ended 9999-12-31 or a value for no date (${NO_DATE_VALUES}); for a consolidated text, its base act's.`,
+        `Date (YYYY-MM-DD) the act's validity ends or ended: past for an expired act, and possibly in the future for one not yet in force (read it with entry_into_force), so on its own it does not mean the act expired. It can equal the date the act entered into force when a ruling voided the act (declared_void_by, declared_invalid_by). Present only when in_force is false and CELLAR records an actual date rather than its open-ended 9999-12-31 or a value for no date (${NO_DATE_VALUES}); for a consolidated text, its base act's.`,
       ),
     transposition_deadlines: z
       .array(z.string().describe('Deadline (YYYY-MM-DD).'))
@@ -997,11 +1051,20 @@ export const eurlex_get_document = tool('eurlex_get_document', {
           .number()
           .int()
           .describe(
-            'Number of missing-table markers in the full source body, independent of the returned window.',
+            'Number of missing-table markers in the full source body, independent of the returned window. 0 when only images are missing.',
+          ),
+        images: z
+          .number()
+          .int()
+          .optional()
+          .describe(
+            'Number of embedded images, such as formulas, a "markdown" body marks "image not shown", counted across the full source. Absent when there are none, and in "html" and "xml".',
           ),
       })
       .optional()
-      .describe('Known source omissions; an available body can still omit substantive tables.'),
+      .describe(
+        'Known omissions; an available body can still omit substantive tables, formulas, or figures.',
+      ),
     alternative_representations: z
       .array(
         z
@@ -1014,7 +1077,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       )
       .optional()
       .describe(
-        'Verified alternative PDF stream locations; no claim that they contain every omitted table.',
+        'Verified alternative PDF stream locations; no claim that they contain every omitted table or image.',
       ),
     content_offset: z
       .number()
@@ -1162,7 +1225,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       .string()
       .optional()
       .describe(
-        'How to retrieve the remaining document content and any offset or limit adjustment to preserve a complete character; when select.annexes asked for "ANNEX" on an act whose annexes are numbered, which numbers select one; when work_uri names an expression, manifestation, or item, or is an alias of a work or of one of those, the work it names and any consolidated version served in its place (and any other work CELLAR records the alias for), naming the work served when the work_uri names a copy whose CELEX resolves to another; when a work_uri carries several CELEX numbers, how many it carries and which one was served; when no consolidated version is in effect yet, that the consolidated text served does not apply yet, or that resolve "current_consolidated" served the base act; when resolve "current_consolidated" served a consolidated version in place of a consolidated CELEX that names no work, which version, of which act; when serving current_consolidated_celex and CELLAR records later amending acts after consolidated_as_of (or fails to answer that check), each unmerged amending act\'s CELEX, effective date, and in-force or pending status; when an amending act changed an article setting a date listed in dates_of_effect, that act\'s CELEX and the article, since CELLAR may not have updated the date, with where to confirm it; when corrigenda correct the language served (after any English fallback, or the language requested when no body was served), each one\'s CELEX; and, when CELLAR did not answer the corrigenda read, that the corrigenda were left out.',
+        'How to retrieve the remaining document content and any offset or limit adjustment to preserve a complete character; when CELLAR records rulings annulling the act or declaring it invalid, each one\'s CELEX and the provisions recorded; when select.annexes asked for "ANNEX" on an act whose annexes are numbered, which numbers select one; when work_uri names an expression, manifestation, or item, or is an alias of a work or of one of those, the work it names and any consolidated version served in its place (and any other work CELLAR records the alias for), naming the work served when the work_uri names a copy whose CELEX resolves to another; when a work_uri carries several CELEX numbers, how many it carries and which one was served; when no consolidated version is in effect yet, that the consolidated text served does not apply yet, or that resolve "current_consolidated" served the base act; when resolve "current_consolidated" served a consolidated version in place of a consolidated CELEX that names no work, which version, of which act; when serving current_consolidated_celex and CELLAR records later amending acts after consolidated_as_of (or fails to answer that check), each unmerged amending act\'s CELEX, effective date, and in-force or pending status; when an amending act changed an article setting a date listed in dates_of_effect, that act\'s CELEX and the article, since CELLAR may not have updated the date, with where to confirm it; when corrigenda correct the language served (after any English fallback, or the language requested when no body was served), each one\'s CELEX; and, when CELLAR did not answer the corrigenda read, that the corrigenda were left out.',
       ),
     limit_clamp: limitClampEnrichment,
   },
@@ -1464,6 +1527,11 @@ export const eurlex_get_document = tool('eurlex_get_document', {
     ?celexWork cdm:case-law_ecli ?celexEcli .
   }`
         : '';
+      // The rulings against an act (#256) ride it as well, so an act struck down is never
+      // served as if CELLAR recorded no ruling. A case-law record reads its own fate among
+      // the case-law facts.
+      const rulingsSelect = caseLaw ? '' : `\n  ${VOIDING_RULINGS_SELECT}`;
+      const rulingsPattern = caseLaw ? '' : voidingRulingsPattern(actWork);
       // The title is read in English and, for any other language, in that language
       // too (#133), each through its own expression variable: which one is served
       // is known only once the body settles on a language, and the metadata stays
@@ -1495,7 +1563,7 @@ SELECT ?date ?inForce
   (GROUP_CONCAT(DISTINCT STR(?typeValue); separator=" ") AS ?type)
   (MAX(STR(?titleValue)) AS ?title)
   (MAX(STR(?endOfValidityDate)) AS ?endOfValidity)
-  (GROUP_CONCAT(DISTINCT STR(?repealerCelex); separator=" ") AS ?repealedBy)${ecliSelect}${languageTitleSelect}
+  (GROUP_CONCAT(DISTINCT STR(?repealerCelex); separator=" ") AS ?repealedBy)${rulingsSelect}${ecliSelect}${languageTitleSelect}
 WHERE {${ecliPatterns}
   OPTIONAL { <${workUri}> cdm:work_has_resource-type ?typeValue . }
   OPTIONAL { <${workUri}> cdm:work_date_document ?date . }
@@ -1512,7 +1580,7 @@ WHERE {${ecliPatterns}
   OPTIONAL {
     ?repealer cdm:resource_legal_repeals_resource_legal <${actWork}> .
     ?repealer cdm:resource_legal_id_celex ?repealerCelex .
-  }
+  }${rulingsPattern}
 } GROUP BY ?date ?inForce LIMIT 5`;
       // Legal bases and EuroVoc subjects resolve inline (#67): each dimension
       // query joins the identifying literal (CELEX / language-filtered
@@ -1643,6 +1711,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
           .split(' ')
           .filter(Boolean)
           .sort(),
+        voidingRulings: readVoidingRulings(first),
         citation,
         agents,
         legalBases: collectResolved(legalBasisBindings, 'legalBasis', 'celex').map(
@@ -1763,6 +1832,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
       legal_basis?: { work_uri: string; celex_number?: string }[];
       eurovoc_subjects?: { concept_uri: string; label?: string }[];
       in_force?: boolean;
+      declared_invalid_by?: string[];
       repealed_by?: string[];
       entry_into_force?: string;
       dates_of_effect?: DateOfEffect[];
@@ -1780,7 +1850,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
       content_status: 'not_requested' | 'available' | 'unavailable';
       content_unavailability_reason?: ContentUnavailabilityReason;
       available_languages?: EurLexLanguage[];
-      content_omissions?: { tables: number };
+      content_omissions?: ContentOmissions;
       alternative_representations?: { format: 'pdf'; language: string; url: string }[];
       content_offset?: number;
       content_chars_returned?: number;
@@ -1840,7 +1910,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
       result.title = servedTitle;
     }
     // #178: each case-law fact is present only when CELLAR records a value for it.
-    Object.assign(result, metaResult.caseLawFacts);
+    Object.assign(result, metaResult.caseLawFacts, voidingRulingFields(metaResult.voidingRulings));
     if (metaResult.ecli) result.ecli = metaResult.ecli;
     if (metaResult.date) result.date = metaResult.date;
     if (metaResult.resourceType) result.resource_type = metaResult.resourceType;
@@ -1929,6 +1999,11 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
     } else if (!current && context.pending && input.resolve === 'current_consolidated') {
       consolidationNotice = `No consolidated version of ${requestedCelex} is in effect yet (${context.pending.celex} applies from ${context.pending.asOf}), so resolve "current_consolidated" served the base act.`;
     }
+    // #256: a consolidated text's rulings are its base act's, so the notice names that act.
+    const rulingsNotice = voidingNotice(
+      metaResult.voidingRulings,
+      metaResult.baseActCelex ?? servedCelex,
+    );
     // #217: amending acts dated after consolidated_as_of not yet merged into current_consolidated_celex.
     const unmergedNotice =
       current && servedCelex === current.celex && metaResult.unmergedAmendments
@@ -2092,11 +2167,12 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
     // continuation offset; a capped selection has no resumable offset, so it
     // discloses through this enrichment alone and points at the per-section
     // addresses instead (#80).
-    // Both write the one notice field, so the numbered-annex (#156), served-in-place
-    // (#196), consolidation (#109), served-CELEX (#104), unmerged-amendment (#217),
-    // amended-date (#188), and corrigenda (#242) notices ride behind it.
+    // Both write the one notice field, so the other notices ride behind it: the rulings
+    // against the act (#256) first, then the numbered-annex (#156), served-in-place (#196),
+    // consolidation (#109), served-CELEX (#104), unmerged-amendment (#217), amended-date
+    // (#188), and corrigenda (#242) ones.
     const omissionNotice = result.content_omissions
-      ? `The source body omits ${result.content_omissions.tables} table(s), represented by table placeholders. This count covers the full source, including sections outside this view; pagination does not recover those tables. Consult an alternative representation where available.`
+      ? contentOmissionNotice(result.content_omissions)
       : undefined;
     const gazetteNotice =
       result.content_status === 'unavailable' && result.national_measure?.journal
@@ -2104,6 +2180,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
         : undefined;
     const trailingNotice = [
       windowNotice,
+      rulingsNotice,
       omissionNotice,
       gazetteNotice,
       annexNotice,
@@ -2165,12 +2242,15 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
       `## ${esc(result.celex_number)}${result.title && !multiLineTitle ? ` — ${esc(result.title)}` : ''}\n`,
     ];
     if (multiLineTitle) lines.push(`**Title:** ${esc(result.title as string)}`);
-    // A ruling CELLAR records as declared void no longer stands as given (#237), so the
-    // rulings that did it lead the record, before any field that reads as current.
+    // A work CELLAR records as declared void or invalid no longer stands as given (#237,
+    // #256), so the rulings that did it lead the record, before any field that reads as
+    // current. Only a ruling can be set aside.
     if (result.declared_void_by) {
-      lines.push(
-        `**Declared void (set aside or annulled) by:** ${escList(result.declared_void_by)}`,
-      );
+      const how = isCaseLawCelex(result.celex_number) ? 'set aside or annulled' : 'annulled';
+      lines.push(`**Declared void (${how}) by:** ${escList(result.declared_void_by)}`);
+    }
+    if (result.declared_invalid_by) {
+      lines.push(`**Declared invalid by:** ${escList(result.declared_invalid_by)}`);
     }
     if (result.date) lines.push(`**Date:** ${esc(result.date)}`);
     if (result.eli) lines.push(`**ELI:** ${esc(result.eli)}`);
@@ -2185,10 +2265,14 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
       if (citation.notification_date)
         lines.push(`**Notification date:** ${esc(citation.notification_date)}`);
     }
-    if (result.content_omissions)
-      lines.push(
-        `**Source omissions:** ${result.content_omissions.tables} table(s) are missing from the full source body.`,
-      );
+    if (result.content_omissions) {
+      const { tables, images } = result.content_omissions;
+      const omitted = [
+        tables ? `${tables} table(s) are missing from the full source body.` : '',
+        images ? `${images} image(s) of the full source body are not shown.` : '',
+      ];
+      lines.push(`**Source omissions:** ${omitted.filter(Boolean).join(' ')}`);
+    }
     if (result.alternative_representations) {
       for (const representation of result.alternative_representations)
         lines.push(

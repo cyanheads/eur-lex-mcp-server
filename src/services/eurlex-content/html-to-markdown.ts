@@ -11,14 +11,20 @@
  *  - strips non-body chrome (`<head>`, inline `<style>`/`<script>`, the OJ
  *    masthead table, the legacy `text/html` page's legal-notice banner,
  *    separators, dead intra-document fragment links);
+ *  - marks what Markdown would lose from the text: each embedded image as
+ *    `[Formula: image not shown]` (#255, `image-markers.ts`), and superscripts and
+ *    subscripts as `10^12` and `EL_BE` (#254, `script-runs.ts`);
+ *  - gives every row of a genuine data table one cell per column, its merged cells
+ *    written out (#253, `markdown-tables.ts`), so the table renders as GFM with each
+ *    value under its heading. CONVEX tags an Official Journal data table
+ *    `class="oj-table"`, and a consolidated text draws its own with `border="1"`
+ *    (#262); see {@link isGenuineDataTable};
  *  - flattens the numbering layout tables into inline-marked block text
  *    (`(1) The protection of natural persons…`), recursing innermost-first so
  *    nested points collapse cleanly;
  *  - joins a consolidated text's point labels to their text (#120): consolidated
  *    versions lay points out as CSS-grid divs rather than numbering tables, so a
- *    label would otherwise render as a paragraph of its own;
- *  - preserves genuine data tables — CONVEX tags them `class="oj-table"` — so
- *    node-html-markdown renders them as real GFM tables.
+ *    label would otherwise render as a paragraph of its own.
  *
  * The pre-processed body is then translated block by block (#127), never
  * serialized whole, so node-html-markdown never parses a second whole-act DOM.
@@ -27,8 +33,18 @@
  * @module services/eurlex-content/html-to-markdown
  */
 
-import { NodeHtmlMarkdown } from 'node-html-markdown';
+import type { NodeHtmlMarkdown } from 'node-html-markdown';
 import { HTMLElement, type Node, NodeType, parse } from 'node-html-parser';
+import { BLOCK_TAGS } from './block-tags.js';
+import { directChildrenByTag, isTag } from './dom-elements.js';
+import { markDataImages } from './image-markers.js';
+import {
+  createTableConverter,
+  directCells,
+  directRows,
+  expandDataTable,
+} from './markdown-tables.js';
+import { markScriptRuns } from './script-runs.js';
 
 /**
  * Chrome removed wholesale before conversion: head/style/script/link, separators,
@@ -45,10 +61,9 @@ const CHROME_SELECTOR = 'head, style, script, link, hr, #banner';
 const MASTHEAD_SELECTOR = '.oj-hd-ti, .oj-hd-oj, .oj-hd-date, .oj-hd-lg';
 
 /**
- * Lead-column width (percent) at or below which a class-less table is treated as a
- * numbering layout (its first column holds a `4%` marker), not tabular data. Every
- * observed genuine data table leads with a column ≥ 20%; numbering tables lead with
- * `4%` (single marker) or `4%`/`4%` (nested marker). The OJ masthead's `10%` lead
+ * Lead-column width (percent) at or below which a table with neither a class nor a
+ * border is treated as a numbering layout, not tabular data: numbering tables lead
+ * with `4%` (single marker) or `4%`/`4%` (nested marker). The OJ masthead's `10%` lead
  * also falls under this floor, a harmless extra guard since it is stripped above.
  */
 const LAYOUT_LEAD_COL_MAX_PCT = 10;
@@ -56,69 +71,32 @@ const LAYOUT_LEAD_COL_MAX_PCT = 10;
 /** Max length of a first-cell string still considered an ordinal marker (col-less fallback). */
 const MARKER_MAX_LEN = 6;
 
+/** A converted body, and what of the source its text only marks. */
+export interface MarkdownBody {
+  /** Embedded images in the body, each marked "image not shown" where it stood (#255). */
+  imagesNotShown: number;
+  markdown: string;
+}
+
 /**
  * Convert an EU act XHTML/HTML body to clean Markdown. Numbering layout tables
  * become inline-marked text; genuine data tables become GFM tables; no raw HTML
  * leaks through. Returns the full converted body.
  */
-export function htmlToMarkdown(html: string): string {
+export function convertBody(html: string): MarkdownBody {
   const root = parse(html, { comment: false });
   stripChrome(root);
   const body = root.querySelector('body') ?? root;
+  tagDataTables(body);
+  const imagesNotShown = markDataImages(body);
+  markScriptRuns(body);
+  expandDataTables(body);
   flattenLayoutTables(body);
   joinConsolidatedLabels(body);
   const blocks: string[] = [];
-  translateBlocks(body, new NodeHtmlMarkdown(), blocks);
-  return blocks.join('\n\n').trim();
+  translateBlocks(body, createTableConverter(), blocks);
+  return { imagesNotShown, markdown: blocks.join('\n\n').trim() };
 }
-
-/**
- * Tags node-html-markdown lays out as blocks, each separated from its neighbours
- * by a blank line — its own `defaultBlockElements`, less those chrome stripping
- * or the ignore list already removes.
- */
-const BLOCK_TAGS = new Set([
-  'address',
-  'article',
-  'aside',
-  'blockquote',
-  'center',
-  'dd',
-  'dir',
-  'div',
-  'dl',
-  'dt',
-  'fieldset',
-  'figcaption',
-  'figure',
-  'footer',
-  'form',
-  'h1',
-  'h2',
-  'h3',
-  'h4',
-  'h5',
-  'h6',
-  'header',
-  'hgroup',
-  'hr',
-  'li',
-  'main',
-  'menu',
-  'nav',
-  'ol',
-  'p',
-  'pre',
-  'section',
-  'table',
-  'tbody',
-  'td',
-  'tfoot',
-  'th',
-  'thead',
-  'tr',
-  'ul',
-]);
 
 /**
  * Translate a container one block at a time into `out` (#127): a `<div>` holding
@@ -175,6 +153,30 @@ function stripChrome(root: HTMLElement): void {
   }
 }
 
+/** CONVEX's class for a data table. */
+const DATA_TABLE_CLASS = 'oj-table';
+
+/**
+ * Give every genuine data table CONVEX's class, which the passes below read. Decided on
+ * the source text, since what they write can lengthen a numbering marker past telling
+ * (`(ii^a)`, an image marker), and a repeated merged cell can lead a data row with one.
+ */
+function tagDataTables(body: HTMLElement): void {
+  for (const table of body.querySelectorAll('table')) {
+    if (isGenuineDataTable(table)) table.classList.add(DATA_TABLE_CLASS);
+  }
+}
+
+/**
+ * Write out the merged cells of every data table, last table first, so one nested in a
+ * cell is expanded before that cell is repeated.
+ */
+function expandDataTables(body: HTMLElement): void {
+  for (const table of body.querySelectorAll('table').reverse()) {
+    if (table.classList.contains(DATA_TABLE_CLASS)) expandDataTable(table);
+  }
+}
+
 /**
  * Flatten numbering layout tables to inline-marked block text, innermost-first so
  * a nested point is already collapsed when its parent row is rebuilt. Genuine data
@@ -184,19 +186,22 @@ function flattenLayoutTables(node: HTMLElement): void {
   for (const child of [...node.childNodes]) {
     if (child instanceof HTMLElement) flattenLayoutTables(child);
   }
-  if (isTag(node, 'table') && !isGenuineDataTable(node)) {
+  if (isTag(node, 'table') && !node.classList.contains(DATA_TABLE_CLASS)) {
     node.replaceWith(flattenNumberingTable(node));
   }
 }
 
 /**
  * Whether a table carries tabular data (→ GFM) rather than numbering layout
- * (→ flattened text). CONVEX marks real tables `class="oj-table"`; for class-less
- * tables, a wide lead column (or, when no `<col>` widths exist, rows that don't all
- * begin with a short ordinal marker) signals genuine data.
+ * (→ flattened text). CONVEX marks an Official Journal data table `class="oj-table"`.
+ * A consolidated text gives its tables no class, but draws a data grid with
+ * `border="1"` and a layout with `border="0"`, so a bordered table is data however
+ * narrow its lead column (#262). For the rest, a wide lead column (or, when no `<col>`
+ * widths exist, rows that don't all begin with a short ordinal marker) signals data.
  */
 function isGenuineDataTable(table: HTMLElement): boolean {
   if (/\boj-table\b/.test(table.getAttribute('class') ?? '')) return true;
+  if (table.getAttribute('border') === '1') return true;
   const leadPct = leadColWidthPct(table);
   if (leadPct !== null) return leadPct > LAYOUT_LEAD_COL_MAX_PCT;
   return !allRowsLeadWithMarker(table);
@@ -324,30 +329,6 @@ function labelMarkup(node: HTMLElement): string {
 
 function isBlankText(node: Node): boolean {
   return node.nodeType === NodeType.TEXT_NODE && node.text.trim() === '';
-}
-
-function isTag(node: Node, tag: string): node is HTMLElement {
-  return node instanceof HTMLElement && node.rawTagName?.toLowerCase() === tag;
-}
-
-function directChildrenByTag(node: HTMLElement, tags: readonly string[]): HTMLElement[] {
-  return node.childNodes.filter(
-    (child): child is HTMLElement =>
-      child.nodeType === NodeType.ELEMENT_NODE &&
-      tags.includes((child as HTMLElement).rawTagName?.toLowerCase()),
-  );
-}
-
-/** A table's own rows (direct `<tr>`, plus those under its direct sections) — never nested tables'. */
-function directRows(table: HTMLElement): HTMLElement[] {
-  const sections = directChildrenByTag(table, ['tbody', 'thead', 'tfoot']);
-  const rows = sections.flatMap((section) => directChildrenByTag(section, ['tr']));
-  rows.push(...directChildrenByTag(table, ['tr']));
-  return rows;
-}
-
-function directCells(row: HTMLElement): HTMLElement[] {
-  return directChildrenByTag(row, ['td', 'th']);
 }
 
 function escapeHtml(value: string): string {

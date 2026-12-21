@@ -141,10 +141,10 @@ Article 1
 
 1\\. This Regulation lays down rules relating to the protection of natural persons.
 
-| CN code | Description            |
-| ------- | ---------------------- |
-| 0203    | Meat of swine          |
-| 0204    | Meat of sheep or goats |"
+| CN code | Description |
+| --- | --- |
+| 0203 | Meat of swine |
+| 0204 | Meat of sheep or goats |"
 `;
 
 exports[`conversion output on every act fixture > amending act 1`] = `
@@ -292,7 +292,7 @@ ANNEX
 exports[`conversion output on every act fixture > nested data table 1`] = `
 "7\\. The indication shall be given in the following terms:
 
-| Language | Term        |
-| -------- | ----------- |
-| English  | formed meat |"
+| Language | Term |
+| --- | --- |
+| English | formed meat |"
 `;

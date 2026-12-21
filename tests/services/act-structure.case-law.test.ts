@@ -14,7 +14,6 @@ import {
   parseDocumentStructure,
 } from '@/services/eurlex-content/act-structure.js';
 import type { EurLexLanguage } from '@/services/eurlex-content/eurlex-content-service.js';
-import { htmlToMarkdown } from '@/services/eurlex-content/html-to-markdown.js';
 import { AI_ACT_HEADINGS, actHtml } from '../fixtures/eurlex-act-headings.js';
 import {
   AG_OPINION_COJ,
@@ -32,6 +31,7 @@ import {
   ORDER_WORD,
 } from '../fixtures/eurlex-case-law.js';
 import { bestCpuMs, CPU_TIMED_TEST_TIMEOUT_MS } from '../helpers/cpu-time.js';
+import { htmlToMarkdown } from '../helpers/markdown.js';
 
 const GOOGLE_SPAIN_EN = [
   'Legal context',

@@ -44,7 +44,7 @@ import { parse } from 'node-html-parser';
 import type { ServerConfig } from '@/config/server-config.js';
 import { type ActHeading, readDocumentStructure } from './act-structure.js';
 import { readFormexPackage } from './formex-package.js';
-import { htmlToMarkdown } from './html-to-markdown.js';
+import { convertBody } from './html-to-markdown.js';
 
 /**
  * Output formats a caller can request. `markdown` is not served by EUR-Lex — it is
@@ -204,6 +204,14 @@ const BODY_CACHE_TTL_MS = 60 * 60 * 1000;
  */
 const BODY_CACHE_MAX_CHARS = 16_000_000;
 
+/** What an available body leaves out, counted across the full source. */
+export interface ContentOmissions {
+  /** Embedded images a Markdown body only marks (#255); absent when it marks none. */
+  images?: number;
+  /** Tables CELLAR's legacy HTML replaces with a text marker; 0 when only images are missing. */
+  tables: number;
+}
+
 /**
  * An available body as a call serves it: the text in the requested format, the
  * language it was served in, and for Markdown the heading list and boundaries read
@@ -213,7 +221,7 @@ interface ServedBody {
   alternativeRepresentations?: { format: 'pdf'; language: EurLexLanguage; url: string }[];
   boundaries?: number[];
   content: string;
-  contentOmissions?: { tables: number };
+  contentOmissions?: ContentOmissions;
   headings?: ActHeading[];
   language: EurLexLanguage;
   languageFallback?: string;
@@ -226,7 +234,9 @@ interface ServedBody {
  * from the ones it quotes (#106), to find a case-law body's section headings
  * (#117), and to find where an act's sections stop (#153) — markup the conversion
  * drops. The CELEX picks the parser, and it keys the cache entry, so a cached
- * structure is always that parser's.
+ * structure is always that parser's. Omissions are counted in the wire body: missing
+ * tables for either HTML-based format, images for Markdown alone, since html keeps
+ * them.
  */
 function renderBody(
   celexNumber: string,
@@ -238,12 +248,15 @@ function renderBody(
   // CELLAR's legacy HTML replaces entire tables with these literal source markers.
   const tables =
     format === 'xml' ? 0 : wire.split('&gt;TABLE&gt;').length + wire.split('>TABLE>').length - 2;
-  const fallback = {
+  const converted = format === 'markdown' ? convertBody(wire) : undefined;
+  const images = converted?.imagesNotShown;
+  const served = {
+    language,
     ...(languageFallback ? { languageFallback } : {}),
-    ...(tables ? { contentOmissions: { tables } } : {}),
+    ...(tables || images ? { contentOmissions: { tables, ...(images ? { images } : {}) } } : {}),
   };
-  if (format !== 'markdown') return { content: wire, language, ...fallback };
-  const content = htmlToMarkdown(wire);
+  if (!converted) return { content: wire, ...served };
+  const content = converted.markdown;
   const { headings, boundaries } = readDocumentStructure(
     celexNumber,
     content,
@@ -251,7 +264,7 @@ function renderBody(
     language,
     wire,
   );
-  return { content, headings, boundaries, language, ...fallback };
+  return { content, headings, boundaries, ...served };
 }
 
 /** Characters an entry retains: its text, fallback note, and heading strings. */
@@ -473,8 +486,8 @@ export interface FetchContentResult {
   boundaries?: number[];
   content: string;
   contentAvailable: boolean;
-  /** Source-level missing tables, independent of the returned character window. */
-  contentOmissions?: { tables: number };
+  /** Set when the body leaves something out, wherever in it that stands. */
+  contentOmissions?: ContentOmissions;
   format: ContentFormat;
   /**
    * Headings of an available `markdown` body, parsed against the wire HTML it was

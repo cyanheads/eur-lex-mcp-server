@@ -13,9 +13,9 @@ import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { eurlex_get_document } from '@/mcp-server/tools/definitions/eurlex-get-document.tool.js';
 import { initEurLexContentService } from '@/services/eurlex-content/eurlex-content-service.js';
-import { htmlToMarkdown } from '@/services/eurlex-content/html-to-markdown.js';
 import { isResolutionQuery, resolutionRows } from '../fixtures/cellar-works.js';
 import { AMENDING_HTML } from '../fixtures/eurlex-amending-act.js';
+import { htmlToMarkdown } from '../helpers/markdown.js';
 
 const mockSparqlQuery = vi.fn();
 
