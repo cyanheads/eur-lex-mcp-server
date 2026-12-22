@@ -26,7 +26,7 @@ describe('embedded images in Markdown (#255)', () => {
     ['an alt that says only "image" (02013R0575-20260101)', 'alt="image"', '[image not shown]'],
     ['an empty alt', 'alt=" "', '[image not shown]'],
     ['no alt', '', '[image not shown]'],
-    ['an alt with markup characters', 'alt="a * &amp; [c_d]"', '[a * & [c_d]: image not shown]'],
+    ['an alt with markup characters', 'alt="a * &amp; [c_d]"', '[a * & (c_d): image not shown]'],
     ['an alt over two lines', 'alt="Figure\n  2"', '[Figure 2: image not shown]'],
   ])('marks %s by its alt text', (_name, alt, expected) => {
     expect(convert(`<p>RW = <img ${alt} src="${DATA}"/>;</p>`)).toEqual({

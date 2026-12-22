@@ -34,9 +34,12 @@ export function markDataImages(node: HTMLElement): number {
   return count;
 }
 
-/** An image's marker, led by its alt text where that says more than "image". */
+/**
+ * An image's marker, led by its alt text where that says more than "image". Brackets
+ * in the alt text become parentheses, so {@link MARKER_RE} ends at the marker's own.
+ */
 function imageMarker(alt: string): string {
-  const text = alt.replace(/\s+/g, ' ').trim();
+  const text = alt.replace(/\s+/g, ' ').replaceAll('[', '(').replaceAll(']', ')').trim();
   return text === '' || text.toLowerCase() === 'image'
     ? '[image not shown]'
     : `[${text}: image not shown]`;

@@ -2488,6 +2488,22 @@ describe('headings beside superscripts, subscripts, and images (#254, #255)', ()
     expect(boundaries).toEqual([md.indexOf('The text.') + 'The text.\n\n'.length]);
   });
 
+  // 02008R1126-20100727 describes its flow charts in alt texts that hold brackets.
+  it('reads past an image whose alt text holds brackets, beside or below a heading', () => {
+    const chart = '<img alt="Consolidate all [Paragraph 15]" src="data:image/jpg;base64,/9j/"/>';
+    const html = inBody([
+      `<p class="oj-ti-art">Article 1 ${chart}</p>`,
+      '<p class="oj-sti-art">Scope</p>',
+      '<p class="oj-ti-art">Article 2</p>',
+      `<p>${chart}</p>`,
+      '<p class="oj-sti-art">Definitions</p>',
+    ]);
+    expect(markdownOutline(html).rows).toEqual([
+      ['Article 1', 'Scope'],
+      ['Article 2', 'Definitions'],
+    ]);
+  });
+
   it('finds a case-law heading that holds a raised run or an image', () => {
     const html = inBody([
       '<h2>Grounds</h2>',
