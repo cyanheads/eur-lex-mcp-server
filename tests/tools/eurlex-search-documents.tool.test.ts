@@ -5451,10 +5451,6 @@ describe('eurlex_search_documents row legislative procedures (#282)', () => {
           },
         ];
       }
-      if (isProceduresBatchQuery(q)) {
-        expect(q).toContain(`<${WORK_UNFLAGGED_CONS}>`);
-        return [];
-      }
       return [];
     });
 
@@ -5465,6 +5461,11 @@ describe('eurlex_search_documents row legislative procedures (#282)', () => {
     expect(result.isError).toBeFalsy();
     const structured = eurlex_search_documents.output.parse(result.structuredContent);
     expect(structured.documents[0]).not.toHaveProperty('procedures');
+    const procQueries = mockQuery.mock.calls
+      .map(([q]) => q as string)
+      .filter(isProceduresBatchQuery);
+    expect(procQueries).toHaveLength(1);
+    expect(procQueries[0]).toContain(`<${WORK_UNFLAGGED_CONS}>`);
 
     expect(eurlex_search_documents.description).toMatch(/legislative procedures/i);
     expect(
