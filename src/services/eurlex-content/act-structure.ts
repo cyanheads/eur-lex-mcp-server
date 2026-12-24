@@ -2998,10 +2998,15 @@ function enclosingParagraphTracker(content: string): (at: number) => number | un
 
 /** Normalize HTML inline prose for Markdown matching: inline tags drop without adding spaces. */
 function paragraphSnippetHtml(inner: string, maxChars = PARAGRAPH_OPENING_CHARS): string {
-  const withoutBreaks = inner.includes('<')
-    ? inner.replace(/<br\b[^<>]*>/gi, ' ').replace(/<[^<>]*>/g, '')
-    : inner;
-  const decoded = withoutBreaks.includes('&') ? decodeEntities(withoutBreaks) : withoutBreaks;
+  let plain = inner;
+  if (plain.includes('<')) {
+    let previous: string;
+    do {
+      previous = plain;
+      plain = plain.replace(/<br\b[^<>]*>/gi, ' ').replace(/<[^<>]*>/g, '');
+    } while (plain !== previous);
+  }
+  const decoded = plain.includes('&') ? decodeEntities(plain) : plain;
   return landmarkText(decoded).slice(0, maxChars).trim();
 }
 

@@ -823,6 +823,15 @@ describe('case-law paragraph selection (#280)', () => {
     expect(both.text.split('Second paragraph inside Legal context.').length - 1).toBe(1);
   });
 
+  it('strips nested inline tags completely when matching paragraph openings in Markdown', () => {
+    const htmlWithNestedTag = `<html><body>
+      <table><tr><td><p class="coj-count" id="point1">1</p></td><td><p class="coj-normal"><scr<script>ipt>Alpha clause settled this point.</p></td></tr></table>
+    </body></html>`;
+    const md = '1 Alpha clause settled this point.\n';
+    const s = readDocumentStructure('62021CJ0340', md, 'markdown', 'EN', htmlWithNestedTag);
+    expect(s.paragraphs?.map((p) => p.number)).toEqual(['1']);
+  });
+
   it(
     'stays linear across adversarial HTML, Markdown, Formex XML, and range inputs (#280)',
     async () => {
