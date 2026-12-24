@@ -1247,7 +1247,7 @@ describe('quoted amending text is not the act’s own structure (#106)', () => {
     expect(labels(parseActStructure(AMENDING_HTML, 'html', 'EN'))).toEqual(
       expect.arrayContaining(OWN),
     );
-    // Formex annexes are not detected at all.
+    // AMENDING_FORMEX carries no <ANNEX> part; its own enacting terms and recitals stay listed.
     expect(labels(parseActStructure(AMENDING_FORMEX, 'xml', 'EN'))).toEqual(
       expect.arrayContaining(OWN.filter((l) => l !== 'ANNEX')),
     );
@@ -1818,10 +1818,9 @@ describe('legacy recitals numbered N) and inflected article keywords (#131)', ()
         'Article 33',
         'Article 34',
       ]);
-      expect(headings.at(-1)).toMatchObject({
-        number: '34',
-        title: 'Tämä direktiivi on osoitettu kaikille jäsenvaltioille.',
-      });
+      expect(headings.find((h) => h.label === 'Article 1')?.title).toBe('Direktiivin tavoite');
+      expect(headings.at(-1)).toMatchObject({ number: '34' });
+      expect(headings.at(-1)?.title).toBeUndefined();
     },
   );
 
@@ -2106,16 +2105,19 @@ describe('headings inside an annex are not the act’s own (#157)', () => {
   const labels = (headings: readonly ActHeading[]) => headings.map((h) => h.label);
 
   describe('Formex', () => {
-    it('skips the titles of an <ANNEX> part: "Section C" is not section 100', () => {
+    it('skips the titles of an <ANNEX> part: "Section C" is not section 100, while outlining the annexes themselves (#157, #273)', () => {
       expect(labels(parseActStructure(AI_ACT_FORMEX, 'xml', 'EN'))).toEqual([
         'CHAPTER XIII',
         'Article 113',
+        'ANNEX VIII',
+        'ANNEX XI',
       ]);
     });
 
-    it('skips the chapters of a consolidated appendix nested in its <CONS.ANNEX>', () => {
+    it('skips the chapters of a consolidated appendix nested in its <CONS.ANNEX>, keeping only the outer annex (#157, #273)', () => {
       expect(labels(parseActStructure(DRONES_CONSOLIDATED_FORMEX, 'xml', 'EN'))).toEqual([
         'Article 23',
+        'ANNEX',
       ]);
     });
 
@@ -2131,13 +2133,15 @@ describe('headings inside an annex are not the act’s own (#157)', () => {
       ].join('');
       expect(labels(parseActStructure(xml, 'xml', 'EN'))).toEqual([
         'Article 1',
+        'ANNEX',
         'CHAPTER II',
         'Article 3',
       ]);
     });
 
     it('leaves an act with no annex part unchanged', () => {
-      expect(labels(parseActStructure(DIRECTIVE_FORMEX, 'xml', 'EN'))).toEqual([
+      const noAnnex = DIRECTIVE_FORMEX.slice(0, DIRECTIVE_FORMEX.indexOf('<ANNEX'));
+      expect(labels(parseActStructure(noAnnex, 'xml', 'EN'))).toEqual([
         'CHAPTER VII',
         'Article 28',
         'Article 29',
@@ -2614,4 +2618,1513 @@ describe('a select sent as one string (#195)', () => {
     },
     CPU_TIMED_TEST_TIMEOUT_MS,
   );
+});
+
+describe('heading title extraction: tables, amendment markers, untitled articles, and quoted classes (#263, #266, #274)', () => {
+  const inBody = (lines: string[]) => `<html><body>\n${lines.join('\n')}\n</body></html>`;
+  const outline = (html: string, language: EurLexLanguage = 'EN') => {
+    const md = htmlToMarkdown(html);
+    return {
+      md,
+      htmlHeadings: parseActStructure(html, 'html', language),
+      mdHeadings: parseActStructure(md, 'markdown', language, html),
+      mdStandalone: parseActStructure(md, 'markdown', language),
+    };
+  };
+
+  describe('annex opening directly with a table (#263)', () => {
+    // Mirrors 32008R0323 and 32026R2265: <p class="oj-doc-ti">ANNEX</p> followed directly by <table>.
+    const TABLE_ANNEX_HTML = inBody([
+      '<p class="oj-ti-art">Article 1</p>',
+      '<p class="oj-normal">The goods described in column 1 of the table set out in the Annex shall be classified.</p>',
+      '<p class="oj-doc-ti" id="d1e32-4-1">ANNEX</p>',
+      '<table width="100%" class="oj-table">',
+      '  <tbody>',
+      '    <tr class="oj-table">',
+      '      <td><p class="oj-tbl-hdr">Description of the goods</p></td>',
+      '      <td><p class="oj-tbl-hdr">Classification (CN code)</p></td>',
+      '      <td><p class="oj-tbl-hdr">Reasons</p></td>',
+      '    </tr>',
+      '    <tr class="oj-table">',
+      '      <td><p class="oj-tbl-txt">An optical apparatus.</p></td>',
+      '      <td><p class="oj-tbl-txt">9013 80 90</p></td>',
+      '      <td><p class="oj-tbl-txt">Classification is determined by General Rules 1 and 6.</p></td>',
+      '    </tr>',
+      '  </tbody>',
+      '</table>',
+    ]);
+
+    // Mirrors 32019R0631 Annex V: title paragraph sits above the table.
+    const TITLED_TABLE_ANNEX_HTML = inBody([
+      '<p class="oj-ti-art">Article 1</p>',
+      '<p class="oj-sti-art">Subject matter</p>',
+      '<p class="oj-normal">Body.</p>',
+      '<p class="oj-doc-ti" id="d1e32-50-1">ANNEX V</p>',
+      '<p id="d1e38-50-1" class="oj-ti-grseq-1">',
+      '  <span class="oj-bold">CORRELATION TABLE</span>',
+      '</p>',
+      '<table width="100%" class="oj-table">',
+      '  <tbody>',
+      '    <tr><td><p class="oj-tbl-hdr">Old</p></td><td><p class="oj-tbl-hdr">New</p></td></tr>',
+      '  </tbody>',
+      '</table>',
+    ]);
+
+    it('leaves an annex opening directly with a table untitled in html, aligned Markdown, and standalone Markdown', () => {
+      const { md, htmlHeadings, mdHeadings, mdStandalone } = outline(TABLE_ANNEX_HTML);
+      for (const headings of [htmlHeadings, mdHeadings, mdStandalone]) {
+        const annex = headings.find((h) => h.kind === 'annex');
+        expect(annex).toMatchObject({ kind: 'annex', number: '', label: 'ANNEX' });
+        expect(annex?.title).toBeUndefined();
+      }
+      // Offsets and selection stay intact.
+      const htmlAnnex = htmlHeadings.find((h) => h.kind === 'annex')!;
+      expect(htmlAnnex.offset).toBe(TABLE_ANNEX_HTML.indexOf('<p class="oj-doc-ti"'));
+      expect(
+        extractSections(TABLE_ANNEX_HTML, htmlHeadings, { annexes: 'ANNEX' }, 'EN').text,
+      ).toContain('Description of the goods');
+      expect(extractSections(md, mdHeadings, { annexes: 'ANNEX' }, 'EN').text).toContain(
+        'Description of the goods',
+      );
+    });
+
+    it('keeps the title of an annex whose title sits above its table', () => {
+      const { htmlHeadings, mdHeadings, mdStandalone } = outline(TITLED_TABLE_ANNEX_HTML);
+      for (const headings of [htmlHeadings, mdHeadings, mdStandalone]) {
+        expect(headings.find((h) => h.kind === 'annex')).toMatchObject({
+          label: 'ANNEX V',
+          title: 'CORRELATION TABLE',
+        });
+      }
+    });
+
+    it('skips a leading modref before rejecting a table that immediately follows it (#266 + #263)', () => {
+      const html = inBody([
+        '<p class="title-annex-1">ANNEX</p>',
+        '<p class="modref">',
+        '  <a href="http://publications.europa.eu/resource/celex/32020R0001"',
+        '     onclick="window.open(this.href,\'_blank\'); return false;"',
+        '     title="32020R0001: REPLACED"',
+        '     >▼M3</a>',
+        '</p>',
+        '<table class="oj-table"><tbody><tr><td><p>Col A</p></td><td><p>Col B</p></td></tr></tbody></table>',
+      ]);
+      const { htmlHeadings, mdHeadings, mdStandalone } = outline(html);
+      for (const headings of [htmlHeadings, mdHeadings, mdStandalone]) {
+        expect(headings).toHaveLength(1);
+        expect(headings[0]?.label).toBe('ANNEX');
+        expect(headings[0]?.title).toBeUndefined();
+      }
+    });
+  });
+
+  describe('amendment markers above heading titles (#266)', () => {
+    const modref = (celex: string, label: string, action = 'REPLACED', tail = '') => [
+      '<p class="modref">',
+      `  <a href="http://publications.europa.eu/resource/celex/${celex}"`,
+      '     onclick="window.open(this.href,\'_blank\'); return false;"',
+      `     title="${celex}: ${action}"`,
+      `     >${label}</a>${tail}`,
+      '</p>',
+    ];
+
+    const LONG_TITLE =
+      'Requirements for assessing the effect of unfunded credit protection for exposures to central governments and central banks, exposures to regional governments, local authorities and public sector entities, and exposures to corporates, where own estimates of LGD are used and for retail exposures';
+
+    const MODREF_HTML = inBody([
+      '<p class="title-division-1">CHAPTER 6</p>',
+      ...modref('32019R0876', '▼M8'),
+      '<p class="title-division-2">General requirements for own funds and eligible liabilities</p>',
+      '<p class="title-division-1">Section 5</p>',
+      ...modref('32010L0045', '▼M9'),
+      '<p class="title-division-2">Paper invoices and electronic invoices</p>',
+      '<p class="title-article-norm">Article 73</p>',
+      ...modref('32019R0876', '▼M8'),
+      '<div class="eli-title" id="art_73.tit_1">',
+      '  <p class="stitle-article-norm">Distributions on instruments</p>',
+      '</div>',
+      '<p class="norm">Article 73 body.</p>',
+      '<p class="title-article-norm">Article 183</p>',
+      ...modref('32024R1623', '▼M17'),
+      '<div class="eli-title" id="art_183.tit_1">',
+      `  <p class="stitle-article-norm">${LONG_TITLE}</p>`,
+      '</div>',
+      '<p class="norm">Article 183 body.</p>',
+      '<p class="title-article-norm">Article 15</p>',
+      ...modref('32009L0162', '▼M7'),
+      '<div class="norm"><span class="no-parag">1.</span><div class="norm inline-element">Electricity shall be treated as tangible property.</div></div>',
+      '<p class="title-article-norm">Article 16</p>',
+      ...modref('32019R2033', '▼M9', 'DELETED', ' —————'),
+      '<p class="title-article-norm">Article 17</p>',
+      ...modref('32013R0575R%2802%29', '▼C2', 'REPLACED'),
+      ...modref('32024R1623', '►M17', 'INSERTED'),
+      '<p class="stitle-article-norm">Consecutive markers skipped</p>',
+      '<p class="title-annex-1">ANNEX III</p>',
+      ...modref('32022L0542', '▼M28 M32'),
+      '<p class="title-annex-2">LIST OF SUPPLIES OF GOODS AND SERVICES</p>',
+      '<p class="title-annex-1">ANNEX X</p>',
+      ...modref('12012J%2FACT', '▼A1'),
+      '<p class="title-annex-2">LIST OF TRANSACTIONS COVERED BY THE DEROGATIONS</p>',
+    ]);
+
+    it('skips multi-line modref blocks across all four heading kinds, preserving >200-char untitled and untitled articles', () => {
+      const { md, htmlHeadings, mdHeadings, mdStandalone } = outline(MODREF_HTML);
+      const expected = [
+        ['CHAPTER 6', 'General requirements for own funds and eligible liabilities'],
+        ['Section 5', 'Paper invoices and electronic invoices'],
+        ['Article 73', 'Distributions on instruments'],
+        ['Article 183', undefined],
+        ['Article 15', undefined],
+        ['Article 16', undefined],
+        ['Article 17', 'Consecutive markers skipped'],
+        ['ANNEX III', 'LIST OF SUPPLIES OF GOODS AND SERVICES'],
+        ['ANNEX X', 'LIST OF TRANSACTIONS COVERED BY THE DEROGATIONS'],
+      ];
+      expect(htmlHeadings.map((h) => [h.label, h.title])).toEqual(expected);
+      expect(mdHeadings.map((h) => [h.label, h.title])).toEqual(expected);
+      expect(mdStandalone.map((h) => [h.label, h.title])).toEqual(expected);
+      // Offsets and selection remain exact.
+      expect(extractSections(MODREF_HTML, htmlHeadings, { articles: '73' }, 'EN').text).toContain(
+        'Article 73 body.',
+      );
+      expect(extractSections(md, mdHeadings, { articles: '73' }, 'EN').text).toContain(
+        'Article 73 body.',
+      );
+    });
+
+    it('skips bare unlinked amendment markers in standalone Markdown', () => {
+      const md = [
+        'CHAPTER 6',
+        '',
+        '▼M28 M32',
+        '',
+        'Special schemes',
+        '',
+        'Article 1',
+        '',
+        '►M8',
+        '',
+        'Scope',
+        '',
+        'ANNEX X',
+        '',
+        '▼A1',
+        '',
+        'Derogations',
+      ].join('\n');
+      expect(parseActStructure(md, 'markdown', 'EN').map((h) => [h.label, h.title])).toEqual([
+        ['CHAPTER 6', 'Special schemes'],
+        ['Article 1', 'Scope'],
+        ['ANNEX X', 'Derogations'],
+      ]);
+    });
+  });
+
+  describe('articles without subtitles and treaty parenthesized subtitles (#274)', () => {
+    it('classed headings take title only from subtitle classes and keep digit-leading classed subtitles', () => {
+      const html = inBody([
+        '<p class="title-article-norm">Article 1</p>',
+        '<div class="norm"><span class="no-parag">1.</span><div class="norm inline-element">This Directive establishes VAT.</div></div>',
+        '<p class="oj-ti-art">Article 2</p>',
+        '<p class="oj-normal">Definitions</p>',
+        // Multi-line ti-art as in 31993L0013
+        '<p id="d1e196-29-1" class="ti-art">',
+        '  <span class="italic">Article 3</span>',
+        '</p>',
+        '<p class="normal">For the purposes of this Directive:</p>',
+        // Multi-line stitle-article-norm as in 02013R0575-20260101
+        '<p class="title-article-norm">Article 4</p>',
+        '<p class="stitle-article-norm">',
+        '  <span class="italics">De minimis</span> and weighting for foreign exchange risk</p>',
+        // Digit-leading classed subtitle as in 02013R0575-20260101 (35 real ones)
+        '<p class="title-article-norm">Article 5</p>',
+        '<div class="eli-title"><p class="stitle-article-norm">0 % available stable funding factor</p></div>',
+        '<p class="norm">Body.</p>',
+        '<p class="oj-ti-art">Article 6</p>',
+        '<p class="oj-sti-art">100 % available stable funding factor</p>',
+      ]);
+      const { htmlHeadings, mdHeadings } = outline(html);
+      const expected = [
+        ['Article 1', undefined],
+        ['Article 2', undefined],
+        ['Article 3', undefined],
+        ['Article 4', 'De minimis and weighting for foreign exchange risk'],
+        ['Article 5', '0 % available stable funding factor'],
+        ['Article 6', '100 % available stable funding factor'],
+      ];
+      expect(htmlHeadings.map((h) => [h.label, h.title])).toEqual(expected);
+      expect(mdHeadings.map((h) => [h.label, h.title])).toEqual(expected);
+    });
+
+    it('drops parenthesized article subtitles in every language while keeping real subtitles and non-article parens', () => {
+      const enHtml = inBody([
+        '<p class="ti-art">Article 8</p>',
+        '<p class="sti-art">',
+        '  <span class="sp-normal">(ex Article 3(2) TEC)</span>',
+        '</p>',
+        '<p class="normal">In all its activities, the Union shall aim to eliminate inequalities.</p>',
+        '<p class="ti-art">Article 1</p>',
+        '<p class="sti-art">The European System of Central Banks</p>',
+        '<p class="oj-doc-ti">ANNEX I</p>',
+        '<p class="oj-ti-grseq-1">(Consolidated list)</p>',
+      ]);
+      const { htmlHeadings, mdHeadings, mdStandalone } = outline(enHtml);
+      const expected = [
+        ['Article 8', undefined],
+        ['Article 1', 'The European System of Central Banks'],
+        ['ANNEX I', '(Consolidated list)'],
+      ];
+      expect(htmlHeadings.map((h) => [h.label, h.title])).toEqual(expected);
+      expect(mdHeadings.map((h) => [h.label, h.title])).toEqual(expected);
+      expect(mdStandalone.map((h) => [h.label, h.title])).toEqual(expected);
+
+      const deHtml = inBody([
+        '<p class="ti-art">Artikel 8</p>',
+        '<p class="sti-art">(ex-Artikel 3 Absatz 2 EGV)</p>',
+        '<p class="ti-art">Artikel 1</p>',
+        '<p class="sti-art">Das Europäische System der Zentralbanken</p>',
+      ]);
+      expect(outline(deHtml, 'DE').htmlHeadings.map((h) => [h.label, h.title])).toEqual([
+        ['Article 8', undefined],
+        ['Article 1', 'Das Europäische System der Zentralbanken'],
+      ]);
+    });
+
+    it('aligns Markdown title verdicts past a TOC table whose cells repeat real heading numbers (12016E/TXT DE)', () => {
+      const deHtml = inBody([
+        '<table><tbody>',
+        '  <tr><td><p>Kapitel 1</p></td><td><p>Die Organe</p></td></tr>',
+        '  <tr><td><p>Artikel 236</p></td><td><p>153</p></td></tr>',
+        '</tbody></table>',
+        '<p class="ti-section-1">KAPITEL 1</p>',
+        '<p class="ti-section-2">DIE ORGANE</p>',
+        '<p id="d1e7709-1-1" class="ti-art">Artikel 236</p>',
+        '<p class="normal">Der Europäische Rat erlässt mit qualifizierter Mehrheit</p>',
+        '<table><tbody><tr><td><p>a)</p></td><td><p>einen Beschluss;</p></td></tr></tbody></table>',
+      ]);
+      const { htmlHeadings, mdHeadings } = outline(deHtml, 'DE');
+      const expected = [
+        ['CHAPTER 1', 'DIE ORGANE'],
+        ['Article 236', undefined],
+      ];
+      expect(htmlHeadings.map((h) => [h.label, h.title])).toEqual(expected);
+      expect(mdHeadings.map((h) => [h.label, h.title])).toEqual(expected);
+    });
+
+    it('unclassed article headings keep real subtitles and reject body lines (leading digit/( or trailing . : ; ,)', () => {
+      const html = inBody([
+        '<p>Article 1</p>',
+        '<p>Scope and aim</p>',
+        '<p>1. Body text.</p>',
+        '<p class="normal">Article 2</p>',
+        '<p class="normal">For the purposes of this Directive:</p>',
+        '<p>Article 3</p>',
+        '<p>1. Member States shall ensure</p>',
+        '<p>Article 4</p>',
+        '<p>(ex Article 6 TEC)</p>',
+        '<p>Article 5</p>',
+        '<p>This Directive is addressed to the Member States.</p>',
+        '<p>Article 6</p>',
+        '<p>The following rules apply;</p>',
+        '<p>Article 7</p>',
+        '<p>Without prejudice to national law,</p>',
+        '<p>Article 8</p>',
+        '<p>&quot;Mere conduit&quot;</p>',
+      ]);
+      const { htmlHeadings, mdHeadings, mdStandalone } = outline(html);
+      const expected = [
+        ['Article 1', 'Scope and aim'],
+        ['Article 2', undefined],
+        ['Article 3', undefined],
+        ['Article 4', undefined],
+        ['Article 5', undefined],
+        ['Article 6', undefined],
+        ['Article 7', undefined],
+        ['Article 8', '"Mere conduit"'],
+      ];
+      expect(htmlHeadings.map((h) => [h.label, h.title])).toEqual(expected);
+      expect(mdHeadings.map((h) => [h.label, h.title])).toEqual(expected);
+      expect(mdStandalone.map((h) => [h.label, h.title])).toEqual(expected);
+    });
+
+    it('leaves Formex XML article subtitles unchanged', () => {
+      const xml =
+        '<ACT><ENACTING.TERMS><ARTICLE IDENTIFIER="001"><TI.ART>Article 1</TI.ART><STI.ART>(ex Article 6 TEC)</STI.ART></ARTICLE><ARTICLE IDENTIFIER="002"><TI.ART>Article 2</TI.ART><ALINEA>Body.</ALINEA></ARTICLE></ENACTING.TERMS></ACT>';
+      expect(parseActStructure(xml, 'xml', 'EN').map((h) => [h.label, h.title])).toEqual([
+        ['Article 1', '(ex Article 6 TEC)'],
+        ['Article 2', undefined],
+      ]);
+    });
+  });
+
+  describe('quoted articles outside tables (title-article-quoted)', () => {
+    // Mirrors 02013R0575-20260101 Articles 50a–50d placed in div.grid-list-column-2 outside <table>.
+    const QUOTED_HTML = inBody([
+      '<p class="title-article-norm">Article 520</p>',
+      '<div class="eli-title"><p class="stitle-article-norm">Amendment of Regulation (EU) No 648/2012</p></div>',
+      '<div class="grid-list-column-2">',
+      '  <p class="norm">the following Chapter is added in Title IV:</p>',
+      '  <p class="title-article-quoted">Article 50a</p>',
+      '  <p class="stitle-article-quoted">Calculation of K<span class="subscript">CCP</span></p>',
+      '  <p class="norm">Quoted 50a body.</p>',
+      '  <p class="title-article-quoted">',
+      '    <span>Article 50b</span>',
+      '  </p>',
+      '  <p class="stitle-article-quoted">General rules</p>',
+      '  <p class="norm">Quoted 50b body.</p>',
+      '</div>',
+      '<p class="norm">Own Article 520 tail.</p>',
+      '<p class="title-article-norm">Article 521</p>',
+      '<div class="eli-title"><p class="stitle-article-norm">Entry into force</p></div>',
+      '<p class="norm">Body 521.</p>',
+    ]);
+
+    it('excludes title-article-quoted from html and aligned Markdown outlines, keeping enclosing article spans whole', () => {
+      const { md, htmlHeadings, mdHeadings } = outline(QUOTED_HTML);
+      const expected = [
+        ['Article 520', 'Amendment of Regulation (EU) No 648/2012'],
+        ['Article 521', 'Entry into force'],
+      ];
+      expect(htmlHeadings.map((h) => [h.label, h.title])).toEqual(expected);
+      expect(mdHeadings.map((h) => [h.label, h.title])).toEqual(expected);
+
+      for (const [content, headings] of [
+        [QUOTED_HTML, htmlHeadings],
+        [md, mdHeadings],
+      ] as const) {
+        const own = extractSections(content, headings, { articles: '520' }, 'EN');
+        expect(own.matched).toEqual(['Article 520']);
+        expect(own.text).toContain('Quoted 50a body.');
+        expect(own.text).toContain('Own Article 520 tail.');
+        expect(own.text).not.toContain('Body 521.');
+        expect(extractSections(content, headings, { articles: '50a,50b' }, 'EN').missed).toEqual([
+          'Article 50A',
+          'Article 50B',
+        ]);
+      }
+    });
+  });
+
+  describe('linear-time bounds on new paragraph and modref scanners', () => {
+    const fill = (unit: string, n: number) => unit.repeat(Math.ceil(n / unit.length)).slice(0, n);
+
+    it.each<[string, (n: number) => [string, ContentFormat]]>([
+      [
+        'unclosed <p class="modref openers',
+        (n) => [`<p>Article 1</p>\n${fill('<p class="modref ', n)}`, 'html'],
+      ],
+      [
+        'repeated modref paragraphs',
+        (n) => [`<p>Article 1</p>\n${fill('<p class="modref">▼M8</p>\n', n)}<p>Title</p>`, 'html'],
+      ],
+      [
+        'one unclosed <p with repeated class=',
+        (n) => [`<p>Article 1</p>\n<p ${fill('class= ', n)}`, 'html'],
+      ],
+      [
+        'one long line ending in newline (html)',
+        (n) => [`<p>Article 1</p>\n<p>${'a'.repeat(n)}\n</p>`, 'html'],
+      ],
+      [
+        'repeated CRLF blank lines (html)',
+        (n) => [`<p>Article 1</p>\n${fill('  \r\n', n)}<p>Title</p>`, 'html'],
+      ],
+      ['unclosed Markdown modref link', (n) => [`Article 1\n\n[▼M8](${'a'.repeat(n)}`, 'markdown']],
+      ['repeated Markdown modref tokens', (n) => [`Article 1\n\n▼${fill('M1 ', n)}!`, 'markdown']],
+      [
+        'repeated CRLF blank lines (markdown)',
+        (n) => [`Article 1\n\n${fill('  \r\n', n)}Title`, 'markdown'],
+      ],
+      [
+        'one long line ending in newline (markdown)',
+        (n) => [`Article 1\n\n${'a'.repeat(n)}\n`, 'markdown'],
+      ],
+    ])(
+      'stays linear on %s',
+      (_label, build) =>
+        expectLinearReads((n) => {
+          const [content, format] = build(n);
+          return () => parseActStructure(content, format, 'EN');
+        }),
+      CPU_TIMED_TEST_TIMEOUT_MS,
+    );
+  });
+});
+
+describe('subdivision IDs, inserted articles, lettered divisions, and two-line headings (#270, #271, #272)', () => {
+  const inBody = (lines: string[]) => `<html><body>\n${lines.join('\n')}\n</body></html>`;
+  const outline = (html: string, language: EurLexLanguage = 'EN') => {
+    const md = htmlToMarkdown(html);
+    return {
+      md,
+      htmlHeadings: parseActStructure(html, 'html', language),
+      mdHeadings: parseActStructure(md, 'markdown', language, html),
+      mdStandalone: parseActStructure(md, 'markdown', language),
+    };
+  };
+
+  describe('inserted articles and HTML subdivision IDs (#270)', () => {
+    // Mirrors 02013R0575-20260626 (CRR) two-letter articles and 02006L0112-20250414 (VAT) 369za–369zc.
+    const TWO_LETTER_HTML = inBody([
+      '<div class="eli-subdivision" id="art_325z">',
+      '  <p class="title-article-norm">Article 325z</p>',
+      '  <div class="eli-title" id="art_325z.tit_1"><p class="stitle-article-norm">Jump-to-default amounts</p></div>',
+      '  <p class="norm">Body 325z.</p>',
+      '</div>',
+      '<div class="eli-subdivision" id="art_325aa">',
+      '  <p class="title-article-norm">Article 325aa</p>',
+      '  <div class="eli-title" id="art_325aa.tit_1"><p class="stitle-article-norm">Calculation of the own funds requirement</p></div>',
+      '  <p class="norm">Body 325aa.</p>',
+      '</div>',
+      '<div id="prt_III.tis_IV.cpt_1A.sct_5.sbs_3">',
+      '  <p class="title-division-1"><span class="expanded">Subsection 3</span></p>',
+      '  <div class="eli-subdivision" id="art_325az">',
+      '    <p class="title-article-norm">Article 325az</p>',
+      '    <div class="eli-title" id="art_325az.tit_1"><p class="stitle-article-norm">Internal model approach</p></div>',
+      '    <p class="norm">Body 325az.</p>',
+      '  </div>',
+      '</div>',
+      '<div class="eli-subdivision" id="art_369za">',
+      '  <p class="title-article-norm">Article 369za</p>',
+      '  <p class="norm">By way of derogation from Article 94(2), Member States may provide.</p>',
+      '</div>',
+    ]);
+
+    const TWO_LETTER_XML = [
+      '<ACT><ENACTING.TERMS>',
+      '<ARTICLE IDENTIFIER="325Z"><TI.ART>Article 325z</TI.ART><STI.ART>Jump-to-default amounts</STI.ART><ALINEA>Body 325z.</ALINEA></ARTICLE>',
+      '<ARTICLE IDENTIFIER="325AA"><TI.ART>Article 325aa</TI.ART><STI.ART>Calculation of the own funds requirement</STI.ART><ALINEA>Body 325aa.</ALINEA></ARTICLE>',
+      '<ARTICLE IDENTIFIER="325AZ"><TI.ART>Article 325az</TI.ART><STI.ART>Internal model approach</STI.ART><ALINEA>Body 325az.</ALINEA></ARTICLE>',
+      '<ARTICLE><TI.ART>Article 369za</TI.ART><ALINEA>Body 369za.</ALINEA></ARTICLE>',
+      '</ENACTING.TERMS></ACT>',
+    ].join('');
+
+    it('outlines and selects two-letter articles in html, aligned Markdown, standalone Markdown, and xml', () => {
+      const { md, htmlHeadings, mdHeadings, mdStandalone } = outline(TWO_LETTER_HTML);
+      const expected = [
+        ['Article 325Z', 'Jump-to-default amounts'],
+        ['Article 325AA', 'Calculation of the own funds requirement'],
+        ['Article 325AZ', 'Internal model approach'],
+        ['Article 369ZA', undefined],
+      ];
+      expect(htmlHeadings.map((h) => [h.label, h.title])).toEqual(expected);
+      expect(mdHeadings.map((h) => [h.label, h.title])).toEqual(expected);
+      expect(mdStandalone.map((h) => [h.label, h.title])).toEqual(expected);
+
+      const xmlHeadings = parseActStructure(TWO_LETTER_XML, 'xml', 'EN');
+      expect(xmlHeadings.map((h) => [h.label, h.title])).toEqual(expected);
+
+      for (const [content, headings] of [
+        [TWO_LETTER_HTML, htmlHeadings],
+        [md, mdHeadings],
+        [TWO_LETTER_XML, xmlHeadings],
+      ] as const) {
+        const z = extractSections(content, headings, { articles: '325z' }, 'EN');
+        expect(z.matched).toEqual(['Article 325Z']);
+        expect(z.text).toContain('Body 325z.');
+        expect(z.text).not.toContain('Body 325aa.');
+
+        const az = extractSections(content, headings, { articles: '325az,369za' }, 'EN');
+        expect(az).toMatchObject({
+          matched: ['Article 325AZ', 'Article 369ZA'],
+          missed: [],
+        });
+        expect(az.text).toContain('Body 325az.');
+      }
+    });
+
+    it.each<[EurLexLanguage, string, string, string[], string[]]>([
+      [
+        'FR',
+        '<p class="title-article-norm">Article 21</p>',
+        '<p class="title-article-norm">Article\u00a021\u00a0<span class="norm">bis</span>\n</p>',
+        ['21a', '21 bis', '21bis', 'Article 21 bis', '21  BIS'],
+        ['21'],
+      ],
+      [
+        'ES',
+        '<p class="title-article-norm">Artículo 21</p>',
+        '<p class="title-article-norm">Artículo 21 <span class="norm">bis</span>\n</p>',
+        ['21a', '21 bis', 'Artículo 21 bis'],
+        ['21'],
+      ],
+      [
+        'IT',
+        '<p class="title-article-norm">Articolo 21</p>',
+        '<p class="title-article-norm">Articolo 21\u00a0<span class="norm">bis</span>\n</p>',
+        ['21a', '21 bis', 'Articolo 21 bis'],
+        ['21'],
+      ],
+      [
+        'NL',
+        '<p class="title-article-norm">Artikel 21</p>',
+        '<p class="title-article-norm">Artikel\u00a021\u00a0bis</p>',
+        ['21a', '21 bis', 'Artikel 21 bis'],
+        ['21'],
+      ],
+      [
+        'PT',
+        '<p class="title-article-norm">Artigo 21.<span class="superscript">o</span>\n</p>',
+        '<p class="title-article-norm">Artigo 21.<span class="superscript">o</span>-A</p>',
+        ['21a', '21.o-A', '21.º-A', 'Artigo 21.o-A'],
+        ['21'],
+      ],
+      [
+        'HR',
+        '<p class="title-article-norm">Članak 21.</p>',
+        '<p class="title-article-norm">Članak\u00a021.a</p>',
+        ['21a', '21.a', 'Članak 21.a'],
+        ['21'],
+      ],
+      [
+        'FI',
+        '<p class="title-article-norm">21 artikla</p>',
+        '<p class="title-article-norm">21\u00a0a artikla</p>',
+        ['21a', '21 a', '21 a artikla'],
+        ['21'],
+      ],
+      [
+        'LV',
+        '<p class="title-article-norm">21. pants</p>',
+        '<p class="title-article-norm">21.a\u00a0pants</p>',
+        ['21a', '21.a', '21.a pants'],
+        ['21'],
+      ],
+      [
+        'EL',
+        '<p class="title-article-norm">Άρθρο 21</p>',
+        '<p class="title-article-norm">Άρθρο 21α</p>',
+        ['21a', '21α', 'Άρθρο 21α'],
+        ['21'],
+      ],
+      [
+        'BG',
+        '<p class="title-article-norm">Член 21</p>',
+        '<p class="title-article-norm">Член 21а</p>',
+        ['21a', '21а', 'Член 21а'],
+        ['21'],
+      ],
+    ])(
+      '%s: outlines inserted article via subdivision ID and selects by neutral or printed number in html and aligned Markdown',
+      (language, p21, p21a, selectorsFor21a, selectorsFor21) => {
+        const html = inBody([
+          '<div class="eli-subdivision" id="art_21">',
+          `  ${p21}`,
+          '  <div class="eli-title" id="art_21.tit_1"><p class="stitle-article-norm">Base title</p></div>',
+          '  <p class="norm">Body twenty-one.</p>',
+          '</div>',
+          '<div class="eli-subdivision" id="art_21a">',
+          `  ${p21a}`,
+          '  <div class="eli-title" id="art_21a.tit_1"><p class="stitle-article-norm">Inserted title</p></div>',
+          '  <p class="norm">Body twenty-one-a.</p>',
+          '</div>',
+        ]);
+        const { md, htmlHeadings, mdHeadings } = outline(html, language);
+        const expected = [
+          ['Article 21', 'Base title'],
+          ['Article 21A', 'Inserted title'],
+        ];
+        expect(htmlHeadings.map((h) => [h.label, h.title])).toEqual(expected);
+        expect(mdHeadings.map((h) => [h.label, h.title])).toEqual(expected);
+
+        for (const [content, headings] of [
+          [html, htmlHeadings],
+          [md, mdHeadings],
+        ] as const) {
+          for (const sel of selectorsFor21) {
+            const base = extractSections(content, headings, { articles: sel }, language);
+            expect(base.matched).toEqual(['Article 21']);
+            expect(base.text).toContain('Body twenty-one.');
+            expect(base.text).not.toContain('Body twenty-one-a.');
+          }
+          for (const sel of selectorsFor21a) {
+            const ins = extractSections(content, headings, { articles: sel }, language);
+            expect(ins.matched).toEqual(['Article 21A']);
+            expect(ins.missed).toEqual([]);
+            expect(ins.text).toContain('Body twenty-one-a.');
+            expect(ins.text).not.toContain('Body twenty-one.');
+          }
+        }
+      },
+    );
+
+    it('PT: handles multi-line Artigo 8.o / A without duplicating Article 8 or capturing "A" as title', () => {
+      const html = inBody([
+        '<div class="eli-subdivision" id="art_8">',
+        '  <p class="title-article-norm">Artigo 8.<span class="superscript">o</span></p>',
+        '  <div class="eli-title" id="art_8.tit_1"><p class="stitle-article-norm">Autorização</p></div>',
+        '  <p class="norm">Body eight.</p>',
+        '</div>',
+        '<div class="eli-subdivision" id="art_8a">',
+        '  <p class="title-article-norm">Artigo 8.<span class="superscript">o</span>',
+        '     <span class="italics">A</span>',
+        '  </p>',
+        '  <div class="eli-title" id="art_8a.tit_1"><p class="stitle-article-norm">Requisitos específicos</p></div>',
+        '  <p class="norm">Body eight-a.</p>',
+        '</div>',
+      ]);
+      const { md, htmlHeadings, mdHeadings } = outline(html, 'PT');
+      const expected = [
+        ['Article 8', 'Autorização'],
+        ['Article 8A', 'Requisitos específicos'],
+      ];
+      expect(htmlHeadings.map((h) => [h.label, h.title])).toEqual(expected);
+      expect(mdHeadings.map((h) => [h.label, h.title])).toEqual(expected);
+
+      for (const [content, headings] of [
+        [html, htmlHeadings],
+        [md, mdHeadings],
+      ] as const) {
+        expect(extractSections(content, headings, { articles: '8.o A' }, 'PT').matched).toEqual([
+          'Article 8A',
+        ]);
+        expect(extractSections(content, headings, { articles: '8a' }, 'PT').matched).toEqual([
+          'Article 8A',
+        ]);
+      }
+    });
+
+    it('GA: outlines mixed "Airteagal" and "Article" headings in Irish consolidated texts via subdivision IDs', () => {
+      const html = inBody([
+        '<div class="eli-subdivision" id="art_1">',
+        '  <p class="title-article-norm">Airteagal 1</p>',
+        '  <div class="eli-title" id="art_1.tit_1"><p class="stitle-article-norm">Ábhar</p></div>',
+        '  <p class="norm">Body one.</p>',
+        '</div>',
+        '<div class="eli-subdivision" id="art_2">',
+        '  <p class="title-article-norm">Article 2</p>',
+        '  <div class="eli-title" id="art_2.tit_1"><p class="stitle-article-norm">Scope</p></div>',
+        '  <p class="norm">Body two.</p>',
+        '</div>',
+        '<div class="eli-subdivision" id="art_21a">',
+        '  <p class="title-article-norm">Airteagal 21a</p>',
+        '  <div class="eli-title" id="art_21a.tit_1"><p class="stitle-article-norm">Formheas</p></div>',
+        '  <p class="norm">Body 21a.</p>',
+        '</div>',
+      ]);
+      const { htmlHeadings, mdHeadings } = outline(html, 'GA');
+      const expected = [
+        ['Article 1', 'Ábhar'],
+        ['Article 2', 'Scope'],
+        ['Article 21A', 'Formheas'],
+      ];
+      expect(htmlHeadings.map((h) => [h.label, h.title])).toEqual(expected);
+      expect(mdHeadings.map((h) => [h.label, h.title])).toEqual(expected);
+    });
+
+    it('xml: selects FR inserted article by neutral "21a" and printed "21 bis" / "21 ter"', () => {
+      const xml = [
+        '<ACT><ENACTING.TERMS>',
+        '<ARTICLE IDENTIFIER="021"><TI.ART>Article 21</TI.ART><ALINEA>Base 21.</ALINEA></ARTICLE>',
+        '<ARTICLE IDENTIFIER="021A"><TI.ART>Article\u00a021\u00a0<HT TYPE="NORMAL">bis</HT></TI.ART><STI.ART>Approbation</STI.ART><ALINEA>Inserted 21a.</ALINEA></ARTICLE>',
+        '<ARTICLE IDENTIFIER="021B"><TI.ART>Article\u00a021\u00a0<HT TYPE="NORMAL">ter</HT></TI.ART><ALINEA>Inserted 21b.</ALINEA></ARTICLE>',
+        '</ENACTING.TERMS></ACT>',
+      ].join('');
+      const headings = parseActStructure(xml, 'xml', 'FR');
+      expect(headings.map((h) => [h.label, h.title])).toEqual([
+        ['Article 21', undefined],
+        ['Article 21A', 'Approbation'],
+        ['Article 21B', undefined],
+      ]);
+      expect(extractSections(xml, headings, { articles: '21a' }, 'FR').matched).toEqual([
+        'Article 21A',
+      ]);
+      expect(extractSections(xml, headings, { articles: '21 bis, 21 ter' }, 'FR')).toMatchObject({
+        matched: ['Article 21A', 'Article 21B'],
+        missed: [],
+      });
+      const only21 = extractSections(xml, headings, { articles: '21' }, 'FR');
+      expect(only21.text).toContain('Base 21.');
+      expect(only21.text).not.toContain('Inserted 21a.');
+    });
+
+    it('HTML subdivision IDs: normalizes Greek Ι/Χ, preserves duplicate IDs, ignores sub-divs, tables, and annex interiors', () => {
+      const html = inBody([
+        '<div id="cpt_ΙV">',
+        '  <p class="oj-ti-section-1">ΚΕΦΑΛΑΙΟ ΙV</p>',
+        '  <div id="tis_VII.cpt_3.sct_I"><p class="title-division-1">Τμήμα I</p><p class="title-division-2">First</p></div>',
+        '  <div id="tis_VII.cpt_3.sct_I"><p class="title-division-1">Τμήμα I</p><p class="title-division-2">Second</p></div>',
+        '  <div class="eli-subdivision" id="art_1">',
+        '    <p class="title-article-norm">Άρθρο 1</p>',
+        '    <div class="eli-title" id="art_1.tit_1"><p class="stitle-article-norm">Scope</p></div>',
+        '    <div id="art_1.par_1"><p class="norm">Paragraph 1.</p></div>',
+        '    <table><tr><td><div id="art_99"><p class="title-article-norm">Άρθρο 99</p></div></td></tr></table>',
+        '  </div>',
+        '</div>',
+        '<div id="cpt_ΧΙ"><p class="oj-ti-section-1">ΚΕΦΑΛΑΙΟ ΧΙ</p></div>',
+        '<div id="anx_I"><p class="oj-doc-ti">ΠΑΡΑΡΤΗΜΑ Ι</p><div id="art_50"><p class="title-article-norm">Άρθρο 50</p></div></div>',
+      ]);
+      const { htmlHeadings, mdHeadings } = outline(html, 'EL');
+      const expected = [
+        ['CHAPTER IV', undefined],
+        ['Section I', 'First'],
+        ['Section I', 'Second'],
+        ['Article 1', 'Scope'],
+        ['CHAPTER XI', undefined],
+        ['ANNEX I', undefined],
+      ];
+      expect(htmlHeadings.map((h) => [h.label, h.title])).toEqual(expected);
+      expect(mdHeadings.map((h) => [h.label, h.title])).toEqual(expected);
+    });
+
+    it.each<[string, SectionSelectors]>([
+      ['Article 21 bis', { articles: '21 bis' }],
+      ['Article 21, 21 bis', { articles: '21,21 bis' }],
+      ['21 bis, Article 21 ter', { articles: '21 bis,21 ter' }],
+      ['21 a artikla', { articles: '21 a' }],
+      ['Artigo 8.o A', { articles: '8.o A' }],
+      ['CHAPITRE 1 BIS', { chapters: '1 BIS' }],
+      ['Annex III A', { annexes: 'III A' }],
+    ])('readSelectorString reads multi-word number %j as %j', (text, expected) => {
+      expect(readSelectorString(text)).toEqual(expected);
+    });
+
+    it.each([
+      ['kindless multi-word number', '21 bis'],
+      ['kindless lettered number', '21 a'],
+      ['kindless list with multi-word number', '1, 21 bis'],
+      ['trailing prose', 'Article 4 of the Regulation'],
+      ['three number words', 'Article 21 bis ter'],
+      ['two bare numbers without comma', 'Article 1 2'],
+      ['kind word in middle', '21 Article bis'],
+      ['non-numeric multi-word tail', 'Article 21, of the'],
+      ['colon before title', 'Article 32: Security'],
+    ])('readSelectorString still rejects %s (%j)', (_label, text) => {
+      expect(readSelectorString(text)).toBeUndefined();
+    });
+  });
+
+  describe('lettered chapters, sections, and annexes (#271)', () => {
+    // Mirrors 32006R1013 EN with nested anx_III.anx_IIIA / anx_III.anx_IIIB / anx_IV.anx_IVA.
+    const WASTE_ANNEXES_EN = inBody([
+      '<div class="eli-subdivision" id="art_1"><p class="oj-ti-art">Article 1</p><p class="oj-normal">Body.</p></div>',
+      '<div class="eli-container" id="anx_IA"><p class="oj-doc-ti">ANNEX\u00a0IA</p><p class="oj-normal">Form IA.</p></div>',
+      '<div class="eli-container" id="anx_IB"><p class="oj-doc-ti">ANNEX\u00a0IB</p><p class="oj-normal">Form IB.</p></div>',
+      '<div class="eli-container" id="anx_IC"><p class="oj-doc-ti">ANNEX\u00a0IC</p><p class="oj-doc-ti">SPECIFIC INSTRUCTIONS</p></div>',
+      '<div class="eli-container" id="anx_II"><p class="oj-doc-ti">ANNEX\u00a0II</p><p class="oj-normal">Annex II.</p></div>',
+      '<div class="eli-container" id="anx_III">',
+      '  <p class="oj-doc-ti">ANNEX\u00a0III</p>',
+      '  <p class="oj-doc-ti">LIST OF WASTES</p>',
+      '  <p class="oj-normal">Green listed waste body.</p>',
+      '  <div class="eli-container" id="anx_III.anx_IIIA">',
+      '    <p class="oj-doc-ti">ANNEX\u00a0IIIA</p>',
+      '    <p class="oj-doc-ti">MIXTURES OF WASTES</p>',
+      '    <p class="oj-normal">Mixtures body.</p>',
+      '  </div>',
+      '  <div class="eli-container" id="anx_III.anx_IIIB">',
+      '    <p class="oj-doc-ti">ANNEX\u00a0IIIB</p>',
+      '    <p class="oj-doc-ti">ADDITIONAL GREEN LISTED WASTE</p>',
+      '  </div>',
+      '</div>',
+      '<div class="eli-container" id="anx_IV">',
+      '  <p class="oj-doc-ti">ANNEX\u00a0IV</p>',
+      '  <p class="oj-normal">Amber list.</p>',
+      '  <div class="eli-container" id="anx_IV.anx_IVA">',
+      '    <p class="oj-doc-ti">ANNEX\u00a0IVA</p>',
+      '    <p class="oj-doc-ti">WASTE LISTED IN ANNEX III</p>',
+      '  </div>',
+      '</div>',
+      '<div class="eli-container" id="anx_V"><p class="oj-doc-ti">ANNEX V</p></div>',
+    ]);
+
+    it('outlines nested lettered annexes and stops ANNEX III where ANNEX IIIA opens', () => {
+      const { md, htmlHeadings, mdHeadings, mdStandalone } = outline(WASTE_ANNEXES_EN);
+      const expectedAnnexes = [
+        'ANNEX IA',
+        'ANNEX IB',
+        'ANNEX IC',
+        'ANNEX II',
+        'ANNEX III',
+        'ANNEX IIIA',
+        'ANNEX IIIB',
+        'ANNEX IV',
+        'ANNEX IVA',
+        'ANNEX V',
+      ];
+      for (const headings of [htmlHeadings, mdHeadings, mdStandalone]) {
+        expect(headings.filter((h) => h.kind === 'annex').map((h) => h.label)).toEqual(
+          expectedAnnexes,
+        );
+      }
+      for (const [content, headings] of [
+        [WASTE_ANNEXES_EN, htmlHeadings],
+        [md, mdHeadings],
+      ] as const) {
+        const a3 = extractSections(content, headings, { annexes: 'III' }, 'EN');
+        expect(a3.matched).toEqual(['ANNEX III']);
+        expect(a3.text).toContain('Green listed waste body.');
+        expect(a3.text).not.toContain('ANNEX\u00a0IIIA');
+        expect(a3.text).not.toContain('Mixtures body.');
+
+        const a3a = extractSections(content, headings, { annexes: 'IIIA' }, 'EN');
+        expect(a3a.matched).toEqual(['ANNEX IIIA']);
+        expect(a3a.text).toContain('Mixtures body.');
+        expect(a3a.text).not.toContain('ADDITIONAL GREEN LISTED WASTE');
+      }
+    });
+
+    it('EL text fallback (0 anx_ IDs): detects all 14 Greek 32006R1013 lettered annexes', () => {
+      const elHtml = inBody([
+        '<p class="oj-ti-art">Άρθρο 1</p>',
+        '<p class="oj-doc-ti">ΠΑΡΑΡΤΗΜΑ ΙΑ</p>',
+        '<p class="oj-doc-ti">ΠΑΡΑΡΤΗΜΑ IB</p>',
+        '<p class="oj-doc-ti">ΠΑΡΑΡΤΗΜΑ ΙΓ</p>',
+        '<p class="oj-doc-ti">ΠΑΡΑΡΤΗΜΑ ΙΙ</p>',
+        '<p class="oj-doc-ti">ΠΑΡΑΡΤΗΜΑ III</p>',
+        '<p class="oj-doc-ti">ΠΑΡΑΡΤΗΜΑ IΙΙΑ</p>',
+        '<p class="oj-doc-ti">ΠΑΡΑΡΤΗΜΑ ΙΙΙΒ</p>',
+        '<p class="oj-doc-ti">ΠΑΡΑΡΤΗΜΑ IV</p>',
+        '<p class="oj-doc-ti">ΠΑΡΑΡΤΗΜΑ IVA</p>',
+        '<p class="oj-doc-ti">ΠΑΡΑΡΤΗΜΑ V</p>',
+        '<p class="oj-doc-ti">ΠΑΡΑΡΤΗΜΑ VI</p>',
+        '<p class="oj-doc-ti">ΠΑΡΑΡΤΗΜΑ VII</p>',
+        '<p class="oj-doc-ti">ΠΑΡΑΡΤΗΜΑ VIII</p>',
+        '<p class="oj-doc-ti">ΠΑΡΑΡΤΗΜΑ ΙΧ</p>',
+      ]);
+      const { htmlHeadings, mdHeadings, mdStandalone } = outline(elHtml, 'EL');
+      for (const headings of [htmlHeadings, mdHeadings, mdStandalone]) {
+        expect(headings.filter((h) => h.kind === 'annex')).toHaveLength(14);
+      }
+    });
+
+    it('outlines lettered chapters (CHAPTER 5a, 1a, 1b) and stops CHAPTER 5 before 5a across html, Markdown, and xml', () => {
+      const html = inBody([
+        '<div id="cpt_5">',
+        '  <p class="title-division-1">CHAPTER 5</p>',
+        '  <p class="title-division-2">Own funds</p>',
+        '  <p class="norm">Body chapter 5.</p>',
+        '</div>',
+        '<div id="cpt_5A">',
+        '  <p class="title-division-1">CHAPTER 5a</p>',
+        '  <p class="title-division-2">Eligible liabilities</p>',
+        '  <p class="norm">Body chapter 5a.</p>',
+        '</div>',
+      ]);
+      const xml = [
+        '<ACT><ENACTING.TERMS>',
+        '<DIVISION><TITLE><TI><P><HT TYPE="ITALIC">CHAPTER 5</HT></P></TI><STI><P>Own funds</P></STI></TITLE><ARTICLE IDENTIFIER="072"><TI.ART>Article 72</TI.ART><ALINEA>Body chapter 5.</ALINEA></ARTICLE></DIVISION>',
+        '<DIVISION><TITLE><TI><P><HT TYPE="ITALIC">CHAPTER 5a</HT></P></TI><STI><P><HT TYPE="BOLD"><HT TYPE="ITALIC">Eligible liabilities</HT></HT></P></STI></TITLE><ARTICLE IDENTIFIER="072A"><TI.ART>Article 72a</TI.ART><ALINEA>Body chapter 5a.</ALINEA></ARTICLE></DIVISION>',
+        '<DIVISION><TITLE><TI><P><HT TYPE="ITALIC">CHAPTER 1a</HT></P></TI><STI><P>Alternative standardised approach</P></STI></TITLE></DIVISION>',
+        '<DIVISION><TITLE><TI><P><HT TYPE="ITALIC">CHAPTER 1b</HT></P></TI><STI><P>Alternative internal model approach</P></STI></TITLE></DIVISION>',
+        '</ENACTING.TERMS></ACT>',
+      ].join('');
+
+      const { md, htmlHeadings, mdHeadings, mdStandalone } = outline(html);
+      for (const headings of [htmlHeadings, mdHeadings, mdStandalone]) {
+        expect(headings.map((h) => [h.label, h.title])).toEqual([
+          ['CHAPTER 5', 'Own funds'],
+          ['CHAPTER 5A', 'Eligible liabilities'],
+        ]);
+      }
+      const xmlChapters = parseActStructure(xml, 'xml', 'EN').filter((h) => h.kind === 'chapter');
+      expect(xmlChapters.map((h) => [h.label, h.title])).toEqual([
+        ['CHAPTER 5', 'Own funds'],
+        ['CHAPTER 5A', 'Eligible liabilities'],
+        ['CHAPTER 1A', 'Alternative standardised approach'],
+        ['CHAPTER 1B', 'Alternative internal model approach'],
+      ]);
+
+      for (const [content, headings] of [
+        [html, htmlHeadings],
+        [md, mdHeadings],
+        [xml, parseActStructure(xml, 'xml', 'EN')],
+      ] as const) {
+        const c5 = extractSections(content, headings, { chapters: '5' }, 'EN');
+        expect(c5.matched).toEqual(['CHAPTER 5']);
+        expect(c5.text).toContain('Body chapter 5.');
+        expect(c5.text).not.toContain('Body chapter 5a.');
+
+        const c5a = extractSections(content, headings, { chapters: '5a' }, 'EN');
+        expect(c5a.matched).toEqual(['CHAPTER 5A']);
+        expect(c5a.text).toContain('Body chapter 5a.');
+      }
+    });
+
+    it('outlines Section 2a while ignoring TOC table rows, and does not misparse FR CHAPITRE 1 BIS as CHAPTER 1 titled "BIS"', () => {
+      const vatHtml = inBody([
+        '<table><tr><td><p class="toc-item">Section 2a —</p></td><td><p class="toc-item">Exceptional situations</p></td></tr></table>',
+        '<div id="tis_VIII.cpt_2.sct_2A">',
+        '  <p class="title-division-1">Section 2a</p>',
+        '  <p class="title-division-2">Exceptional situations</p>',
+        '</div>',
+        '<div id="tis_XI.cpt_4.sct_2A">',
+        '  <p class="title-division-1">Section 2a</p>',
+        '  <p class="title-division-2">General obligations</p>',
+        '</div>',
+      ]);
+      const vat = outline(vatHtml);
+      expect(vat.htmlHeadings.map((h) => [h.label, h.title])).toEqual([
+        ['Section 2A', 'Exceptional situations'],
+        ['Section 2A', 'General obligations'],
+      ]);
+      expect(vat.mdHeadings.map((h) => [h.label, h.title])).toEqual([
+        ['Section 2A', 'Exceptional situations'],
+        ['Section 2A', 'General obligations'],
+      ]);
+
+      const frHtml = inBody([
+        '<div id="tis_XI.cpt_1"><p class="title-division-1"><span class="italics">CHAPITRE 1</span></p><p class="title-division-2">Dispositions</p></div>',
+        '<div id="tis_XI.cpt_1BIS"><p class="title-division-1"><span class="italics">CHAPITRE 1</span> BIS</p><p class="title-division-2">Compagnies financières</p></div>',
+      ]);
+      const fr = outline(frHtml, 'FR');
+      const frXml =
+        '<ACT><ENACTING.TERMS><DIVISION><TITLE><TI><P><HT TYPE="ITALIC">CHAPITRE 1</HT></P></TI><STI><P>Dispositions</P></STI></TITLE></DIVISION><DIVISION><TITLE><TI><P><HT TYPE="ITALIC">CHAPITRE 1</HT> BIS</P></TI><STI><P>Compagnies financières</P></STI></TITLE></DIVISION></ENACTING.TERMS></ACT>';
+      const expectedFr = [
+        ['CHAPTER 1', 'Dispositions'],
+        ['CHAPTER 1BIS', 'Compagnies financières'],
+      ];
+      expect(fr.htmlHeadings.map((h) => [h.label, h.title])).toEqual(expectedFr);
+      expect(fr.mdHeadings.map((h) => [h.label, h.title])).toEqual(expectedFr);
+      expect(fr.mdStandalone.map((h) => [h.label, h.title])).toEqual(expectedFr);
+      expect(parseActStructure(frXml, 'xml', 'FR').map((h) => [h.label, h.title])).toEqual(
+        expectedFr,
+      );
+      expect(extractSections(frHtml, fr.htmlHeadings, { chapters: '1 BIS' }, 'FR').matched).toEqual(
+        ['CHAPTER 1BIS'],
+      );
+      expect(extractSections(fr.md, fr.mdHeadings, { chapters: '1bis' }, 'FR').matched).toEqual([
+        'CHAPTER 1BIS',
+      ]);
+    });
+
+    it('still rejects prose cross-references and lowercase prepositions after Chapter/Section', () => {
+      const proseHtml = inBody([
+        '<p>Chapter V on the transfer of personal data</p>',
+        '<p>Chapter in the Regulation</p>',
+        '<p>Section is applicable</p>',
+        '<p>Section do not apply</p>',
+      ]);
+      expect(parseActStructure(proseHtml, 'html', 'EN')).toEqual([]);
+      expect(parseActStructure(inBody(['<p>I. FEJEZETBEN</p>']), 'html', 'HU')).toEqual([]);
+      expect(parseActStructure(inBody(['<p>Chapitre de la directive</p>']), 'html', 'FR')).toEqual(
+        [],
+      );
+    });
+  });
+
+  describe('two-line HU/FI/ET/LV/LT chapters/sections and Formex <TITLE><TI><NP> (#272)', () => {
+    it.each<[EurLexLanguage, string, string, string, string]>([
+      ['HU', 'I.', 'FEJEZET', '1.', 'szakasz'],
+      ['FI', 'I', 'LUKU', '1', 'jakso'],
+      ['ET', 'I', 'PEATÜKK', '1.', 'jagu'],
+      ['LV', 'I', 'NODAĻA', '1.', 'iedaļa'],
+      ['LT', 'I', 'SKYRIUS', '1', 'skirsnis'],
+    ])(
+      '%s: outlines two-line chapter and section headings with real titles (with and without IDs)',
+      (language, chNum, chWord, secNum, secWord) => {
+        const withIds = inBody([
+          '<div id="tis_II.cpt_I">',
+          `  <p class="title-division-1"><span class="italics">${chNum}</span></p>`,
+          `  <p class="title-division-2"><span class="italics">${chWord}</span></p>`,
+          '  <p class="title-division-2"><span class="boldface">Chapter real title</span></p>',
+          '  <div id="tis_II.cpt_I.sct_1">',
+          `    <p class="title-division-1">${secNum}</p>`,
+          `    <p class="title-division-2"><span class="expanded">${secWord}</span></p>`,
+          '    <p class="title-division-2"><span class="boldface">Section real title</span></p>',
+          '    <p class="norm">Section body.</p>',
+          '  </div>',
+          '</div>',
+        ]);
+        const withoutIds = inBody([
+          `<p>${chNum}</p>`,
+          `<p>${chWord}</p>`,
+          '<p>Chapter real title</p>',
+          `<p>${secNum}</p>`,
+          `<p>${secWord}</p>`,
+          '<p>Section real title</p>',
+          '<p>Section body.</p>',
+        ]);
+        const expected = [
+          ['CHAPTER I', 'Chapter real title'],
+          ['Section 1', 'Section real title'],
+        ];
+        for (const html of [withIds, withoutIds]) {
+          const { md, htmlHeadings, mdHeadings, mdStandalone } = outline(html, language);
+          expect(htmlHeadings.map((h) => [h.label, h.title])).toEqual(expected);
+          expect(mdHeadings.map((h) => [h.label, h.title])).toEqual(expected);
+          expect(mdStandalone.map((h) => [h.label, h.title])).toEqual(expected);
+          expect(extractSections(md, mdHeadings, { chapters: 'I' }, language).matched).toEqual([
+            'CHAPTER I',
+          ]);
+        }
+      },
+    );
+
+    it('leaves an untitled two-line chapter untitled when followed directly by an article', () => {
+      const html = inBody([
+        '<div id="tis_II.cpt_I">',
+        '  <p class="title-division-1">I.</p>',
+        '  <p class="title-division-2">FEJEZET</p>',
+        '  <div class="eli-subdivision" id="art_1"><p class="title-article-norm">1. cikk</p></div>',
+        '</div>',
+      ]);
+      const { htmlHeadings, mdHeadings } = outline(html, 'HU');
+      expect(htmlHeadings.map((h) => [h.label, h.title])).toEqual([
+        ['CHAPTER I', undefined],
+        ['Article 1', undefined],
+      ]);
+      expect(mdHeadings.map((h) => [h.label, h.title])).toEqual([
+        ['CHAPTER I', undefined],
+        ['Article 1', undefined],
+      ]);
+    });
+
+    it('xml: reads <TITLE><TI><NP> with nested <HT> inside <NO.P> and <TXT>, skipping CÍM, alszakasz, quotes, and annexes', () => {
+      const xml = [
+        '<ACT><ENACTING.TERMS>',
+        '<DIVISION><TITLE><TI><NP><NO.P>I.</NO.P><TXT>CÍM</TXT></NP></TI><STI><P>Hatály</P></STI></TITLE>',
+        '<DIVISION><TITLE><TI><NP><NO.P><HT TYPE="ITALIC">1.</HT></NO.P><TXT><HT TYPE="ITALIC">FEJEZET</HT></TXT></NP></TI><STI><P><HT TYPE="BOLD"><HT TYPE="ITALIC">Általános követelmények</HT></HT></P></STI></TITLE>',
+        '<DIVISION><TITLE><TI><NP><NO.P><HT TYPE="EXPANDED">I.</HT></NO.P><TXT><HT TYPE="EXPANDED">szakasz</HT></TXT></NP></TI><STI><P>Első szakasz</P></STI></TITLE>',
+        '<DIVISION><TITLE><TI><NP><NO.P><HT TYPE="EXPANDED">1.</HT></NO.P><TXT><HT TYPE="EXPANDED">alszakasz</HT></TXT></NP></TI><STI><P>Alszakasz</P></STI></TITLE></DIVISION>',
+        '<ARTICLE IDENTIFIER="008"><TI.ART>8. cikk</TI.ART><STI.ART>Engedély</STI.ART><ALINEA><QUOT.S><TITLE><TI><NP><NO.P><HT TYPE="ITALIC">IIIA.</HT></NO.P><TXT><HT TYPE="ITALIC">FEJEZET</HT></TXT></NP></TI></QUOT.S></ALINEA></ARTICLE>',
+        '</DIVISION></DIVISION>',
+        '<DIVISION><TITLE><TI><P><HT TYPE="ITALIC">1a. FEJEZET</HT></P></TI><STI><P>Átmeneti rendelkezések</P></STI></TITLE></DIVISION>',
+        '</DIVISION></ENACTING.TERMS>',
+        '<CONS.ANNEX><TITLE><TI><NP><NO.P>A.</NO.P><TXT>SZAKASZ</TXT></NP></TI></TITLE></CONS.ANNEX>',
+        '</ACT>',
+      ].join('');
+      expect(parseActStructure(xml, 'xml', 'HU').map((h) => [h.label, h.title])).toEqual([
+        ['CHAPTER 1', 'Általános követelmények'],
+        ['Section I', 'Első szakasz'],
+        ['Article 8', 'Engedély'],
+        ['CHAPTER 1A', 'Átmeneti rendelkezések'],
+      ]);
+    });
+  });
+
+  describe('linear-time bounds on subdivision-ID, two-line, and Formex <NP> scanners', () => {
+    const fill = (unit: string, n: number) => unit.repeat(Math.ceil(n / unit.length)).slice(0, n);
+
+    it.each<[string, (n: number) => [string, ContentFormat, EurLexLanguage]]>([
+      [
+        'unclosed <div id="art_ openers',
+        (n) => [`<p>Article 1</p>\n${fill('<div id="art_1 ', n)}`, 'html', 'EN'],
+      ],
+      [
+        'nested <div id="art_1"> without closers',
+        (n) => [fill('<div id="art_1">', n), 'html', 'EN'],
+      ],
+      [
+        'one unclosed <div with repeated id=',
+        (n) => [`<p>Article 1</p>\n<div ${fill('id= ', n)}`, 'html', 'EN'],
+      ],
+      [
+        'standalone number before blank lines (HU html)',
+        (n) => [`<p>1.</p>\n${fill('\n', n)}<p>FEJEZET</p>`, 'html', 'HU'],
+      ],
+      [
+        'repeated CRLF after standalone number (HU md)',
+        (n) => [`1.\n${fill('  \r\n', n)}FEJEZET`, 'markdown', 'HU'],
+      ],
+      [
+        'one long line ending in newline (HU md)',
+        (n) => [`1.\n${'a'.repeat(n)}\n`, 'markdown', 'HU'],
+      ],
+      ['unclosed <TI><NP><NO.P> openers (xml)', (n) => [fill('<TI><NP><NO.P>1.', n), 'xml', 'HU']],
+      [
+        'nested <HT> inside <TI><NP> (xml)',
+        (n) => [
+          `<TI><NP><NO.P>${fill('<HT>', n - 30)}1.</NO.P><TXT>FEJEZET</TXT></NP></TI>`,
+          'xml',
+          'HU',
+        ],
+      ],
+    ])(
+      'stays linear on %s',
+      (_label, build) =>
+        expectLinearReads((n) => {
+          const [content, format, lang] = build(n);
+          return () => parseActStructure(content, format, lang);
+        }),
+      CPU_TIMED_TEST_TIMEOUT_MS,
+    );
+  });
+});
+
+describe('Formex DELETED spans, XML annexes, and duplicate select headings (#269, #273, #276)', () => {
+  describe('Formex DELETED spans (#269)', () => {
+    const CONSOLIDATED_DELETED_XML = [
+      '<CONS.ACT><CONS.DOC><ENACTING.TERMS>',
+      '<DIVISION><TITLE><TI><P>CHAPTER I</P></TI><STI><P>LIVE CHAPTER</P></STI></TITLE>',
+      '<ARTICLE IDENTIFIER="027"><TI.ART>Article 27</TI.ART><STI.ART>Obligation to execute orders</STI.ART>',
+      '<PARAG><ALINEA>Live paragraph 1.</ALINEA></PARAG>',
+      '<?CLG.MDFO ID="O012001M005000" IDREF="C012001M005000" ACTION="DELETED" LEVEL="STRUCTURE" COMMAND="EXPLICIT" ACTIVE.DOC="32024L0790" ACTIVE.LOC="AR:1;PT:4;PT:a" MOD.LEVEL="1"?>',
+      '<PARAG><ALINEA>Deleted paragraph 3.</ALINEA></PARAG>',
+      '<?CLG.MDFC ID="C012001M005000" IDREF="O012001M005000"?>',
+      '<?CLG.MDFO ID="O012001M007000" IDREF="C012001M007000" ACTION="DELETED" LEVEL="STRUCTURE" COMMAND="EXPLICIT" ACTIVE.DOC="32024L0790" ACTIVE.LOC="AR:1;PT:4;PT:c" MOD.LEVEL="1"?>',
+      '<?CLG.MDFO ID="O009001M015000" IDREF="C009001M015000" ACTION="INSERTED" LEVEL="STRUCTURE" COMMAND="EXPLICIT" ACTIVE.DOC="32021L0338" ACTIVE.LOC="AR:1;PT:7" MOD.LEVEL="1"?>',
+      '<PARAG><ALINEA>Previously inserted then deleted.</ALINEA></PARAG>',
+      '<?CLG.MDFC ID="C009001M015000" IDREF="O009001M015000"?>',
+      '<?CLG.MDFC ID="C012001M007000" IDREF="O012001M007000"?>',
+      '</ARTICLE>',
+      '<?CLG.MDFO ID="O012001M018000" IDREF="C012001M018000" ACTION="DELETED" LEVEL="STRUCTURE" COMMAND="EXPLICIT" ACTIVE.DOC="32024L0790" ACTIVE.LOC="AR:1;PT:9" MOD.LEVEL="1"?>',
+      '<ARTICLE IDENTIFIER="050"><TI.ART>Article 50</TI.ART><STI.ART>Synchronisation of business clocks</STI.ART><ALINEA>Deleted 50.</ALINEA></ARTICLE>',
+      '<?CLG.MDFC ID="C012001M018000" IDREF="O012001M018000"?>',
+      '<?CLG.MDFO ID="O001" IDREF="C001" ACTION="REPLACED" ACTIVE.DOC="32020L0001"?>',
+      '<?CLG.MDFO ID="O002" IDREF="C002" ACTION="INSERTED" ACTIVE.DOC="32021L0002"?>',
+      '<?CLG.MDFO ID="O003" IDREF="C003" ACTION="REPLACED" ACTIVE.DOC="32022L0003"?>',
+      '<?CLG.MDFO ID="O004" IDREF="C004" ACTION="REPLACED" ACTIVE.DOC="32023L0004"?>',
+      '<ARTICLE IDENTIFIER="058"><TI.ART>Article 58</TI.ART><STI.ART>Position reporting</STI.ART><ALINEA>Live 58 text.</ALINEA></ARTICLE>',
+      '<?CLG.MDFC ID="C004" IDREF="O004"?>',
+      '<?CLG.MDFC ID="C003" IDREF="O003"?>',
+      '<?CLG.MDFC ID="C002" IDREF="O002"?>',
+      '<?CLG.MDFC ID="C001" IDREF="O001"?>',
+      '<?CLG.MDFO ID="O008001M008000" IDREF="C008001M008000" ACTION="DELETED" LEVEL="STRUCTURE" COMMAND="EXPLICIT" ACTIVE.DOC="32019L2177" ACTIVE.LOC="AR:1;PT:5" MOD.LEVEL="1"?>',
+      '<DIVISION><TITLE><TI><P>Section 1</P></TI><STI><P>Deleted section</P></STI></TITLE>',
+      '<ARTICLE IDENTIFIER="059"><TI.ART>Article 59</TI.ART><STI.ART>Requirement for authorisation</STI.ART><ALINEA>Deleted 59.</ALINEA></ARTICLE>',
+      '</DIVISION>',
+      '<?CLG.MDFC ID="C008001M008000" IDREF="O008001M008000"?>',
+      '</DIVISION>',
+      '<DIVISION><TITLE><TI><P>CHAPTER II</P></TI><STI><P>NEXT CHAPTER</P></STI></TITLE>',
+      '<ARTICLE IDENTIFIER="067"><TI.ART>Article 67</TI.ART><ALINEA>Live 67.</ALINEA></ARTICLE>',
+      '</DIVISION>',
+      '</ENACTING.TERMS>',
+      '<CONS.ANNEX><TITLE><TI><P>ANNEX III</P></TI><STI><P>Live annex</P></STI></TITLE><CONTENTS><P>Annex III body.</P></CONTENTS></CONS.ANNEX>',
+      '<?CLG.MDFO ID="O005001M016000" IDREF="C005001M016000" ACTION="DELETED" LEVEL="STRUCTURE" COMMAND="EXPLICIT" ACTIVE.DOC="32009L0047" ACTIVE.LOC="AR:1;PT:14" MOD.LEVEL="1"?>',
+      '<CONS.ANNEX><TITLE><TI><P>ANNEX IV</P></TI><STI><P>LIST OF SERVICES</P></STI></TITLE><CONTENTS><P>Deleted annex IV.</P></CONTENTS></CONS.ANNEX>',
+      '<?CLG.MDFC ID="C005001M016000" IDREF="O005001M016000"?>',
+      '<CONS.ANNEX><TITLE><TI><P>ANNEX V</P></TI><STI><P>Next live annex</P></STI></TITLE><CONTENTS><P>Annex V body.</P></CONTENTS></CONS.ANNEX>',
+      '</CONS.DOC></CONS.ACT>',
+    ].join('');
+
+    it('omits deleted articles, sections, and annexes from xml outline while keeping REPLACED/INSERTED headings', () => {
+      const structure = readActStructure(CONSOLIDATED_DELETED_XML, 'xml', 'EN');
+      expect(structure.headings.map((h) => h.label)).toEqual([
+        'CHAPTER I',
+        'Article 27',
+        'Article 58',
+        'CHAPTER II',
+        'Article 67',
+        'ANNEX III',
+        'ANNEX V',
+      ]);
+    });
+
+    it('ends a preceding live article at the opening DELETED CLG.MDFO without cutting an enclosing chapter', () => {
+      const structure = readActStructure(CONSOLIDATED_DELETED_XML, 'xml', 'EN');
+      const art58 = extractSections(
+        CONSOLIDATED_DELETED_XML,
+        structure.headings,
+        { articles: '58' },
+        'EN',
+        structure.boundaries,
+        structure.rankedBoundaries,
+      );
+      expect(art58.matched).toEqual(['Article 58']);
+      expect(art58.text).toContain('Live 58 text.');
+      expect(art58.text).not.toContain('Article 59');
+      expect(art58.text).not.toContain('32019L2177');
+      const del59Start = CONSOLIDATED_DELETED_XML.indexOf('<?CLG.MDFO ID="O008001M008000"');
+      expect((art58.sections[0]?.offset ?? 0) + (art58.sections[0]?.chars ?? 0)).toBe(del59Start);
+
+      // Enclosing CHAPTER I is NOT cut by deleted Article 50 or deleted Section 1.
+      const ch1 = extractSections(
+        CONSOLIDATED_DELETED_XML,
+        structure.headings,
+        { chapters: 'I' },
+        'EN',
+        structure.boundaries,
+        structure.rankedBoundaries,
+      );
+      expect(ch1.text).toContain('Live 58 text.');
+      expect(ch1.text).toContain('Article 50');
+      expect(ch1.text).not.toContain('Article 67');
+
+      // Deleted articles and deleted annexes miss selection.
+      const missed = extractSections(
+        CONSOLIDATED_DELETED_XML,
+        structure.headings,
+        { articles: '50,59', annexes: 'IV' },
+        'EN',
+        structure.boundaries,
+        structure.rankedBoundaries,
+      );
+      expect(missed.matched).toEqual([]);
+      expect(missed.missed).toEqual(['Article 50', 'Article 59', 'ANNEX IV']);
+    });
+
+    it('tracks DELETED spans paired by IDREF through nested PIs (including INSERTED inside DELETED)', () => {
+      const structure = readActStructure(CONSOLIDATED_DELETED_XML, 'xml', 'EN');
+      const spans = structure.deletedSpans ?? [];
+      expect(spans).toHaveLength(5);
+      expect(spans.map((s) => s.activeDoc)).toEqual([
+        '32024L0790',
+        '32024L0790',
+        '32024L0790',
+        '32019L2177',
+        '32009L0047',
+      ]);
+      // Nested INSERTED closer (C009001M015000) must not close outer DELETED (O012001M007000).
+      const nestedSpan = spans[1]!;
+      expect(CONSOLIDATED_DELETED_XML.slice(nestedSpan.start, nestedSpan.end)).toContain(
+        'Previously inserted then deleted.',
+      );
+      expect(CONSOLIDATED_DELETED_XML.slice(nestedSpan.start, nestedSpan.end)).toMatch(
+        /IDREF="O012001M007000"\?>$/,
+      );
+    });
+
+    it('uses the outermost DELETED opener for nested DELETED spans and cuts preceding chapter on deleted chapter', () => {
+      const xml = [
+        '<CONS.ACT><CONS.DOC><ENACTING.TERMS>',
+        '<DIVISION><TITLE><TI><P>CHAPTER I</P></TI></TITLE>',
+        '<ARTICLE IDENTIFIER="001"><TI.ART>Article 1</TI.ART><ALINEA>Live 1.</ALINEA></ARTICLE>',
+        '</DIVISION>',
+        '<?CLG.MDFO ID="OUTER" IDREF="COUTER" ACTION="DELETED" ACTIVE.DOC="32024L0001"?>',
+        '<P>Outer wrapper.</P>',
+        '<?CLG.MDFO ID="INNER" IDREF="CINNER" ACTION="DELETED" ACTIVE.DOC="32023L0001"?>',
+        '<DIVISION><TITLE><TI><P>CHAPTER II</P></TI></TITLE>',
+        '<ARTICLE IDENTIFIER="002"><TI.ART>Article 2</TI.ART><ALINEA>Deleted 2.</ALINEA></ARTICLE>',
+        '</DIVISION>',
+        '<?CLG.MDFC ID="CINNER" IDREF="INNER"?>',
+        '<?CLG.MDFC ID="COUTER" IDREF="OUTER"?>',
+        '<DIVISION><TITLE><TI><P>CHAPTER III</P></TI></TITLE>',
+        '<ARTICLE IDENTIFIER="003"><TI.ART>Article 3</TI.ART><ALINEA>Live 3.</ALINEA></ARTICLE>',
+        '</DIVISION>',
+        '</ENACTING.TERMS></CONS.DOC></CONS.ACT>',
+      ].join('');
+      const s = readActStructure(xml, 'xml', 'EN');
+      expect(s.headings.map((h) => h.label)).toEqual([
+        'CHAPTER I',
+        'Article 1',
+        'CHAPTER III',
+        'Article 3',
+      ]);
+      const outerStart = xml.indexOf('<?CLG.MDFO ID="OUTER"');
+      const ch1 = extractSections(
+        xml,
+        s.headings,
+        { chapters: 'I' },
+        'EN',
+        s.boundaries,
+        s.rankedBoundaries,
+      );
+      const art1 = extractSections(
+        xml,
+        s.headings,
+        { articles: '1' },
+        'EN',
+        s.boundaries,
+        s.rankedBoundaries,
+      );
+      expect((ch1.sections[0]?.offset ?? 0) + (ch1.sections[0]?.chars ?? 0)).toBe(outerStart);
+      expect((art1.sections[0]?.offset ?? 0) + (art1.sections[0]?.chars ?? 0)).toBe(outerStart);
+      expect(ch1.text).not.toContain('Outer wrapper.');
+    });
+  });
+
+  describe('Formex XML annexes (#273)', () => {
+    const FORMEX_ANNEX_CASES = [
+      '<formex-multipart parts="8">',
+      '<ACT><ENACTING.TERMS><ARTICLE IDENTIFIER="001"><TI.ART>Article 1</TI.ART><ALINEA>Body.</ALINEA><QUOT.S><ANNEX><TITLE><TI><P>ANNEX IX</P></TI></TITLE><CONTENTS><P>Quoted annex.</P></CONTENTS></ANNEX></QUOT.S></ARTICLE></ENACTING.TERMS><FINAL><P>Done.</P></FINAL></ACT>',
+      '<ANNEX><BIB.INSTANCE><DOCUMENT.REF FILE="L_01.xml"/></BIB.INSTANCE><TITLE><TI><P>ANNEXES</P></TI></TITLE><CONTENTS><NP><NO.P>I</NO.P><TXT>Index item</TXT></NP></CONTENTS></ANNEX>',
+      '<ANNEX><TITLE><TI><P>ANNEX\u00a0I</P></TI></TITLE><CONTENTS><TOC><TOC.ITEM>Only TOC</TOC.ITEM></TOC></CONTENTS></ANNEX>',
+      '<ANNEX><BIB.INSTANCE><DOCUMENT.REF FILE="L_02.xml"/></BIB.INSTANCE><TITLE><TI><P>ANNEX\u00a0IA</P></TI><STI><P>Form IA title</P></STI></TITLE><CONTENTS><P>Body IA.</P></CONTENTS></ANNEX>',
+      '<ANNEX><TITLE><TI><P>ANNEX\u00a0X</P><P>Union legislative acts on large-scale IT systems</P></TI></TITLE><CONTENTS><GR.SEQ LEVEL="1"><TITLE><TI><P>1. First</P></TI></TITLE></GR.SEQ><GR.SEQ LEVEL="1"><TITLE><TI><P>2. Second</P></TI></TITLE></GR.SEQ></CONTENTS></ANNEX>',
+      '<ANNEX><TITLE><TI><P>ANNEX\u00a0II</P></TI></TITLE><CONTENTS><GR.SEQ LEVEL="1"><TITLE><TI><P><HT TYPE="BOLD">GENERAL SAFETY AND PERFORMANCE REQUIREMENTS</HT></P></TI></TITLE><GR.SEQ LEVEL="2"><TITLE><TI><P>CHAPTER I</P></TI></TITLE></GR.SEQ></GR.SEQ></CONTENTS></ANNEX>',
+      '<ANNEX><TITLE><TI><P>ANNEX\u00a0IIIA</P></TI></TITLE><CONTENTS><GR.SEQ LEVEL="1"><TITLE><TI><P>Part A</P></TI></TITLE></GR.SEQ><GR.SEQ LEVEL="1"><TITLE><TI><P>Part B</P></TI></TITLE></GR.SEQ></CONTENTS></ANNEX>',
+      '<ANNEX><TITLE><TI><P>ANNEX\u00a0III</P></TI></TITLE><CONTENTS><TBL COLS="2"><TITLE><TI><P>Table title</P></TI></TITLE></TBL></CONTENTS></ANNEX>',
+      '</formex-multipart>',
+    ].join('\n');
+
+    it('outlines valid outermost annexes with title fallback ladder and skips ANNEXES index, TOC-only, and quoted annexes', () => {
+      const structure = readActStructure(FORMEX_ANNEX_CASES, 'xml', 'EN');
+      expect(structure.headings.map((h) => [h.kind, h.number, h.label, h.title])).toEqual([
+        ['article', '1', 'Article 1', undefined],
+        ['annex', 'IA', 'ANNEX IA', 'Form IA title'],
+        ['annex', 'X', 'ANNEX X', 'Union legislative acts on large-scale IT systems'],
+        ['annex', 'II', 'ANNEX II', 'GENERAL SAFETY AND PERFORMANCE REQUIREMENTS'],
+        ['annex', 'IIIA', 'ANNEX IIIA', undefined],
+        ['annex', 'III', 'ANNEX III', undefined],
+      ]);
+    });
+
+    it('select.annexes returns the complete <ANNEX>…</ANNEX> element without bleeding into trailing wrapper tags', () => {
+      const structure = readActStructure(FORMEX_ANNEX_CASES, 'xml', 'EN');
+      const res = extractSections(
+        FORMEX_ANNEX_CASES,
+        structure.headings,
+        { annexes: 'IA,III' },
+        'EN',
+        structure.boundaries,
+        structure.rankedBoundaries,
+      );
+      expect(res.matched).toEqual(['ANNEX IA', 'ANNEX III']);
+      for (const s of res.sections) {
+        const slice = FORMEX_ANNEX_CASES.slice(s.offset, s.offset + s.chars);
+        expect(slice.startsWith('<ANNEX>')).toBe(true);
+        expect(slice.endsWith('</ANNEX>')).toBe(true);
+      }
+      expect(res.text).not.toContain('</formex-multipart>');
+    });
+
+    it('outlines and selects HU number-first <CONS.ANNEX> and lone unnumbered ANNEX', () => {
+      const huXml = [
+        '<CONS.ACT><CONS.DOC><ENACTING.TERMS><ARTICLE IDENTIFIER="001"><TI.ART>1. cikk</TI.ART></ARTICLE></ENACTING.TERMS>',
+        '<CONS.ANNEX><TITLE><TI><P>I. MELLÉKLET</P></TI><STI><P>Szolgáltatások</P></STI></TITLE><CONTENTS><P>Szöveg.</P></CONTENTS></CONS.ANNEX>',
+        '<CONS.ANNEX><TITLE><TI><P>II. MELLÉKLET</P></TI></TITLE><CONTENTS><P>Második.</P></CONTENTS></CONS.ANNEX>',
+        '</CONS.DOC></CONS.ACT>',
+      ].join('');
+      const hu = readActStructure(huXml, 'xml', 'HU');
+      expect(hu.headings.map((h) => [h.label, h.title])).toEqual([
+        ['Article 1', undefined],
+        ['ANNEX I', 'Szolgáltatások'],
+        ['ANNEX II', undefined],
+      ]);
+      const huSel = extractSections(
+        huXml,
+        hu.headings,
+        { annexes: 'II' },
+        'HU',
+        hu.boundaries,
+        hu.rankedBoundaries,
+      );
+      expect(huSel.text.startsWith('<CONS.ANNEX>')).toBe(true);
+      expect(huSel.text.endsWith('</CONS.ANNEX>')).toBe(true);
+      expect(huSel.text).not.toContain('</CONS.DOC>');
+
+      const lone = readActStructure(DIRECTIVE_FORMEX, 'xml', 'EN');
+      const loneSel = extractSections(
+        DIRECTIVE_FORMEX,
+        lone.headings,
+        { annexes: 'ANNEX' },
+        'EN',
+        lone.boundaries,
+        lone.rankedBoundaries,
+      );
+      expect(loneSel.matched).toEqual(['ANNEX']);
+      expect(loneSel.text.startsWith('<ANNEX ')).toBe(true);
+      expect(loneSel.text.endsWith('</ANNEX>')).toBe(true);
+      // Article 29 still stops at </ENACTING.TERMS> (#153).
+      const art29 = extractSections(
+        DIRECTIVE_FORMEX,
+        lone.headings,
+        { articles: '29' },
+        'EN',
+        lone.boundaries,
+        lone.rankedBoundaries,
+      );
+      expect(art29.text).not.toContain('<FINAL>');
+      expect(art29.text).not.toContain('<ANNEX');
+    });
+  });
+
+  describe('duplicate heading numbers in extractSections (#276)', () => {
+    const DUPLICATE_MD = [
+      'CHAPTER 1',
+      'THE CUSTOMS UNION',
+      'Article 1',
+      'First article one.',
+      'CHAPTER 1',
+      'WORKERS',
+      'Article 1',
+      'Second article one.',
+      'CHAPTER 1',
+      'GENERAL PROVISIONS',
+      'CHAPTER 1',
+      'RULES ON COMPETITION',
+      'CHAPTER 1',
+      'ECONOMIC POLICY',
+      'CHAPTER 1',
+      'DEVELOPMENT COOPERATION',
+      'CHAPTER I',
+      'THE EUROPEAN SYSTEM OF CENTRAL BANKS',
+    ].join('\n\n');
+
+    it('reports duplicate matches under numbersEquivalent capped at first 5 others, deduplicating repeated tokens', () => {
+      const headings = parseActStructure(DUPLICATE_MD, 'markdown', 'EN');
+      const result = extractSections(
+        DUPLICATE_MD,
+        headings,
+        { chapters: '1,1,I', articles: '1' },
+        'EN',
+      );
+      expect(result.matched).toEqual(['CHAPTER 1', 'CHAPTER 1', 'CHAPTER 1', 'Article 1']);
+      expect(result.duplicateMatches).toEqual([
+        {
+          label: 'CHAPTER 1',
+          total: 7,
+          others: [
+            {
+              label: 'CHAPTER 1',
+              offset: DUPLICATE_MD.indexOf('CHAPTER 1\n\nWORKERS'),
+              title: 'WORKERS',
+            },
+            {
+              label: 'CHAPTER 1',
+              offset: DUPLICATE_MD.indexOf('CHAPTER 1\n\nGENERAL'),
+              title: 'GENERAL PROVISIONS',
+            },
+            {
+              label: 'CHAPTER 1',
+              offset: DUPLICATE_MD.indexOf('CHAPTER 1\n\nRULES'),
+              title: 'RULES ON COMPETITION',
+            },
+            {
+              label: 'CHAPTER 1',
+              offset: DUPLICATE_MD.indexOf('CHAPTER 1\n\nECONOMIC'),
+              title: 'ECONOMIC POLICY',
+            },
+            {
+              label: 'CHAPTER 1',
+              offset: DUPLICATE_MD.indexOf('CHAPTER 1\n\nDEVELOPMENT'),
+              title: 'DEVELOPMENT COOPERATION',
+            },
+          ],
+        },
+        {
+          label: 'Article 1',
+          total: 2,
+          others: [{ label: 'Article 1', offset: DUPLICATE_MD.lastIndexOf('Article 1') }],
+        },
+      ]);
+    });
+
+    it('omits duplicateMatches for single-match selections', () => {
+      const headings = parseActStructure(STRUCTURED_HTML, 'html', 'EN');
+      const result = extractSections(
+        STRUCTURED_HTML,
+        headings,
+        { chapters: 'I', articles: '1' },
+        'EN',
+      );
+      expect(result.duplicateMatches).toBeUndefined();
+    });
+  });
+
+  describe('linear-time bounds on Formex DELETED and ANNEX scanners (#269, #273)', () => {
+    const fill = (unit: string, n: number) => unit.repeat(Math.ceil(n / unit.length)).slice(0, n);
+
+    it.each<[string, (n: number) => string]>([
+      ['unclosed <?CLG.MDFO openers', (n) => fill('<?CLG.MDFO ID="O1" ACTION="DELETED" ', n)],
+      ['repeated <?CLG.MDFO with question marks', (n) => `<?CLG.MDFO ${fill('a?b ', n)}`],
+      ['long single PI attribute string', (n) => `<?CLG.MDFO ${'a'.repeat(n)}?>`],
+      [
+        'nested <ANNEX> openers without closers',
+        (n) => fill('<ANNEX><TITLE><TI><P>ANNEX I</P></TI></TITLE>', n),
+      ],
+      [
+        'repeated <GR.SEQ> openers inside <ANNEX>',
+        (n) =>
+          `<ANNEX><TITLE><TI><P>ANNEX I</P></TI></TITLE><CONTENTS>${fill('<GR.SEQ LEVEL="1">', n)}</CONTENTS></ANNEX>`,
+      ],
+      [
+        'long line ending in newline in Formex',
+        (n) => `<ACT><ENACTING.TERMS>${'a'.repeat(n)}\n</ENACTING.TERMS></ACT>`,
+      ],
+      [
+        'repeated CRLF inside <ANNEX><CONTENTS>',
+        (n) =>
+          `<ANNEX><TITLE><TI><P>ANNEX I</P></TI></TITLE><CONTENTS>${fill('  \r\n', n)}</CONTENTS></ANNEX>`,
+      ],
+    ])(
+      'stays linear on %s',
+      (_label, build) =>
+        expectLinearReads((n) => {
+          const xml = build(n);
+          return () => readActStructure(xml, 'xml', 'EN');
+        }),
+      CPU_TIMED_TEST_TIMEOUT_MS,
+    );
+  });
 });

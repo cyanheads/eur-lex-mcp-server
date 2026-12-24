@@ -12,6 +12,8 @@ import {
   extractSections,
   parseActStructure,
   parseDocumentStructure,
+  readDocumentStructure,
+  readSelectorString,
 } from '@/services/eurlex-content/act-structure.js';
 import type { EurLexLanguage } from '@/services/eurlex-content/eurlex-content-service.js';
 import { AI_ACT_HEADINGS, actHtml } from '../fixtures/eurlex-act-headings.js';
@@ -454,4 +456,406 @@ describe('case-law selection (#117)', () => {
     const result = extractSections(html, headings, { articles: '1', operative_part: false }, 'EN');
     expect(result).toMatchObject({ requested: ['Article 1'], matched: [], missed: ['Article 1'] });
   });
+});
+
+describe('case-law paragraph selection (#280)', () => {
+  const COJ_JUDGMENT_QUOTED = `<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<body>
+   <p class="coj-sum-title-1"><span class="coj-bold">Judgment</span></p>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/><col width="95%"/>
+      <tr>
+         <td valign="top"><p class="coj-count" id="point1">1</p></td>
+         <td valign="top"><p class="coj-normal">This request concerns Article 82 GDPR.</p></td>
+      </tr>
+   </table>
+   <p class="coj-sum-title-1"><span class="coj-bold">Legal context</span></p>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/><col width="95%"/>
+      <tr>
+         <td valign="top"><p class="coj-count" id="point2">2</p></td>
+         <td valign="top">
+            <p class="coj-normal">Article 5 of the GDPR provides:</p>
+            <p class="coj-normal">‘2. The controller shall be responsible for compliance.’</p>
+         </td>
+      </tr>
+   </table>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/><col width="95%"/>
+      <tr>
+         <td valign="top"><p class="coj-count" id="point14">14</p></td>
+         <td valign="top"><p class="coj-normal">Paragraph fourteen text.</p></td>
+      </tr>
+   </table>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/><col width="95%"/>
+      <tr>
+         <td valign="top"><p class="coj-count" id="point15">15</p></td>
+         <td valign="top"><p class="coj-normal">Paragraph fifteen text.</p></td>
+      </tr>
+   </table>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/><col width="95%"/>
+      <tr>
+         <td valign="top"><p class="coj-count" id="point16">16</p></td>
+         <td valign="top"><p class="coj-normal">Paragraph sixteen text.</p></td>
+      </tr>
+   </table>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/><col width="95%"/>
+      <tr>
+         <td valign="top"><p class="coj-count" id="point85">85</p></td>
+         <td valign="top"><p class="coj-normal">Fear of potential misuse can constitute non-material damage.</p></td>
+      </tr>
+   </table>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/><col width="95%"/>
+      <tr>
+         <td valign="top">\u00a0</td>
+         <td valign="top"><p class="coj-normal">On those grounds, the Court hereby rules:</p></td>
+      </tr>
+   </table>
+   <hr class="coj-note"/>
+   <p class="coj-note">(<span class="coj-note"><a id="t1">*1</a></span>) Language of the case: Bulgarian.</p>
+</body>
+</html>`;
+
+  const HEADINGLESS_OPINION = `<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<body>
+   <p class="coj-subtitle"><span class="coj-bold">I. Legal context</span></p>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/><col width="95%"/>
+      <tr>
+         <td valign="top"><p class="coj-count" id="point1">1.</p></td>
+         <td valign="top"><p class="coj-normal">Article 4 defines personal data breach.</p></td>
+      </tr>
+   </table>
+   <p class="coj-subtitle"><span class="coj-bold">IV. Conclusion</span></p>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/><col width="95%"/>
+      <tr>
+         <td valign="top"><p class="coj-count" id="point84">84.</p></td>
+         <td valign="top">
+            <p class="coj-normal">In the light of the above considerations, I propose that the Court answer:</p>
+            <p class="coj-normal">Articles 5, 24, 32 and 82 must be interpreted as follows.</p>
+         </td>
+      </tr>
+   </table>
+   <hr class="coj-note"/>
+   <p class="coj-note">(<span class="coj-note"><a id="t-1" href="#c-1">1</a></span>) Original language: Italian.</p>
+   <p class="coj-note">(<span class="coj-note"><a id="t-2" href="#c-2">2</a></span>) Trailing footnote body that must not be absorbed.</p>
+</body>
+</html>`;
+
+  const FORMEX_NP_ECR = `<?xml version="1.0" encoding="UTF-8"?><JUDGMENT><CONTENTS.JUDGMENT><GR.SEQ LEVEL="1"><TITLE><TI><P><HT TYPE="BOLD">Judgment</HT></P></TI></TITLE><NP.ECR IDENTIFIER="NP0001"><NO.P>1</NO.P><TXT>First modern Formex paragraph.</TXT></NP.ECR><GR.SEQ LEVEL="2"><TITLE><TI><P><HT TYPE="BOLD">Legal context</HT></P></TI></TITLE><NP.ECR IDENTIFIER="NP0002"><NO.P>2</NO.P><TXT>Quoted provision:</TXT><P><QUOT.S LEVEL="1"><NP><NO.P>1</NO.P><TXT>Quoted inside QUOT.S.</TXT></NP></QUOT.S></P></NP.ECR><NP.ECR IDENTIFIER="NP0003"><NO.P>3</NO.P><TXT>Third modern Formex paragraph.</TXT></NP.ECR></GR.SEQ></GR.SEQ><JURISDICTION><INTRO>On those grounds, the Court hereby rules:</INTRO><LIST TYPE="ARAB"><ITEM><NP><NO.P>1.</NO.P><TXT>Operative item 1.</TXT></NP></ITEM></LIST></JURISDICTION></CONTENTS.JUDGMENT></JUDGMENT>`;
+
+  const FORMEX_LEGACY_UNNUMBERED = `<?xml version="1.0" encoding="UTF-8"?><JUDGMENT><CONTENTS.JUDGMENT><GR.SEQ LEVEL="1"><NP><NO.P>I —</NO.P><TXT>Procedure</TXT></NP><NP><NO.P>A—</NO.P><TXT>Jurisdiction</TXT></NP></GR.SEQ></CONTENTS.JUDGMENT></JUDGMENT>`;
+
+  it('selects single paragraphs and ascending ranges in HTML and Markdown, keeping outline unchanged', () => {
+    const md = htmlToMarkdown(COJ_JUDGMENT_QUOTED);
+    for (const [format, body, src] of [
+      ['html', COJ_JUDGMENT_QUOTED, undefined],
+      ['markdown', md, COJ_JUDGMENT_QUOTED],
+    ] as const) {
+      const s = readDocumentStructure('62021CJ0340', body, format, 'EN', src);
+      expect(s.headings.map((h) => h.label)).toEqual(['Legal context', 'Operative part']);
+      expect(s.paragraphs?.map((p) => p.number)).toEqual(['1', '2', '14', '15', '16', '85']);
+
+      const sel = extractSections(
+        body,
+        s.headings,
+        { paragraphs: '14-16,85' },
+        'EN',
+        s.boundaries,
+        s.rankedBoundaries,
+        s.paragraphs,
+      );
+      expect(sel.requested).toEqual([
+        'Paragraph 14',
+        'Paragraph 15',
+        'Paragraph 16',
+        'Paragraph 85',
+      ]);
+      expect(sel.matched).toEqual(['Paragraph 14', 'Paragraph 15', 'Paragraph 16', 'Paragraph 85']);
+      expect(sel.missed).toEqual([]);
+      expect(sel.text).toContain('Paragraph fourteen text.');
+      expect(sel.text).toContain('Paragraph fifteen text.');
+      expect(sel.text).toContain('Paragraph sixteen text.');
+      expect(sel.text).toContain('Fear of potential misuse');
+      expect(sel.text).not.toContain('On those grounds');
+      expect(sel.text).not.toContain('Paragraph 2');
+    }
+
+    // Paragraph 2 keeps its quoted legislation line and does not collide with "2." in Markdown.
+    const mdStruct = readDocumentStructure(
+      '62021CJ0340',
+      md,
+      'markdown',
+      'EN',
+      COJ_JUDGMENT_QUOTED,
+    );
+    const p2 = extractSections(
+      md,
+      mdStruct.headings,
+      { paragraphs: '2' },
+      'EN',
+      mdStruct.boundaries,
+      mdStruct.rankedBoundaries,
+      mdStruct.paragraphs,
+    );
+    expect(p2.text).toContain('Article 5 of the GDPR provides:');
+    expect(p2.text).toContain('The controller shall be responsible');
+    expect(p2.text).not.toContain('Paragraph fourteen text.');
+  });
+
+  it('stops an AG opinion final paragraph at the footnote separator without changing outline', () => {
+    const md = htmlToMarkdown(HEADINGLESS_OPINION);
+    for (const [format, body, src] of [
+      ['html', HEADINGLESS_OPINION, undefined],
+      ['markdown', md, HEADINGLESS_OPINION],
+    ] as const) {
+      const s = readDocumentStructure('62021CC0340', body, format, 'EN', src);
+      expect(s.headings).toEqual([]);
+      expect(s.paragraphs?.map((p) => p.number)).toEqual(['1', '84']);
+
+      const sel = extractSections(
+        body,
+        s.headings,
+        { paragraphs: '84' },
+        'EN',
+        s.boundaries,
+        s.rankedBoundaries,
+        s.paragraphs,
+      );
+      expect(sel.matched).toEqual(['Paragraph 84']);
+      expect(sel.text).toContain('I propose that the Court answer');
+      expect(sel.text).toContain('Articles 5, 24, 32 and 82');
+      expect(sel.text).not.toContain('Original language: Italian');
+      expect(sel.text).not.toContain('Trailing footnote body');
+    }
+  });
+
+  it('anchors Word-export <A NAME="pointN"> paragraphs at the enclosing <P> and preserves intermediate blocks', () => {
+    const htmlStruct = readDocumentStructure('62023CO0141', ORDER_WORD, 'html', 'EN');
+    expect(htmlStruct.paragraphs?.length).toBeGreaterThan(0);
+    const first = htmlStruct.paragraphs?.[0];
+    expect(first?.number).toBe('1');
+    expect(ORDER_WORD.slice(first!.offset)).toMatch(/^<P class="C01PointnumeroteAltN">/);
+
+    const md = htmlToMarkdown(ORDER_WORD);
+    const mdStruct = readDocumentStructure('62023CO0141', md, 'markdown', 'EN', ORDER_WORD);
+    expect(mdStruct.paragraphs?.map((p) => p.number)).toEqual(
+      htmlStruct.paragraphs?.map((p) => p.number),
+    );
+  });
+
+  it('detects Formex XML paragraphs across <NP.ECR> and older top-level <NP><NO.P>, returning 0 on pre-numbered rulings', () => {
+    const modern = readDocumentStructure('62019CJ0311', FORMEX_NP_ECR, 'xml', 'EN');
+    expect(modern.paragraphs?.map((p) => p.number)).toEqual(['1', '2', '3']);
+    const modernSel = extractSections(
+      FORMEX_NP_ECR,
+      modern.headings,
+      { paragraphs: '2-3' },
+      'EN',
+      modern.boundaries,
+      modern.rankedBoundaries,
+      modern.paragraphs,
+    );
+    expect(modernSel.matched).toEqual(['Paragraph 2', 'Paragraph 3']);
+    expect(modernSel.text).toContain('Quoted inside QUOT.S.');
+    expect(modernSel.text).toContain('Third modern Formex paragraph.');
+    expect(modernSel.text).not.toContain('Operative item 1.');
+
+    const older = readDocumentStructure('62012CJ0131', JUDGMENT_FORMEX, 'xml', 'EN');
+    expect(older.paragraphs?.map((p) => p.number)).toEqual(['1', '3', '14', '36', '100']);
+    const olderSel = extractSections(
+      JUDGMENT_FORMEX,
+      older.headings,
+      { paragraphs: '14,100' },
+      'EN',
+      older.boundaries,
+      older.rankedBoundaries,
+      older.paragraphs,
+    );
+    expect(olderSel.matched).toEqual(['Paragraph 14', 'Paragraph 100']);
+    expect(olderSel.text).toContain('Costeja González');
+    expect(olderSel.text).toContain('Since these proceedings');
+    expect(olderSel.text).not.toContain('On those grounds');
+
+    const legacy = readDocumentStructure('61962CJ0026', FORMEX_LEGACY_UNNUMBERED, 'xml', 'EN');
+    expect(legacy.paragraphs ?? []).toEqual([]);
+  });
+
+  it('handles en-dash ranges, prefixes, deduplication, inverted ranges, and oversized ranges without unbounded expansion', () => {
+    const s = readDocumentStructure('62021CJ0340', COJ_JUDGMENT_QUOTED, 'html', 'EN');
+    const dedup = extractSections(
+      COJ_JUDGMENT_QUOTED,
+      s.headings,
+      { paragraphs: 'Paragraph 14–16, 15-16, Paragraph 85, 85' },
+      'EN',
+      s.boundaries,
+      s.rankedBoundaries,
+      s.paragraphs,
+    );
+    expect(dedup.requested).toEqual([
+      'Paragraph 14',
+      'Paragraph 15',
+      'Paragraph 16',
+      'Paragraph 85',
+    ]);
+    expect(dedup.matched).toEqual(['Paragraph 14', 'Paragraph 15', 'Paragraph 16', 'Paragraph 85']);
+
+    const bad = extractSections(
+      COJ_JUDGMENT_QUOTED,
+      s.headings,
+      { paragraphs: '16-14, 1-999999, 999' },
+      'EN',
+      s.boundaries,
+      s.rankedBoundaries,
+      s.paragraphs,
+    );
+    expect(bad.matched).toEqual([]);
+    expect(bad.missed).toEqual(['Paragraph 16-14', 'Paragraph 1-999999', 'Paragraph 999']);
+  });
+
+  it('parses Paragraph strings in readSelectorString and rejects bare/plural/mixed forms', () => {
+    expect(readSelectorString('Paragraph 85')).toEqual({ paragraphs: '85' });
+    expect(readSelectorString('Paragraph 14-16, 85')).toEqual({ paragraphs: '14-16,85' });
+    expect(readSelectorString('Paragraph 14–16')).toEqual({ paragraphs: '14-16' });
+    expect(readSelectorString('Paragraph 14 - 16, 85')).toEqual({ paragraphs: '14-16,85' });
+    expect(readSelectorString('Paragraph')).toBeUndefined();
+    expect(readSelectorString('Paragraphs 85')).toBeUndefined();
+    expect(readSelectorString('Paragraph 1, Article 1')).toBeUndefined();
+  });
+
+  it('keeps nested recital tables inside a paragraph and stops trimmed AG opinion at <p class="coj-note">', () => {
+    // JUDGMENT_CONVEX_EN paragraph 3 contains 6 nested recital layout tables.
+    const md = htmlToMarkdown(JUDGMENT_CONVEX_EN);
+    for (const [format, body, src] of [
+      ['html', JUDGMENT_CONVEX_EN, undefined],
+      ['markdown', md, JUDGMENT_CONVEX_EN],
+    ] as const) {
+      const s = readDocumentStructure('62012CJ0131', body, format, 'EN', src);
+      const p3 = extractSections(
+        body,
+        s.headings,
+        { paragraphs: '3' },
+        'EN',
+        s.boundaries,
+        s.rankedBoundaries,
+        s.paragraphs,
+      );
+      expect(p3.text).toContain('Directive 95/46');
+      expect(p3.text).toContain('(25)');
+      expect(p3.text).not.toContain('The dispute in the main proceedings');
+      // Operative part still runs to the end of the body despite the rank-5 footnote boundary.
+      const op = extractSections(
+        body,
+        s.headings,
+        { operative_part: true },
+        'EN',
+        s.boundaries,
+        s.rankedBoundaries,
+        s.paragraphs,
+      );
+      expect(op.sections[0]!.offset + op.sections[0]!.chars).toBe(body.length);
+    }
+
+    // AG_OPINION_COJ has <p class="coj-note"> without <hr>; paragraph 64 still stops before footnote 57.
+    const agMd = htmlToMarkdown(AG_OPINION_COJ);
+    for (const [format, body, src] of [
+      ['html', AG_OPINION_COJ, undefined],
+      ['markdown', agMd, AG_OPINION_COJ],
+    ] as const) {
+      const s = readDocumentStructure('62023CC0135', body, format, 'EN', src);
+      const p64 = extractSections(
+        body,
+        s.headings,
+        { paragraphs: '64' },
+        'EN',
+        s.boundaries,
+        s.rankedBoundaries,
+        s.paragraphs,
+      );
+      expect(p64.matched).toEqual(['Paragraph 64']);
+      expect(p64.text).toContain('I propose that the Court answer');
+      expect(p64.text).not.toContain('Judgment in');
+      expect(p64.text).not.toContain('paragraph 41');
+    }
+  });
+
+  it('deduplicates a paragraph nested inside a selected heading via outermostSections and aligns linked openings in Markdown', () => {
+    const htmlWithLink = `<html><body>
+      <p class="coj-sum-title-1"><span class="coj-bold">Judgment</span></p>
+      <table><tr><td><p class="coj-count" id="point1">1</p></td><td><p class="coj-normal"><a href="http://example.com/c1">Case C-1/20</a> settled this point.</p></td></tr></table>
+      <p class="coj-sum-title-1"><span class="coj-bold">Legal context</span></p>
+      <table><tr><td><p class="coj-count" id="point2">2</p></td><td><p class="coj-normal">Second paragraph inside Legal context.</p></td></tr></table>
+      <p class="coj-sum-title-1"><span class="coj-bold">Costs</span></p>
+      <table><tr><td><p class="coj-count" id="point3">3</p></td><td><p class="coj-normal">Third paragraph.</p></td></tr></table>
+    </body></html>`;
+    const md = htmlToMarkdown(htmlWithLink);
+    const s = readDocumentStructure('62021CJ0340', md, 'markdown', 'EN', htmlWithLink);
+    expect(s.paragraphs?.map((p) => p.number)).toEqual(['1', '2', '3']);
+    const p1 = extractSections(
+      md,
+      s.headings,
+      { paragraphs: '1' },
+      'EN',
+      s.boundaries,
+      s.rankedBoundaries,
+      s.paragraphs,
+    );
+    expect(p1.text).toContain('Case C-1/20');
+
+    // Heading 1 ("Legal context") contains Paragraph 2; selecting both returns Heading 1's text once while addressing both.
+    const both = extractSections(
+      md,
+      s.headings,
+      { headings: '1', paragraphs: '2' },
+      'EN',
+      s.boundaries,
+      s.rankedBoundaries,
+      s.paragraphs,
+    );
+    expect(both.sections.map((sec) => sec.label)).toEqual(['Legal context', 'Paragraph 2']);
+    expect(both.text.split('Second paragraph inside Legal context.').length - 1).toBe(1);
+  });
+
+  it(
+    'stays linear across adversarial HTML, Markdown, Formex XML, and range inputs (#280)',
+    async () => {
+      const checkLinear = async (label: string, runFor: (n: number) => () => unknown) => {
+        const base = Math.max(0.01, await bestCpuMs(runFor(5_000), 5));
+        const end = await bestCpuMs(runFor(320_000), 3);
+        const info = `${label}: ${end.toFixed(3)} ms at 320k vs ${base.toFixed(3)} ms at 5k`;
+        expect(end, info).toBeLessThan(1_000);
+        expect(end / base, info).toBeLessThan(256);
+      };
+
+      await checkLinear('HTML unclosed tags and repeated point attrs', (n) => {
+        const html = `<p id="point1" ${'x="y" '.repeat(n / 12)}>${'<p id="point'.repeat(n / 24)}`;
+        return () => readDocumentStructure('62021CJ0340', html, 'html', 'EN');
+      });
+      await checkLinear('HTML repeated blank lines with CRLF', (n) => {
+        const html = `<table><tr><td><p id="point1">1</p></td><td><p>Start</p></td></tr></table>${'  \r\n'.repeat(n / 4)}`;
+        return () => readDocumentStructure('62021CJ0340', html, 'html', 'EN');
+      });
+      await checkLinear('Markdown unclosed link brackets before ]()', (n) => {
+        const md = `1 Start\n${'['.repeat(n - 16)}]()\n`;
+        const src = '<table><tr><td><p id="point1">1</p></td><td><p>Start</p></td></tr></table>';
+        return () => readDocumentStructure('62021CJ0340', md, 'markdown', 'EN', src);
+      });
+      await checkLinear('Formex XML unclosed NP/NO.P tags', (n) => {
+        const xml = `<JUDGMENT>${'<NP><NO.P>1'.repeat(n / 11)}</JUDGMENT>`;
+        return () => readDocumentStructure('62012CJ0131', xml, 'xml', 'EN');
+      });
+      await checkLinear('oversized and repeated paragraph ranges', (n) => {
+        const raw = '1-999999,16-14,1-2,'.repeat(Math.max(1, Math.floor(n / 19)));
+        return () => extractSections('1 Start', [], { paragraphs: raw }, 'EN');
+      });
+    },
+    CPU_TIMED_TEST_TIMEOUT_MS,
+  );
 });

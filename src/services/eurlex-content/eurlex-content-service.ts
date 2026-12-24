@@ -42,7 +42,7 @@ import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { parse } from 'node-html-parser';
 import type { ServerConfig } from '@/config/server-config.js';
-import { type ActHeading, readDocumentStructure } from './act-structure.js';
+import { type ActHeading, type RankedBoundary, readDocumentStructure } from './act-structure.js';
 import { readFormexPackage } from './formex-package.js';
 import { convertBody } from './html-to-markdown.js';
 
@@ -214,8 +214,9 @@ export interface ContentOmissions {
 
 /**
  * An available body as a call serves it: the text in the requested format, the
- * language it was served in, and for Markdown the heading list and boundaries read
- * once against the HTML it was rendered from. The HTML itself is never kept.
+ * language it was served in, and for Markdown the heading list, boundaries,
+ * case-law paragraphs, and rank-scoped boundaries read once against the HTML it
+ * was rendered from. The HTML itself is never kept.
  */
 interface ServedBody {
   alternativeRepresentations?: { format: 'pdf'; language: EurLexLanguage; url: string }[];
@@ -225,6 +226,8 @@ interface ServedBody {
   headings?: ActHeading[];
   language: EurLexLanguage;
   languageFallback?: string;
+  paragraphs?: ActHeading[];
+  rankedBoundaries?: RankedBoundary[];
 }
 
 /**
@@ -232,11 +235,11 @@ interface ServedBody {
  * through verbatim; `markdown` is converted server-side from the HTML body, and its
  * structure is read then, while the HTML is at hand to tell an act's own headings
  * from the ones it quotes (#106), to find a case-law body's section headings
- * (#117), and to find where an act's sections stop (#153) — markup the conversion
- * drops. The CELEX picks the parser, and it keys the cache entry, so a cached
- * structure is always that parser's. Omissions are counted in the wire body: missing
- * tables for either HTML-based format, images for Markdown alone, since html keeps
- * them.
+ * (#117) and numbered paragraphs (#280), and to find where sections stop (#153,
+ * #280) — markup the conversion drops. The CELEX picks the parser, and it keys
+ * the cache entry, so a cached structure is always that parser's. Omissions are
+ * counted in the wire body: missing tables for either HTML-based format, images
+ * for Markdown alone, since html keeps them.
  */
 function renderBody(
   celexNumber: string,
@@ -257,17 +260,24 @@ function renderBody(
   };
   if (!converted) return { content: wire, ...served };
   const content = converted.markdown;
-  const { headings, boundaries } = readDocumentStructure(
+  const { headings, boundaries, paragraphs, rankedBoundaries } = readDocumentStructure(
     celexNumber,
     content,
     'markdown',
     language,
     wire,
   );
-  return { content, headings, boundaries, ...served };
+  return {
+    content,
+    headings,
+    boundaries,
+    ...(paragraphs ? { paragraphs } : {}),
+    ...(rankedBoundaries ? { rankedBoundaries } : {}),
+    ...served,
+  };
 }
 
-/** Characters an entry retains: its text, fallback note, and heading strings. */
+/** Characters an entry retains: its text, fallback note, heading strings, and paragraph strings. */
 function retainedChars(body: ServedBody): number {
   let chars = body.content.length + (body.languageFallback?.length ?? 0);
   for (const representation of body.alternativeRepresentations ?? []) {
@@ -276,6 +286,9 @@ function retainedChars(body: ServedBody): number {
   }
   for (const h of body.headings ?? []) {
     chars += h.label.length + h.number.length + (h.title?.length ?? 0);
+  }
+  for (const p of body.paragraphs ?? []) {
+    chars += p.label.length + p.number.length + (p.title?.length ?? 0);
   }
   return chars;
 }
@@ -346,6 +359,10 @@ function servedResult(body: ServedBody, format: ContentFormat): FetchContentResu
     ...(body.languageFallback ? { languageFallback: body.languageFallback } : {}),
     ...(body.headings ? { headings: body.headings.map((h) => ({ ...h })) } : {}),
     ...(body.boundaries ? { boundaries: [...body.boundaries] } : {}),
+    ...(body.paragraphs ? { paragraphs: body.paragraphs.map((p) => ({ ...p })) } : {}),
+    ...(body.rankedBoundaries
+      ? { rankedBoundaries: body.rankedBoundaries.map((b) => ({ ...b })) }
+      : {}),
   };
 }
 
@@ -365,6 +382,19 @@ const MIN_CONTENT_LENGTH = 100;
 function isChallengeResponse(body: string): boolean {
   const head = body.slice(0, 4096).toLowerCase();
   return CHALLENGE_MARKERS.some((marker) => head.includes(marker));
+}
+
+/** True when `bytes` is empty or decodes to whitespace only (empty HTTP 202 throttle, #278). */
+function isEmptyOrWhitespaceBytes(bytes: Uint8Array): boolean {
+  let hasNonAscii = false;
+  for (const byte of bytes) {
+    if (byte >= 0x80) {
+      hasNonAscii = true;
+    } else if (byte !== 0x20 && (byte < 0x09 || byte > 0x0d)) {
+      return false;
+    }
+  }
+  return !hasNonAscii || new TextDecoder().decode(bytes).trim().length === 0;
 }
 
 /**
@@ -429,8 +459,22 @@ ${children.join('\n')}
 </formex-multipart>`;
 }
 
-/** The unrecoverable refusal of a WAF challenge in place of the act text (#16). */
-function contentChallenge(celexNumber: string) {
+/** The unrecoverable refusal of a WAF challenge or empty HTTP 202 throttle in place of the act text (#16, #278). */
+function contentChallenge(celexNumber: string, throttled = false) {
+  if (throttled) {
+    return serviceUnavailable(
+      `CELLAR is temporarily throttling content requests for CELEX ${celexNumber} (empty HTTP 202).`,
+      {
+        celexNumber,
+        reason: 'content_challenge',
+        status: 202,
+        retryable: true,
+        recovery: {
+          hint: 'CELLAR is temporarily throttling requests (HTTP 202). Wait about a minute and call again.',
+        },
+      },
+    );
+  }
   return serviceUnavailable(
     `The EU content endpoint returned a bot-challenge interstitial instead of the act text for CELEX ${celexNumber}.`,
     {
@@ -448,12 +492,13 @@ function contentChallenge(celexNumber: string) {
  * "300 Multiple Choices" index body listing the sibling Formex part URLs — only
  * the `application/xml;type=fmx4` variant ever produces it. `package` carries the
  * raw bytes of a 2xx answer to the zipped-package variant, zip or not (#108).
+ * `challenge` carries `throttled: true` for an empty HTTP 202 WAF throttle (#278).
  */
 type FetchOutcome =
   | { kind: 'content'; text: string }
   | { kind: 'no_representation' }
   | { kind: 'upstream_failure' }
-  | { kind: 'challenge' }
+  | { kind: 'challenge'; throttled?: boolean }
   | { kind: 'multipart'; body: string }
   | { kind: 'package'; bytes: Uint8Array };
 
@@ -499,6 +544,10 @@ export interface FetchContentResult {
   language: EurLexLanguage;
   /** Set when a language fallback occurred. */
   languageFallback?: string;
+  /** Numbered paragraphs of an available case-law `markdown` body, read against wire HTML (#280). */
+  paragraphs?: ActHeading[];
+  /** Rank-scoped stops of an available `markdown` body, e.g. case-law footnote boundaries (#280). */
+  rankedBoundaries?: RankedBoundary[];
   /** Set when contentAvailable is false. */
   unavailabilityReason?: ContentUnavailabilityReason;
 }
@@ -665,14 +714,15 @@ export class EurLexContentService {
     let reason: ContentUnavailabilityReason = 'no_representation';
     for (const accept of ACCEPT_BY_FORMAT[format]) {
       const outcome = await this.fetchUrl(url, accept, isoLanguage, ctx);
-      if (outcome.kind === 'challenge') throw contentChallenge(celexNumber);
+      if (outcome.kind === 'challenge') throw contentChallenge(celexNumber, outcome.throttled);
       // A 300 (multi-part Formex, xml path only): follow the sibling part
-      // references and assemble the full act. Assembly is best-effort — on
-      // failure falls through so the variant loop ends as unavailable, never a
-      // throw.
+      // references and assemble the full act. Assembly is best-effort for
+      // ordinary part failures, except an empty HTTP 202 throttle which fails
+      // immediately so the caller does not fall back to another variant or English (#278).
       if (outcome.kind === 'multipart') {
         const assembled = await this.assembleFormexParts(outcome.body, accept, isoLanguage, ctx);
-        if (assembled !== null) return { kind: 'content', text: assembled };
+        if (assembled.kind === 'throttled') throw contentChallenge(celexNumber, true);
+        if (assembled.kind === 'content') return assembled;
         reason = combineUnavailabilityReasons(reason, 'multipart_incomplete');
         continue;
       }
@@ -688,7 +738,7 @@ export class EurLexContentService {
     const outcome = await this.fetchUrl(url, FORMEX_PACKAGE_ACCEPT, isoLanguage, ctx);
     switch (outcome.kind) {
       case 'challenge':
-        throw contentChallenge(celexNumber);
+        throw contentChallenge(celexNumber, outcome.throttled);
       case 'package': {
         const parts = readFormexPackage(outcome.bytes);
         return parts
@@ -734,10 +784,16 @@ export class EurLexContentService {
 
         if (accept === FORMEX_PACKAGE_ACCEPT && response.ok) {
           const bytes = new Uint8Array(await response.arrayBuffer());
+          if (response.status === 202 && isEmptyOrWhitespaceBytes(bytes)) {
+            return { kind: 'challenge', throttled: true };
+          }
           const head = new TextDecoder().decode(bytes.subarray(0, 4096));
           return isChallengeResponse(head) ? { kind: 'challenge' } : { kind: 'package', bytes };
         }
         const text = await response.text();
+        if (response.status === 202 && text.trim().length === 0) {
+          return { kind: 'challenge', throttled: true };
+        }
         if (isChallengeResponse(text)) return { kind: 'challenge' };
         if (response.status === 300) return { kind: 'multipart', body: text };
         if (response.status === 404) return { kind: 'no_representation' };
@@ -762,29 +818,32 @@ export class EurLexContentService {
    * Reconstruct a multi-part Formex act from a CELLAR "300 Multiple Choices"
    * index. Discovers the sibling part URLs, fetches each with the same Formex
    * `Accept`/`Accept-Language` used for the act, and concatenates them in stream
-   * order. Best-effort: no discoverable parts, or any part that does not return a
-   * body, yields `null` so the caller falls back to `contentAvailable: false`.
-   * Never throws — a challenge or error mid-assembly is treated as failure, not
-   * surfaced (unlike the primary fetch, which throws on a challenge).
+   * order. An empty HTTP 202 throttle on any sibling part returns `throttled` so
+   * the caller fails immediately with `content_challenge` (#278); any other
+   * incomplete part (including an HTML-body WAF page) returns `incomplete` so
+   * the caller falls back to `multipart_incomplete`.
    */
   private async assembleFormexParts(
     indexBody: string,
     accept: string,
     isoLanguage: string,
     ctx: Context,
-  ): Promise<string | null> {
+  ): Promise<{ kind: 'content'; text: string } | { kind: 'throttled' } | { kind: 'incomplete' }> {
     const partUrls = extractFormexPartUrls(indexBody);
-    if (partUrls.length === 0) return null;
+    if (partUrls.length === 0) return { kind: 'incomplete' };
 
     const outcomes = await Promise.all(
       partUrls.map((partUrl) => this.fetchUrl(partUrl, accept, isoLanguage, ctx)),
     );
+    for (const outcome of outcomes) {
+      if (outcome.kind === 'challenge' && outcome.throttled) return { kind: 'throttled' };
+    }
     const parts: string[] = [];
     for (const outcome of outcomes) {
-      if (outcome.kind !== 'content') return null;
+      if (outcome.kind !== 'content') return { kind: 'incomplete' };
       parts.push(outcome.text);
     }
-    return combineFormexParts(parts, 'streams');
+    return { kind: 'content', text: combineFormexParts(parts, 'streams') };
   }
 }
 

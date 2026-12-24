@@ -930,7 +930,12 @@ ${strip(PACKAGE_ANNEX)}
       expect(content).not.toContain(strip(PACKAGE_TOC));
       // The assembled act outlines like any Formex body.
       const headings = parseActStructure(content, 'xml', 'EN');
-      expect(headings.map((h) => h.label)).toEqual(['CHAPTER I', 'Article 1', 'Article 2']);
+      expect(headings.map((h) => h.label)).toEqual([
+        'CHAPTER I',
+        'Article 1',
+        'Article 2',
+        'ANNEX I',
+      ]);
     });
 
     it('reads the older package naming (*.doc.xml manifest, no toc)', async () => {
@@ -1416,6 +1421,76 @@ ${strip(PACKAGE_ANNEX)}
       expect(mockFetch).toHaveBeenCalledTimes(1);
     });
 
+    it('caches case-law Markdown paragraphs and footnote boundaries, isolates caller mutations, and counts paragraphs in retainedChars (#280)', async () => {
+      serve(JUDGMENT_CONVEX_EN);
+      const service = makeService();
+      const first = await service.fetchContent(
+        '62012CJ0131',
+        'EN',
+        'markdown',
+        createMockContext(),
+      );
+      const pristine = structuredClone(first);
+
+      expect(first.paragraphs?.map((p) => p.number)).toEqual(['1', '3', '14', '100']);
+      expect(first.rankedBoundaries?.length).toBeGreaterThan(0);
+
+      // Mutate caller's copies; cached entry must stay intact.
+      first.paragraphs![0]!.label = 'Tampered';
+      first.paragraphs?.push({
+        kind: 'paragraph',
+        label: 'Paragraph 999',
+        number: '999',
+        offset: 0,
+      });
+      first.rankedBoundaries?.splice(0, 1, { offset: 0, rank: 1 });
+
+      const second = await service.fetchContent(
+        '62012CJ0131',
+        'EN',
+        'markdown',
+        createMockContext(),
+      );
+      expect(second).toEqual(pristine);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+
+      // HTML and legislation Markdown carry no cached paragraphs.
+      const asHtml = await service.fetchContent('62012CJ0131', 'EN', 'html', createMockContext());
+      expect(asHtml).not.toHaveProperty('paragraphs');
+      expect(asHtml).not.toHaveProperty('rankedBoundaries');
+
+      // retainedChars includes paragraph strings: a body just below 16M chars whose
+      // paragraph labels push it over 16M must not be stored in the cache.
+      const paraCount = 50;
+      const paraRows = Array.from(
+        { length: paraCount },
+        (_, i) =>
+          `<table><tr><td><p class="coj-count" id="point${i + 1}">${i + 1}</p></td><td><p class="coj-normal">Para ${i + 1} body.</p></td></tr></table>`,
+      ).join('\n');
+      const filler = 'x'.repeat(15_998_800);
+      const bigHtml = `<html><body>${paraRows}<p>${filler}</p></body></html>`;
+      serve(bigHtml);
+      const bigService = makeService();
+      const bigFirst = await bigService.fetchContent(
+        '62021CJ0999',
+        'EN',
+        'markdown',
+        createMockContext(),
+      );
+      expect(bigFirst.content.length).toBeLessThan(16_000_000);
+      expect(bigFirst.paragraphs?.length).toBe(paraCount);
+      // Paragraph label+number chars (~600+) plus content (~15,999,800+) exceed 16,000,000,
+      // so the entry is skipped and a second fetch hits mockFetch again.
+      const paragraphChars = (bigFirst.paragraphs ?? []).reduce(
+        (sum, p) => sum + p.label.length + p.number.length,
+        0,
+      );
+      expect(bigFirst.content.length + paragraphChars).toBeGreaterThan(16_000_000);
+      const callsAfterFirst = mockFetch.mock.calls.length;
+      await bigService.fetchContent('62021CJ0999', 'EN', 'markdown', createMockContext());
+      expect(mockFetch.mock.calls.length).toBe(callsAfterFirst + 1);
+    });
+
     it('stores no entry for an unavailable body', async () => {
       serve('not found', 404);
       const service = makeService();
@@ -1619,6 +1694,210 @@ ${strip(PACKAGE_ANNEX)}
     ).rejects.toMatchObject({
       code: JsonRpcErrorCode.ServiceUnavailable,
       data: { reason: 'content_challenge' },
+    });
+  });
+
+  // --- #278: empty HTTP 202 throttling across HTML, Markdown, XML, zip package, and 300 parts ---
+
+  describe('empty HTTP 202 throttling (#278)', () => {
+    const FMX4 = 'application/xml;type=fmx4';
+    const ZIP = 'application/zip;mtype=fmx4';
+
+    it('characterization: preserves non-empty HTTP 202 valid HTML, XML, and zipped Formex packages', async () => {
+      mockFetch.mockResolvedValueOnce(new Response(GDPR_XHTML, { status: 202 }));
+      const htmlRes = await makeService().fetchContent(
+        '32016R0679',
+        'EN',
+        'html',
+        createMockContext(),
+      );
+      expect(htmlRes.contentAvailable).toBe(true);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+
+      mockFetch.mockResolvedValueOnce(new Response(FORMEX_SINGLE_PART_ACT, { status: 202 }));
+      const xmlRes = await makeService().fetchContent(
+        '32016R0679',
+        'EN',
+        'xml',
+        createMockContext(),
+      );
+      expect(xmlRes.contentAvailable).toBe(true);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+
+      mockFetch.mockImplementation((_url: string, init: { headers: Record<string, string> }) =>
+        Promise.resolve(
+          init.headers.Accept === ZIP
+            ? new Response(buildZip(actByActPackage()), {
+                status: 202,
+                headers: { 'Content-Type': 'application/zip' },
+              })
+            : new Response('not found', { status: 404 }),
+        ),
+      );
+      const zipRes = await makeService().fetchContent(
+        '32024R1689',
+        'EN',
+        'xml',
+        createMockContext(),
+      );
+      expect(zipRes.contentAvailable).toBe(true);
+      expect(zipRes.content).toContain('<formex-multipart');
+    });
+
+    it('characterization: optional PDF discovery degrades cleanly when CELLAR answers with empty HTTP 202', async () => {
+      const legacyTableHtml = `${GDPR_XHTML.replace('</body>', '<p>&gt;TABLE&gt;</p></body>')}`;
+      mockFetch.mockImplementation((_url: string, init: { headers: Record<string, string> }) => {
+        if (init.headers.Accept?.includes('application/pdf')) {
+          return Promise.resolve(
+            new Response('', { status: 202, headers: { 'x-amzn-waf-action': 'challenge' } }),
+          );
+        }
+        return Promise.resolve(new Response(legacyTableHtml, { status: 200 }));
+      });
+
+      const result = await makeService().fetchContent(
+        '32000L0060',
+        'EN',
+        'html',
+        createMockContext(),
+      );
+
+      expect(result.contentAvailable).toBe(true);
+      expect(result.contentOmissions).toEqual({ tables: 1 });
+      expect(result.alternativeRepresentations).toBeUndefined();
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      ['html', 'bare empty 202', '', undefined],
+      ['html', 'empty 202 with WAF header', '', { 'x-amzn-waf-action': 'challenge' }],
+      ['markdown', 'whitespace-only 202', '  \r\n\t ', undefined],
+      ['xml', 'empty 202', '', { 'x-amzn-waf-action': 'challenge' }],
+    ] as const)(
+      'fails primary %s (%s) immediately with content_challenge, status 202, retryable true, no variant/EN fallback, and no cache write',
+      async (format, _label, body, headers) => {
+        const service = makeService();
+        mockFetch.mockResolvedValueOnce(
+          new Response(body, headers ? { status: 202, headers } : { status: 202 }),
+        );
+
+        await expect(
+          service.fetchContent('32016R0679', 'FR', format, createMockContext()),
+        ).rejects.toMatchObject({
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: {
+            celexNumber: '32016R0679',
+            reason: 'content_challenge',
+            status: 202,
+            retryable: true,
+            recovery: { hint: expect.stringMatching(/minute/i) },
+          },
+        });
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+        expect(headersOf(mockFetch.mock.calls[0])['Accept-Language']).toBe('fra');
+
+        // Nothing cached: next call fetches fresh and succeeds.
+        const freshBody = format === 'xml' ? FORMEX_SINGLE_PART_ACT : GDPR_XHTML;
+        mockFetch.mockResolvedValueOnce(new Response(freshBody, { status: 200 }));
+        const next = await service.fetchContent('32016R0679', 'FR', format, createMockContext());
+        expect(next.contentAvailable).toBe(true);
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+      },
+    );
+
+    it.each([
+      ['empty 202', ''],
+      ['whitespace-only 202', '   \r\n  '],
+    ])(
+      'fails zipped Formex package (%s) immediately with content_challenge, status 202, no EN fallback, and no cache write',
+      async (_label, body) => {
+        const service = makeService();
+        mockFetch.mockImplementation((_url: string, init: { headers: Record<string, string> }) =>
+          Promise.resolve(
+            init.headers.Accept === ZIP
+              ? new Response(body, { status: 202, headers: { 'x-amzn-waf-action': 'challenge' } })
+              : new Response('not found', { status: 404 }),
+          ),
+        );
+
+        await expect(
+          service.fetchContent('32024R1689', 'FR', 'xml', createMockContext()),
+        ).rejects.toMatchObject({
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: {
+            celexNumber: '32024R1689',
+            reason: 'content_challenge',
+            status: 202,
+            retryable: true,
+            recovery: { hint: expect.stringMatching(/minute/i) },
+          },
+        });
+        expect(
+          mockFetch.mock.calls.map((c) => [headersOf(c).Accept, headersOf(c)['Accept-Language']]),
+        ).toEqual([
+          [FMX4, 'fra'],
+          [ZIP, 'fra'],
+        ]);
+
+        // Nothing cached: next call fetches fresh and succeeds.
+        mockFetch.mockImplementation((_url: string, init: { headers: Record<string, string> }) =>
+          Promise.resolve(
+            init.headers.Accept === ZIP
+              ? new Response(buildZip(actByActPackage()), { status: 200 })
+              : new Response('not found', { status: 404 }),
+          ),
+        );
+        const next = await service.fetchContent('32024R1689', 'FR', 'xml', createMockContext());
+        expect(next.contentAvailable).toBe(true);
+      },
+    );
+
+    it('fails Formex 300 multipart sibling part empty 202 immediately with content_challenge, status 202, no EN fallback, and no cache write', async () => {
+      const service = makeService();
+      mockFetch.mockImplementation((url: string) => {
+        if (url.includes('/DOC_1'))
+          return Promise.resolve(new Response(FORMEX_DOC_1, { status: 200 }));
+        if (url.includes('/DOC_2')) {
+          return Promise.resolve(
+            new Response('', { status: 202, headers: { 'x-amzn-waf-action': 'challenge' } }),
+          );
+        }
+        return Promise.resolve(new Response(FORMEX_MULTIPART_INDEX_300, { status: 300 }));
+      });
+
+      await expect(
+        service.fetchContent('32016R0679', 'FR', 'xml', createMockContext()),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: {
+          celexNumber: '32016R0679',
+          reason: 'content_challenge',
+          status: 202,
+          retryable: true,
+          recovery: { hint: expect.stringMatching(/minute/i) },
+        },
+      });
+      // Exactly 3 GETs for FR (300 index + DOC_1 + DOC_2) — no EN fallback!
+      expect(mockFetch).toHaveBeenCalledTimes(3);
+      expect(mockFetch.mock.calls.every((c) => headersOf(c)['Accept-Language'] === 'fra')).toBe(
+        true,
+      );
+
+      // Even when DOC_1 is 404 and DOC_2 is empty 202, throttle wins over multipart_incomplete.
+      mockFetch.mockClear();
+      mockFetch.mockImplementation((url: string) => {
+        if (url.includes('/DOC_1'))
+          return Promise.resolve(new Response('not found', { status: 404 }));
+        if (url.includes('/DOC_2')) return Promise.resolve(new Response('   ', { status: 202 }));
+        return Promise.resolve(new Response(FORMEX_MULTIPART_INDEX_300, { status: 300 }));
+      });
+      await expect(
+        service.fetchContent('32016R0679', 'FR', 'xml', createMockContext()),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: { reason: 'content_challenge', status: 202, retryable: true },
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(3);
     });
   });
 });
