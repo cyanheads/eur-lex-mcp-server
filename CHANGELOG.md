@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.21.6](changelog/0.21.x/0.21.6.md) — 2026-12-23
+
+Fixes act-structure headings, titles, XML annexes, and deleted Formex spans; adds case-law paragraph selection, Recommendation citations, search procedure summaries, set-aside ruling reporting, and typed SPARQL outage handling; and cuts tools/list schema size by 28.5%.
+
 ## [0.21.5](changelog/0.21.x/0.21.5.md) — 2026-12-21
 
 Markdown keeps table columns, superscripts and formula positions, documents name the rulings that annulled an act or declared it invalid, and EuroVoc search can include narrower concepts.
