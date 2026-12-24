@@ -19,13 +19,11 @@ export interface LimitClamp {
 /** The `limit_clamp` enrichment field, declared by every tool whose `limit` clamps. */
 export const limitClampEnrichment = z
   .object({
-    requested: z.number().int().describe('The limit the call asked for.'),
-    applied: z.number().int().describe('The limit served: the per-call maximum.'),
+    requested: z.number().int().describe('Requested limit.'),
+    applied: z.number().int().describe('Applied per-call maximum.'),
   })
   .optional()
-  .describe(
-    'Present only when limit exceeded the per-call maximum: the value asked for and the value served. The response follows the applied value.',
-  );
+  .describe('Present when limit exceeded the per-call max; response uses applied.');
 
 /** The `content[]` trailer line for `limit_clamp`. */
 export const limitClampTrailer = {

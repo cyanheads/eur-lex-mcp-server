@@ -9,6 +9,8 @@ import { getCellarSparqlService } from '@/services/cellar-sparql/cellar-sparql-s
 import { CELEX_PATTERN, normalizeCelex } from '@/services/cellar-sparql/eli-resolution.js';
 import { celexMissError, findHeldCelex } from '@/services/cellar-sparql/held-celex.js';
 import {
+  findConsolidationBaseCelex,
+  isConsolidatedCelex,
   RELATION_TYPES,
   resolvedVersions,
   SOURCE_CELEX_MAX_LENGTH,
@@ -29,7 +31,7 @@ export const eurlex_document_relations_resource = resource(
   {
     name: 'EUR-Lex document relations',
     description:
-      'One-hop CDM relationship summary for a CELLAR work by CELEX number: amendment and repeal chain, consolidations, national transposition measures, legal basis and the works adopted under it, the proposal it adopts (or, for a proposal, the act that adopted it), interpreting rulings (or, for a ruling, what it interprets), the rulings that annulled it, declared it invalid, or dismissed an action or appeal against it (or, for a ruling, what it annulled, set aside, declared invalid, or left standing), the corrigenda correcting it (or, for a corrigendum, the act it corrects), and citations — the newest 25 per relation type and direction. Each related work carries its CELEX, its document date, and its English title where it has them, and national transposition rows also carry their member state, national journal publication date (publication_date), and work-level notification date where CELLAR records them; with no publication_date, related_date can be the notification date. A TFEU, TEU, or Charter article or whole text reads its incoming edges in all four Lisbon versions, each such row naming in recorded_against the versions its edge is recorded against. A CELEX containing "/" is read with each "/" encoded as %2F: eurlex://document/12016P%2FTXT/relations.',
+      'One-hop CDM relationship summary for a CELLAR work by CELEX number: amendment and repeal chain, consolidations, national transposition measures, legal basis and the works adopted under it, the proposal it adopts (or, for a proposal, the act that adopted it), interpreting rulings (or, for a ruling, what it interprets), the rulings that annulled it, declared it invalid, or dismissed an action or appeal against it (or, for a ruling, what it annulled, set aside, declared invalid, or left standing), the corrigenda correcting it (or, for a corrigendum, the act it corrects), and citations — the newest 25 per relation type and direction. Each related work carries its CELEX, its document date, and its English title where it has them, and national transposition rows also carry their member state, national journal publication date (publication_date), and work-level notification date where CELLAR records them; with no publication_date, related_date can be the notification date. For a consolidated text (sector 0), base_act_celex names its base act from cdm:act_consolidated_based_on_resource_legal when recorded; CELLAR records relations on the base act rather than consolidated versions. A TFEU, TEU, or Charter article or whole text reads its incoming edges in all four Lisbon versions, each such row naming in recorded_against the versions its edge is recorded against. A CELEX containing "/" is read with each "/" encoded as %2F: eurlex://document/12016P%2FTXT/relations.',
     mimeType: 'application/json',
     params: z.object({
       celexNumber: z
@@ -68,6 +70,15 @@ export const eurlex_document_relations_resource = resource(
           'When the error is retryable, read the resource again shortly; or call the eurlex_get_relations tool with relation_types narrowed to the types you need.',
         thrownBy: 'service',
       },
+      {
+        reason: 'sparql_unavailable',
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        when: 'CELLAR SPARQL returned an outage, network failure, non-JSON body, or empty HTTP 202 throttle.',
+        recovery:
+          'Retry reading the resource shortly if CELLAR had a temporary outage; if throttled (HTTP 202), wait about a minute before calling again.',
+        retryable: true,
+        thrownBy: 'service',
+      },
     ],
 
     async handler(params, ctx) {
@@ -104,17 +115,16 @@ export const eurlex_document_relations_resource = resource(
       // follow-up query per annotated type and can run to hundreds of codes a row,
       // more than injectable context needs.
       const perTypeLimit = Math.min(SUMMARY_PER_TYPE_LIMIT, svc.maxResults);
-      const { relations: workRelations, hasMore } = await traverseRelations(
-        svc,
-        workUri,
-        RELATION_TYPES,
-        ctx,
-        {
+      const [{ relations: workRelations, hasMore }, consolidationBase] = await Promise.all([
+        traverseRelations(svc, workUri, RELATION_TYPES, ctx, {
           sourceCelex: celexNumber,
           perTypeLimit,
           ...(versionCelex.length > 0 ? { versions: resolvedVersions(versionCelex, works) } : {}),
-        },
-      );
+        }),
+        isConsolidatedCelex(celexNumber)
+          ? findConsolidationBaseCelex(svc, workUri, ctx)
+          : undefined,
+      ]);
       const relations = workRelations.map((r) => ({
         relation_type: r.relationType,
         direction: r.direction,
@@ -131,6 +141,9 @@ export const eurlex_document_relations_resource = resource(
       return {
         celex_number: celexNumber,
         work_uri: workUri,
+        ...(consolidationBase?.kind === 'found'
+          ? { base_act_celex: consolidationBase.baseCelex }
+          : {}),
         relations,
         total: relations.length,
         truncated: hasMore,

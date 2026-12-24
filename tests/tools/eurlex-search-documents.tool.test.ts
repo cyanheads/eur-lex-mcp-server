@@ -6,6 +6,7 @@
 import { z } from '@cyanheads/mcp-ts-core';
 import {
   JsonRpcErrorCode,
+  McpError,
   serviceUnavailable,
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
@@ -156,7 +157,11 @@ vi.mock('@/services/cellar-sparql/cellar-sparql-service.js', () => ({
     bindingValue: (binding: Record<string, { value?: string }> | undefined, field: string) =>
       binding?.[field]?.value,
     parseBoolean: (lexical: string | undefined) =>
-      lexical === '1' ? true : lexical === '0' ? false : undefined,
+      lexical === '1' || lexical === 'true'
+        ? true
+        : lexical === '0' || lexical === 'false'
+          ? false
+          : undefined,
   },
 }));
 
@@ -2483,6 +2488,7 @@ describe('eurlex_search_documents', () => {
       mockQuery.mockImplementation(async (q: string) => {
         if (q.includes('GROUP BY ?celexNumber')) return celexNumbers.map(groupRow);
         if (isResolutionQuery(q)) return caseWorkRows(q, WORKS);
+        if (q.includes('procedure_code_interinstitutional_reference_procedure')) return [];
         throw new Error(`Unexpected query: ${q}`);
       });
     }
@@ -2514,7 +2520,8 @@ describe('eurlex_search_documents', () => {
         },
       ]);
       expect(text).toContain('⟨strong⟩Type:⟨/strong⟩ Regulation');
-      expect(mockQuery).toHaveBeenCalledTimes(2);
+      // Search + resolution + batched procedures follow-up (#282).
+      expect(mockQuery).toHaveBeenCalledTimes(3);
     });
 
     it('reports only the resolved work’s types where a copy carries one it lacks, on both surfaces, with no added query', async () => {
@@ -2530,7 +2537,8 @@ describe('eurlex_search_documents', () => {
       }
       expect(text).not.toContain('Proposal for a Decision,');
       expect(text).not.toContain('Order');
-      expect(mockQuery).toHaveBeenCalledTimes(2);
+      // Search + 1 resolution + 1 procedures follow-up for non-sector-6 work 51987PC0204 (#282).
+      expect(mockQuery).toHaveBeenCalledTimes(3);
       const [resolution] = mockQuery.mock.calls
         .map((c) => c[0] as string)
         .filter(isResolutionQuery);
@@ -2733,7 +2741,8 @@ describe('eurlex_search_documents', () => {
 
       expect(structured).toMatchObject({ total: 2, has_more: true, next_offset: 2 });
       expect(structured.documents.map((d) => d.celex_number)).toEqual(celex.slice(0, 2));
-      expect(mockQuery).toHaveBeenCalledTimes(2);
+      // Search + 1 resolution (carrying in_force) + 1 batched procedures follow-up (#282).
+      expect(mockQuery).toHaveBeenCalledTimes(3);
       expect(searchQueries()[0]).not.toContain('in-force');
     });
 
@@ -3030,7 +3039,7 @@ describe('eurlex_search_documents', () => {
       expect(eurovoc_concept.description).toContain('include_narrower');
       expect(include_narrower.description).toContain('Requires eurovoc_concept');
       expect(eurlex_search_documents.enrichment?.notice?.description).toContain(
-        'narrower concepts (not works)',
+        'narrower EuroVoc concepts',
       );
     });
   });
@@ -3397,14 +3406,12 @@ describe('eurlex_search_documents', () => {
         expect(notice).not.toContain('eurlex_get_cases');
       });
 
-      it('names the case-law route in the eurovoc_concept, document_type, and notice descriptions', () => {
+      it('names the case-law route in the eurovoc_concept and document_type descriptions, and empty results in notice', () => {
         const { document_type, eurovoc_concept } = eurlex_search_documents.input.shape;
         expect(eurovoc_concept.description).toContain('only EFTA Court judgments carry one');
         expect(eurovoc_concept.description).toContain('eurlex_get_cases subject');
         expect(document_type.description).toContain('eurlex_get_cases');
-        expect(eurlex_search_documents.enrichment?.notice?.description).toContain(
-          'eurlex_get_cases',
-        );
+        expect(eurlex_search_documents.enrichment?.notice?.description).toContain('empty results');
       });
     });
   });
@@ -3951,11 +3958,16 @@ SELECT
   });
 
   describe('keyword CELEX arm by keyword shape (#105)', () => {
-    /** Queries other than the grouped search and the page's work resolution: the exact-CELEX lookup. */
+    /** Queries other than the grouped search and the page's follow-ups (resolution, procedures): the exact-CELEX lookup. */
     function lookupQueries(): string[] {
       return mockQuery.mock.calls
         .map((c) => c[0] as string)
-        .filter((q) => !q.includes('GROUP BY ?celexNumber') && !q.includes('owl#sameAs'));
+        .filter(
+          (q) =>
+            !q.includes('GROUP BY ?celexNumber') &&
+            !q.includes('owl#sameAs') &&
+            !q.includes('procedure_code_interinstitutional_reference_procedure'),
+        );
     }
 
     /** Answer the family lookup with each CELEX in `carried` it asks about, the search with `rows`. */
@@ -5031,5 +5043,435 @@ describe('eurlex_search_documents author_institution echo (#223)', () => {
     expect(readCommonMark(contentText(padded))).toContain('author_institution="Council"');
     expect(padded.structuredContent).toStrictEqual(plain.structuredContent);
     expect(padded.content).toStrictEqual(plain.content);
+  });
+});
+
+// --- #282: each search row reports its legislative procedure reference and status ---
+
+describe('eurlex_search_documents row legislative procedures (#282)', () => {
+  const isProceduresBatchQuery = (sparql: string) =>
+    sparql.includes('SELECT DISTINCT ?actWork ?procedure WHERE') &&
+    sparql.includes('procedure_code_interinstitutional_reference_procedure');
+
+  const literal = (value: string) => ({ type: 'literal', value });
+  const iri = (value: string) => ({ type: 'uri', value });
+
+  const WORK_GDPR = `${CELLAR}3e485e15-11bd-11e6-ba9a-01aa75ed71a1`;
+  const WORK_GDPR_CONS = `${CELLAR}gdpr-cons-20160504`;
+  const WORK_UNFLAGGED_BASE = `${CELLAR}unflagged-base-act`;
+  const WORK_UNFLAGGED_CONS = `${CELLAR}unflagged-cons-20240101`;
+  const WORK_EPRIVACY = `${CELLAR}b54bd5d0-d809-11e6-ad7c-01aa75ed71a1`;
+  const WORK_MULTI = `${CELLAR}f846b904-104b-11ee-b12e-01aa75ed71a1`;
+  const WORK_TREATY = `${CELLAR}ba3ad846-6e01-11e6-8829-01aa75ed71a1`;
+  const WORK_CASELAW = `${CELLAR}cdf1b143-6c15-11e5-9317-01aa75ed71a1`;
+
+  interface MockWorkMeta {
+    baseInForce?: '0' | '1';
+    baseWork?: string;
+    inForce?: '0' | '1';
+    type?: string;
+    uri: string;
+  }
+
+  const WORK_META: Record<string, MockWorkMeta> = {
+    '52017PC0010': { uri: WORK_EPRIVACY, type: 'PROP_REG' },
+    '52023PC0331': { uri: WORK_MULTI, type: 'PROP_DEC' },
+    '32016R0679': { uri: WORK_GDPR, type: 'REG', inForce: '1' },
+    '02016R0679-20160504': {
+      uri: WORK_GDPR_CONS,
+      type: 'CONS_TEXT',
+      baseWork: WORK_GDPR,
+      baseInForce: '1',
+    },
+    '02020R0999-20240101': {
+      uri: WORK_UNFLAGGED_CONS,
+      type: 'CONS_TEXT',
+      baseWork: WORK_UNFLAGGED_BASE,
+    },
+    '12016E102': { uri: WORK_TREATY, type: 'TREATY' },
+    '62014CJ0362': { uri: WORK_CASELAW, type: 'JUDG' },
+  };
+
+  interface MockProcRow {
+    adopted?: string;
+    notAdopted?: string;
+    pending?: string;
+    ref: string;
+    withdrawn?: string;
+  }
+
+  const PROCEDURES_BY_WORK: Record<string, MockProcRow[]> = {
+    [WORK_EPRIVACY]: [
+      { ref: '2017/0003/COD', adopted: 'false', withdrawn: 'true', pending: 'false' },
+    ],
+    [WORK_MULTI]: [
+      { ref: '2021/0430/CNS', adopted: 'false', withdrawn: 'true', pending: 'false' },
+      { ref: '2018/0135/CNS', adopted: 'true', withdrawn: 'false', pending: 'false' },
+    ],
+    [WORK_GDPR]: [{ ref: '2012/0011/COD', adopted: 'true', withdrawn: 'false', pending: 'false' }],
+    [WORK_UNFLAGGED_BASE]: [{ ref: '2020/0099/COD', adopted: 'true', withdrawn: 'true' }],
+  };
+
+  function setupMock(
+    celexList: string[],
+    opts: {
+      narrowerCount?: number;
+      proceduresError?: unknown;
+    } = {},
+  ) {
+    mockQuery.mockReset();
+    mockMaxResults = 100;
+    mockQuery.mockImplementation(async (q: string) => {
+      if (isNarrowerCount(q)) return narrowerCountRow(opts.narrowerCount ?? 0);
+      if (q.includes('GROUP BY ?celexNumber')) {
+        return celexList.map((celex) => makeDocBinding(celex, { date: '2024-01-15' }));
+      }
+      if (isResolutionQuery(q)) {
+        const readsBaseWork = q.includes('cdm:act_consolidated_based_on_resource_legal ?baseWork');
+        return requestedCelex(q).flatMap((celex) => {
+          const meta = WORK_META[celex];
+          if (!meta) return [];
+          return [
+            {
+              celexNumber: literal(celex),
+              work: iri(meta.uri),
+              canonicalAlias: iri(`http://publications.europa.eu/resource/celex/${celex}`),
+              ...(meta.type ? { type: iri(`${RESOURCE_TYPE_BASE}${meta.type}`) } : {}),
+              ...(meta.inForce ? { inForce: literal(meta.inForce) } : {}),
+              ...(meta.baseInForce ? { baseInForce: literal(meta.baseInForce) } : {}),
+              ...(readsBaseWork && meta.baseWork ? { baseWork: iri(meta.baseWork) } : {}),
+            },
+          ];
+        });
+      }
+      if (isProceduresBatchQuery(q)) {
+        if (opts.proceduresError) throw opts.proceduresError;
+        const requested = [
+          ...q.matchAll(/<(http:\/\/publications\.europa\.eu\/resource\/cellar\/[^>]+)>/g),
+        ].map((m) => m[1] ?? '');
+        return requested.flatMap((work) =>
+          (PROCEDURES_BY_WORK[work] ?? []).map((p) => ({
+            actWork: iri(work),
+            procedureRef: literal(p.ref),
+            ...(p.adopted ? { adopted: literal(p.adopted) } : {}),
+            ...(p.withdrawn ? { withdrawn: literal(p.withdrawn) } : {}),
+            ...(p.pending ? { pending: literal(p.pending) } : {}),
+            ...(p.notAdopted ? { notAdopted: literal(p.notAdopted) } : {}),
+          })),
+        );
+      }
+      return [];
+    });
+  }
+
+  it('attaches sorted procedures on matching rows, maps consolidated texts via ?baseWork even without in_force, omits on non-procedure rows, and skips sector 6', async () => {
+    setupMock([
+      '52017PC0010',
+      '52023PC0331',
+      '02016R0679-20160504',
+      '02020R0999-20240101',
+      '12016E102',
+      '62014CJ0362',
+    ]);
+
+    const result = await runToolContract(eurlex_search_documents, {
+      date_from: '2016-01-01',
+      limit: 10,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const structured = eurlex_search_documents.output.parse(result.structuredContent);
+    const byCelex = new Map(structured.documents.map((d) => [d.celex_number, d]));
+
+    expect(byCelex.get('52017PC0010')?.procedures).toEqual([
+      { reference: '2017/0003(COD)', status: 'withdrawn' },
+    ]);
+    expect(byCelex.get('52023PC0331')?.procedures).toEqual([
+      { reference: '2018/0135(CNS)', status: 'adopted' },
+      { reference: '2021/0430(CNS)', status: 'withdrawn' },
+    ]);
+    expect(byCelex.get('02016R0679-20160504')?.procedures).toEqual([
+      { reference: '2012/0011(COD)', status: 'adopted' },
+    ]);
+    // Consolidated text whose base act lacks in_force still resolves ?baseWork and reports its procedure (conflicting flags -> status omitted).
+    expect(byCelex.get('02020R0999-20240101')?.in_force).toBeUndefined();
+    expect(byCelex.get('02020R0999-20240101')?.procedures).toEqual([
+      { reference: '2020/0099(COD)' },
+    ]);
+    // Non-procedure rows omit procedures completely.
+    expect(byCelex.get('12016E102')).not.toHaveProperty('procedures');
+    expect(byCelex.get('62014CJ0362')).not.toHaveProperty('procedures');
+
+    // Procedures query never includes the sector-6 case-law work URI.
+    const procQueries = mockQuery.mock.calls
+      .map(([q]) => q as string)
+      .filter(isProceduresBatchQuery);
+    expect(procQueries).toHaveLength(1);
+    expect(procQueries[0]).not.toContain(WORK_CASELAW);
+    expect(procQueries[0]).toContain(`<${WORK_GDPR}>`);
+    expect(procQueries[0]).toContain(`<${WORK_UNFLAGGED_BASE}>`);
+
+    // content[] mirrors structuredContent with matching reference and status lines.
+    const text = contentText(result);
+    expect(text).toContain('**Procedure:** 2017/0003(COD) — status: withdrawn');
+    expect(text).toContain('**Procedure:** 2018/0135(CNS) — status: adopted');
+    expect(text).toContain('**Procedure:** 2021/0430(CNS) — status: withdrawn');
+    expect(text).toContain('**Procedure:** 2012/0011(COD) — status: adopted');
+    expect(text).toContain('**Procedure:** 2020/0099(COD)\n');
+  });
+
+  it('sends zero procedure queries for case-law-only pages and empty pages', async () => {
+    setupMock(['62014CJ0362']);
+    const caseLawResult = await runToolContract(eurlex_search_documents, {
+      document_type: 'JUDG',
+      date_from: '2014-01-01',
+    });
+    expect(caseLawResult.isError).toBeFalsy();
+    const caseLawProcQueries = mockQuery.mock.calls
+      .map(([q]) => q as string)
+      .filter(isProceduresBatchQuery);
+    expect(caseLawProcQueries).toHaveLength(0);
+    expect(mockQuery).toHaveBeenCalledTimes(2); // search + resolution only
+
+    setupMock([]);
+    const emptyResult = await runToolContract(eurlex_search_documents, {
+      document_type: 'PROP',
+      date_from: '2026-01-01',
+    });
+    expect(emptyResult.isError).toBeFalsy();
+    expect(mockQuery).toHaveBeenCalledTimes(1); // search only
+  });
+
+  it('does not query procedures for the sentinel row beyond page limit', async () => {
+    setupMock(['52017PC0010', '52023PC0331']);
+    const result = await runToolContract(eurlex_search_documents, {
+      document_type: 'PROP',
+      limit: 1,
+    });
+    expect(result.isError).toBeFalsy();
+    const procQueries = mockQuery.mock.calls
+      .map(([q]) => q as string)
+      .filter(isProceduresBatchQuery);
+    expect(procQueries).toHaveLength(1);
+    expect(procQueries[0]).toContain(WORK_EPRIVACY);
+    expect(procQueries[0]).not.toContain(WORK_MULTI);
+  });
+
+  it('splits a 100-row page under CELLAR_REQUEST_LIMIT_BYTES and attaches procedures from every chunk', async () => {
+    const celexes = Array.from(
+      { length: 100 },
+      (_, i) => `52024PC${String(i + 1).padStart(4, '0')}`,
+    );
+    const works = new Map(
+      celexes.map((celex, i) => [
+        celex,
+        `${CELLAR}${String(i).padStart(8, '0')}-11bd-11e6-ba9a-01aa75ed71a1`,
+      ]),
+    );
+    mockQuery.mockReset();
+    mockMaxResults = 100;
+    mockQuery.mockImplementation(async (q: string) => {
+      if (q.includes('GROUP BY ?celexNumber')) {
+        return celexes.map((celex) => makeDocBinding(celex, { date: '2024-06-01' }));
+      }
+      if (isResolutionQuery(q)) {
+        return requestedCelex(q).map((celex) => ({
+          celexNumber: literal(celex),
+          work: iri(works.get(celex)!),
+          canonicalAlias: iri(`http://publications.europa.eu/resource/celex/${celex}`),
+        }));
+      }
+      if (isProceduresBatchQuery(q)) {
+        expect(sparqlRequestBytes(q)).toBeLessThanOrEqual(CELLAR_REQUEST_LIMIT_BYTES);
+        const requested = [
+          ...q.matchAll(/<(http:\/\/publications\.europa\.eu\/resource\/cellar\/[^>]+)>/g),
+        ].map((m) => m[1] ?? '');
+        return requested.map((work) => {
+          const idx = Number(work.slice(CELLAR.length, CELLAR.length + 8));
+          return {
+            actWork: iri(work),
+            procedureRef: literal(`2024/${String(idx + 1).padStart(4, '0')}/COD`),
+            pending: literal('true'),
+          };
+        });
+      }
+      return [];
+    });
+
+    const result = await runToolContract(eurlex_search_documents, {
+      document_type: 'PROP',
+      limit: 100,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const structured = eurlex_search_documents.output.parse(result.structuredContent);
+    expect(structured.documents).toHaveLength(100);
+    expect(structured.documents[0]?.procedures).toEqual([
+      { reference: '2024/0001(COD)', status: 'pending' },
+    ]);
+    expect(structured.documents[99]?.procedures).toEqual([
+      { reference: '2024/0100(COD)', status: 'pending' },
+    ]);
+    const procQueries = mockQuery.mock.calls
+      .map(([q]) => q as string)
+      .filter(isProceduresBatchQuery);
+    expect(procQueries).toHaveLength(2);
+  });
+
+  it('degrades gracefully on procedures follow-up failure and composes notice with pagination and narrower-concept notices on both surfaces', async () => {
+    setupMock(['52017PC0010', '52023PC0331'], {
+      narrowerCount: 3,
+      proceduresError: serviceUnavailable('CELLAR SPARQL query timed out', {
+        reason: 'sparql_timeout',
+      }),
+    });
+
+    const result = await runToolContract(eurlex_search_documents, {
+      eurovoc_concept: 'http://eurovoc.europa.eu/3030',
+      limit: 1,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const structured = eurlex_search_documents.output.parse(result.structuredContent);
+    expect(structured.documents).toHaveLength(1);
+    expect(structured.documents[0]).not.toHaveProperty('procedures');
+    const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+    expect(notice).toContain('offset=1');
+    expect(notice).toContain('leaving out 3 narrower concepts');
+    expect(notice).toMatch(/procedures/i);
+    expect(contentText(result)).toContain(`> ${notice}`);
+  });
+
+  it('propagates caller abort and RequestCancelled from the procedures follow-up', async () => {
+    const controller = new AbortController();
+    setupMock(['52017PC0010'], {
+      proceduresError: serviceUnavailable('aborted', { reason: 'sparql_timeout' }),
+    });
+    const ctx = createMockContext({
+      errors: eurlex_search_documents.errors,
+      signal: controller.signal,
+    });
+    mockQuery.mockImplementationOnce(async () => [
+      makeDocBinding('52017PC0010', { date: '2017-01-10' }),
+    ]);
+    mockQuery.mockImplementationOnce(async () => [
+      {
+        celexNumber: literal('52017PC0010'),
+        work: iri(WORK_EPRIVACY),
+        canonicalAlias: iri('http://publications.europa.eu/resource/celex/52017PC0010'),
+      },
+    ]);
+    mockQuery.mockImplementationOnce(async () => {
+      controller.abort();
+      throw serviceUnavailable('aborted', { reason: 'sparql_timeout' });
+    });
+
+    await expect(
+      eurlex_search_documents.handler(
+        eurlex_search_documents.input.parse({ document_type: 'PROP', limit: 1 }),
+        ctx,
+      ),
+    ).rejects.toThrow('aborted');
+
+    setupMock(['52017PC0010'], {
+      proceduresError: new McpError(JsonRpcErrorCode.RequestCancelled, 'Request cancelled'),
+    });
+    const cancelled = await runToolContract(eurlex_search_documents, {
+      document_type: 'PROP',
+      limit: 1,
+    });
+    expect(cancelled.isError).toBe(true);
+    expect((cancelled.structuredContent as { error: { code: number } }).error.code).toBe(
+      JsonRpcErrorCode.RequestCancelled,
+    );
+  });
+
+  it('escapes hostile procedure references in content[] so CommonMark reads them back intact', () => {
+    const text = (
+      eurlex_search_documents.format!({
+        documents: [
+          {
+            work_uri: WORK_EPRIVACY,
+            celex_number: '52017PC0010',
+            is_consolidated: false,
+            is_corrigendum: false,
+            procedures: [
+              { reference: '2017/0003(COD)', status: 'withdrawn' },
+              { reference: '*2008/0073/*_[x](y)' },
+            ],
+          },
+        ],
+        total: 1,
+        offset: 0,
+        has_more: false,
+        query_echo: {
+          include_consolidated: false,
+          include_corrigenda: false,
+          include_narrower: false,
+        },
+      })[0] as { text: string }
+    ).text;
+
+    const rendered = readCommonMark(text);
+    expect(rendered).toContain('⟨strong⟩Procedure:⟨/strong⟩ 2017/0003(COD) — status: withdrawn');
+    expect(rendered).toContain('⟨strong⟩Procedure:⟨/strong⟩ *2008/0073/*_[x](y)');
+  });
+
+  it('degrades on sparql_error too and composes the omission notice with the 10,000-row window-end notice', async () => {
+    setupMock(['52017PC0010'], {
+      proceduresError: validationError('CELLAR SPARQL error', { reason: 'sparql_error' }),
+    });
+
+    const result = await runToolContract(eurlex_search_documents, {
+      date_from: '2016-01-01',
+      offset: 9999,
+      limit: 1,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+    expect(notice).toContain('row 10,000');
+    expect(notice).toContain('Legislative procedures could not be read from CELLAR');
+    expect(contentText(result)).toContain(`> ${notice}`);
+  });
+
+  it('falls back to a consolidated row’s own work_uri when ?baseWork is absent and describes procedures on the schema and tool', async () => {
+    setupMock(['02020R0999-20240101']);
+    // Resolution omits baseWork: falls back to the consolidated work URI, no crash, no procedures.
+    mockQuery.mockImplementation(async (q: string) => {
+      if (q.includes('GROUP BY ?celexNumber')) {
+        return [makeDocBinding('02020R0999-20240101', { date: '2024-01-01' })];
+      }
+      if (isResolutionQuery(q)) {
+        return [
+          {
+            celexNumber: literal('02020R0999-20240101'),
+            work: iri(WORK_UNFLAGGED_CONS),
+            canonicalAlias: iri('http://publications.europa.eu/resource/celex/02020R0999-20240101'),
+          },
+        ];
+      }
+      if (isProceduresBatchQuery(q)) {
+        expect(q).toContain(`<${WORK_UNFLAGGED_CONS}>`);
+        return [];
+      }
+      return [];
+    });
+
+    const result = await runToolContract(eurlex_search_documents, {
+      date_from: '2024-01-01',
+      limit: 1,
+    });
+    expect(result.isError).toBeFalsy();
+    const structured = eurlex_search_documents.output.parse(result.structuredContent);
+    expect(structured.documents[0]).not.toHaveProperty('procedures');
+
+    expect(eurlex_search_documents.description).toMatch(/legislative procedures/i);
+    expect(
+      eurlex_search_documents.output.shape.documents.element.shape.procedures.description,
+    ).toMatch(/eurlex_get_document.*withdrawal_date.*adopted_acts/i);
+    expect(eurlex_search_documents.enrichment?.notice?.description).toMatch(
+      /omitted follow-up data/i,
+    );
   });
 });

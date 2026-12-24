@@ -18,7 +18,11 @@ import {
   articleLocationPattern,
   parseArticle,
 } from '@/services/cellar-sparql/article-designator.js';
-import { compactProvision, RELATION_TYPES } from '@/services/cellar-sparql/relation-traversal.js';
+import {
+  BEST_EFFORT_READ_TIMEOUT_MS,
+  compactProvision,
+  RELATION_TYPES,
+} from '@/services/cellar-sparql/relation-traversal.js';
 import {
   CELLAR,
   canonicalWork,
@@ -99,6 +103,12 @@ function makeRelationBinding(opts: {
 
 /** The provisions follow-up: one ungrouped query per annotated type, keyed on a page's rows (#168). */
 const isProvisionsQuery = (q: string) => q.includes('SELECT DISTINCT ?relatedWork ?location WHERE');
+
+/** The consolidated base-act lookup (#277). */
+const isConsolidatedBaseQuery = (q: string) => q.includes('SELECT ?baseCelex WHERE');
+
+/** The unannotated interpreting rulings count (#281). */
+const isUnannotatedCountQuery = (q: string) => q.includes('AS ?unannotated');
 
 /** The case-law facts follow-up: one ungrouped query per page over sector-6 works (#220, #243). */
 const isFactsFollowUp = (q: string) => q.includes('cdm:case-law_originates_in_country');
@@ -188,6 +198,10 @@ function routeQuery(handlers: {
   countries?: Record<string, string[]>;
   /** Recorded procedure-type English labels by related work URI, served to the facts follow-up (#243). */
   procedureTypes?: Record<string, string[]>;
+  /** Base-act CELEX returned for a consolidated work (#277). */
+  baseAct?: string;
+  /** Unannotated interpreting rulings count returned for an article-filtered work (#281). */
+  unannotatedCount?: number;
 }) {
   return async (q: string): Promise<Row[]> => {
     // Tolerate any unrecognized call shape (e.g. a stray no-arg call from the
@@ -195,6 +209,14 @@ function routeQuery(handlers: {
     if (typeof q !== 'string') return [];
     if (isProvisionsQuery(q)) return provisionRows(q, handlers.provisions);
     if (isFactsFollowUp(q)) return caseLawFactRows(q, handlers);
+    if (isConsolidatedBaseQuery(q)) {
+      return handlers.baseAct ? [{ baseCelex: { type: 'literal', value: handlers.baseAct } }] : [];
+    }
+    if (isUnannotatedCountQuery(q)) {
+      return handlers.unannotatedCount !== undefined
+        ? [{ unannotated: { type: 'literal', value: String(handlers.unannotatedCount) } }]
+        : [];
+    }
     if (isResolutionQuery(q)) return resolveRowsFor(q, handlers.resolve);
     if (q.includes('SELECT ?sourceCelex WHERE')) return handlers.sourceCelex ?? [];
     // The case-law outcome pairs (#237) and the corrigendum pair (#242), each one
@@ -4648,7 +4670,9 @@ describe('eurlex_get_relations', () => {
     const queryFor = (marker: string) =>
       mockQuery.mock.calls
         .map((c) => c[0] as string)
-        .find((q) => !isProvisionsQuery(q) && q.includes(marker)) as string;
+        .find(
+          (q) => !isProvisionsQuery(q) && !isUnannotatedCountQuery(q) && q.includes(marker),
+        ) as string;
     /** The related work URIs a provisions follow-up keys on. */
     const keyedWorks = (q: string) =>
       [...(/VALUES \?relatedWork \{ ([^}]*) \}/.exec(q)?.[1]?.matchAll(/<([^>]+)>/g) ?? [])].map(
@@ -8371,5 +8395,584 @@ describe('eurlex_get_relations case-law row enrichment (#220)', () => {
       d.rule.startsWith('format-parity'),
     );
     expect(parityDiagnostics).toEqual([]);
+  });
+});
+
+// --- #277: consolidated text empty-page base-act notice ---
+
+describe('eurlex_get_relations consolidated base-act notice (#277)', () => {
+  const CONS_GDPR_URI = `${CELLAR}5f2552c2-cc45-11e6-ad7c-01aa75ed71a1`;
+  const CONS_TREATY_URI = `${CELLAR}66ce74de-866e-44e1-9b28-f32e1827bf8c`;
+  const CONS_AGREEMENT_URI = `${CELLAR}7990e7a3-6885-11ea-b735-01aa75ed71a1`;
+
+  beforeEach(() => {
+    mockQuery.mockReset();
+    mockMaxResults = 100;
+  });
+
+  const textOf = (result: { content: unknown[] }) =>
+    result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+
+  it('names the base act via cdm:act_consolidated_based_on_resource_legal on filtered and unfiltered empty first pages, without widening advice', async () => {
+    for (const extra of [{ relation_types: ['interpreted_by'] }, {}] as Array<{
+      relation_types?: string[];
+    }>) {
+      mockQuery.mockReset();
+      mockQuery.mockImplementation(
+        routeQuery({ resolve: [makeResolveBinding(CONS_GDPR_URI)], baseAct: '32016R0679' }),
+      );
+      const result = await runToolContract(eurlex_get_relations, {
+        celex_number: '02016R0679-20160504',
+        ...extra,
+      });
+      expect(result.isError).not.toBe(true);
+      const page = eurlex_get_relations.output.parse(result.structuredContent);
+      expect(page.relations).toEqual([]);
+      expect(page.total).toBe(0);
+      const notice = (result.structuredContent as { notice?: string }).notice;
+      expect(notice).toContain('02016R0679-20160504');
+      expect(notice).toContain('consolidated text');
+      expect(notice).toContain('32016R0679');
+      expect(notice).not.toContain('Try other relation_types');
+      expect(notice).not.toContain('has no CDM relations of any type');
+      expect(readCommonMark(textOf(result))).toContain(notice);
+
+      const baseCalls = mockQuery.mock.calls.filter((c) => isConsolidatedBaseQuery(c[0] as string));
+      expect(baseCalls).toHaveLength(1);
+      expect(baseCalls[0]?.[0]).toContain(
+        `<${CONS_GDPR_URI}> cdm:act_consolidated_based_on_resource_legal ?baseWork .`,
+      );
+      expect(baseCalls[0]?.[2]).toEqual({ timeoutMs: BEST_EFFORT_READ_TIMEOUT_MS });
+      // Filtered: 1 resolve + 1 traversal + 1 base-act = 3.
+      // Unfiltered: 1 resolve + 23 relation types + 1 transposition summary + 1 base-act = 26.
+      const expectedTotal = extra.relation_types ? 3 : 1 + RELATION_TYPES.length + 1 + 1;
+      expect(mockQuery).toHaveBeenCalledTimes(expectedTotal);
+    }
+  });
+
+  it('overrides article, member_states, and related_sectors filter notices on an empty first page for a consolidated text', async () => {
+    const cases: Array<Record<string, unknown>> = [
+      { relation_types: ['interpreted_by'], article: '82' },
+      { relation_types: ['national_transposition'], member_states: ['DEU'] },
+      { relation_types: ['interpreted_by'], related_sectors: ['6'] },
+    ];
+    for (const input of cases) {
+      mockQuery.mockReset();
+      mockQuery.mockImplementation(
+        routeQuery({ resolve: [makeResolveBinding(CONS_GDPR_URI)], baseAct: '32016R0679' }),
+      );
+      const result = await runToolContract(eurlex_get_relations, {
+        celex_number: '02016R0679-20160504',
+        ...input,
+      });
+      const notice = (result.structuredContent as { notice?: string }).notice;
+      expect(notice).toContain('32016R0679');
+      expect(notice).toContain('consolidated text');
+      expect(notice).not.toContain('Name another article');
+      expect(notice).not.toContain('Name other member states');
+      expect(notice).not.toContain('Name other sectors');
+      expect(
+        mockQuery.mock.calls.filter((c) => isUnannotatedCountQuery(c[0] as string)),
+      ).toHaveLength(0);
+    }
+  });
+
+  it('follows cdm:act_consolidated_based_on_resource_legal across sectors (never string-derived)', async () => {
+    for (const [celex, workUri, baseAct] of [
+      ['02003T0000-20040501', CONS_TREATY_URI, '12003T/TXT'],
+      ['02006A0901(01)-20090301', CONS_AGREEMENT_URI, '22006A0901(01)'],
+    ] as const) {
+      mockQuery.mockReset();
+      mockQuery.mockImplementation(routeQuery({ resolve: [makeResolveBinding(workUri)], baseAct }));
+      const result = await runToolContract(eurlex_get_relations, {
+        celex_number: celex,
+        relation_types: ['interpreted_by'],
+      });
+      const notice = (result.structuredContent as { notice?: string }).notice;
+      expect(notice).toContain(baseAct);
+      expect(readCommonMark(textOf(result))).toContain(baseAct);
+    }
+  });
+
+  it('resolves base act for consolidated work_uri inputs (alias, incoming bare URI, and outgoing-only bare URI)', async () => {
+    // 1. resource/celex alias URI
+    mockQuery.mockImplementation(
+      routeQuery({ resolve: [makeResolveBinding(CONS_GDPR_URI)], baseAct: '32016R0679' }),
+    );
+    const aliasResult = await runToolContract(eurlex_get_relations, {
+      work_uri: 'http://publications.europa.eu/resource/celex/02016R0679-20160504',
+      relation_types: ['interpreted_by'],
+    });
+    expect((aliasResult.structuredContent as { notice?: string }).notice).toContain('32016R0679');
+
+    // 2. Bare CELLAR work URI with incoming relation_types
+    mockQuery.mockReset();
+    mockQuery.mockImplementation(
+      routeQuery({
+        sourceCelex: [makeSourceCelexBinding('02016R0679-20160504')],
+        baseAct: '32016R0679',
+      }),
+    );
+    const bareIncoming = await runToolContract(eurlex_get_relations, {
+      work_uri: CONS_GDPR_URI,
+      relation_types: ['interpreted_by'],
+    });
+    const bareIncomingNotice = (bareIncoming.structuredContent as { notice?: string }).notice;
+    expect(bareIncomingNotice).toContain('32016R0679');
+    expect(bareIncomingNotice).not.toContain('not checked for existence');
+
+    // 3. Bare CELLAR work URI with outgoing-only relation_types (celex_number stays omitted)
+    mockQuery.mockReset();
+    mockQuery.mockImplementation(
+      routeQuery({
+        sourceCelex: [makeSourceCelexBinding('02016R0679-20160504')],
+        baseAct: '32016R0679',
+      }),
+    );
+    const bareOutgoing = await runToolContract(eurlex_get_relations, {
+      work_uri: CONS_GDPR_URI,
+      relation_types: ['amends'],
+    });
+    expect(bareOutgoing.structuredContent).not.toHaveProperty('celex_number');
+    const bareOutgoingNotice = (bareOutgoing.structuredContent as { notice?: string }).notice;
+    expect(bareOutgoingNotice).toContain('32016R0679');
+    expect(bareOutgoingNotice).not.toContain('not checked for existence');
+  });
+
+  it('degrades cleanly when base link is missing or lookup fails with a CELLAR error, and propagates abort/RequestCancelled/non-McpError', async () => {
+    // 1. Missing base link / CELEX
+    mockQuery.mockImplementation(routeQuery({ resolve: [makeResolveBinding(CONS_GDPR_URI)] }));
+    const missing = await runToolContract(eurlex_get_relations, {
+      celex_number: '02016R0679-20160504',
+      relation_types: ['interpreted_by'],
+    });
+    expect(missing.isError).not.toBe(true);
+    const missingNotice = (missing.structuredContent as { notice?: string }).notice;
+    expect(missingNotice).toContain('consolidated text');
+    expect(missingNotice).toContain('no base-act CELEX is recorded');
+    expect(missingNotice).not.toContain('Try other relation_types');
+
+    // 2. Best-effort CELLAR failure (never claims none is recorded)
+    mockQuery.mockReset();
+    const baseRoute = routeQuery({ resolve: [makeResolveBinding(CONS_GDPR_URI)] });
+    mockQuery.mockImplementation(async (q: string) => {
+      if (isConsolidatedBaseQuery(q)) throw serviceUnavailable('CELLAR timeout');
+      return baseRoute(q);
+    });
+    const degraded = await runToolContract(eurlex_get_relations, {
+      celex_number: '02016R0679-20160504',
+      relation_types: ['interpreted_by'],
+    });
+    expect(degraded.isError).not.toBe(true);
+    const degradedNotice = (degraded.structuredContent as { notice?: string }).notice;
+    expect(degradedNotice).toContain('consolidated text');
+    expect(degradedNotice).toContain('CELLAR did not return its base-act CELEX');
+    expect(degradedNotice).not.toContain('no base-act CELEX is recorded');
+
+    // 3. Caller abort propagates
+    const controller = new AbortController();
+    mockQuery.mockImplementation(async (q: string) => {
+      if (isConsolidatedBaseQuery(q)) {
+        controller.abort();
+        throw serviceUnavailable('aborted');
+      }
+      return baseRoute(q);
+    });
+    await expect(
+      eurlex_get_relations.handler(
+        eurlex_get_relations.input.parse({
+          celex_number: '02016R0679-20160504',
+          relation_types: ['interpreted_by'],
+        }),
+        createMockContext({ errors: eurlex_get_relations.errors, signal: controller.signal }),
+      ),
+    ).rejects.toThrow('aborted');
+
+    // 4. RequestCancelled propagates
+    mockQuery.mockImplementation(async (q: string) => {
+      if (isConsolidatedBaseQuery(q)) {
+        throw new McpError(JsonRpcErrorCode.RequestCancelled, 'cancelled');
+      }
+      return baseRoute(q);
+    });
+    await expect(
+      eurlex_get_relations.handler(
+        eurlex_get_relations.input.parse({
+          celex_number: '02016R0679-20160504',
+          relation_types: ['interpreted_by'],
+        }),
+        createMockContext({ errors: eurlex_get_relations.errors }),
+      ),
+    ).rejects.toThrow('cancelled');
+
+    // 5. Non-McpError propagates
+    mockQuery.mockImplementation(async (q: string) => {
+      if (isConsolidatedBaseQuery(q)) throw new TypeError('unexpected');
+      return baseRoute(q);
+    });
+    await expect(
+      eurlex_get_relations.handler(
+        eurlex_get_relations.input.parse({
+          celex_number: '02016R0679-20160504',
+          relation_types: ['interpreted_by'],
+        }),
+        createMockContext({ errors: eurlex_get_relations.errors }),
+      ),
+    ).rejects.toThrow('unexpected');
+  });
+
+  it('sends zero base-act queries for non-consolidated works or consolidated offset > 0, and stays off non-empty consolidated pages', async () => {
+    // Non-consolidated work
+    mockQuery.mockImplementation(routeQuery({ resolve: [makeResolveBinding(GDPR_WORK_URI)] }));
+    const nonCons = await runToolContract(eurlex_get_relations, {
+      celex_number: '32016R0679',
+      relation_types: ['interpreted_by'],
+    });
+    expect(mockQuery.mock.calls.filter((c) => isConsolidatedBaseQuery(c[0] as string))).toEqual([]);
+    expect((nonCons.structuredContent as { notice?: string }).notice).toContain(
+      'has no CDM relations of the requested types',
+    );
+
+    // Consolidated work at offset > 0
+    mockQuery.mockReset();
+    mockQuery.mockImplementation(
+      routeQuery({ resolve: [makeResolveBinding(CONS_GDPR_URI)], baseAct: '32016R0679' }),
+    );
+    const later = await runToolContract(eurlex_get_relations, {
+      celex_number: '02016R0679-20160504',
+      relation_types: ['interpreted_by'],
+      offset: 10,
+    });
+    expect(mockQuery.mock.calls.filter((c) => isConsolidatedBaseQuery(c[0] as string))).toEqual([]);
+    expect(later.structuredContent).not.toHaveProperty('notice');
+
+    // Hypothetical non-empty consolidated first page
+    mockQuery.mockReset();
+    mockQuery.mockImplementation(
+      routeQuery({
+        resolve: [makeResolveBinding(CONS_GDPR_URI)],
+        baseAct: '32016R0679',
+        cites: [
+          makeRelationBinding({
+            relatedWork: `${CELLAR}some-work`,
+            direction: 'outgoing',
+            relatedCelex: '32016R0679',
+          }),
+        ],
+      }),
+    );
+    const nonEmpty = await runToolContract(eurlex_get_relations, {
+      celex_number: '02016R0679-20160504',
+      relation_types: ['cites'],
+    });
+    expect((nonEmpty.structuredContent as { total: number }).total).toBe(1);
+    expect(nonEmpty.structuredContent).not.toHaveProperty('notice');
+  });
+});
+
+// --- #281: unannotated interpreting rulings count under article filter ---
+
+describe('eurlex_get_relations unannotated interpreting rulings count (#281)', () => {
+  const RULINGS_82 = ['62024CJ0526', '62022CJ0590'].map((celex) =>
+    makeRelationBinding({
+      relatedWork: `${CELLAR}ruling-${celex}`,
+      direction: 'incoming',
+      relatedCelex: celex,
+    }),
+  );
+
+  beforeEach(() => {
+    mockQuery.mockReset();
+    mockMaxResults = 100;
+  });
+
+  const textOf = (result: { content: unknown[] }) =>
+    result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+
+  it('reports exact unannotated count and both recovery paths on non-empty and empty first pages, with singular grammar for 1', async () => {
+    // Non-empty, count = 14
+    mockQuery.mockImplementation(
+      routeQuery({
+        resolve: [makeResolveBinding(GDPR_WORK_URI)],
+        interpretedBy: RULINGS_82,
+        unannotatedCount: 14,
+      }),
+    );
+    const nonEmpty = await runToolContract(eurlex_get_relations, {
+      celex_number: '32016R0679',
+      relation_types: ['interpreted_by'],
+      article: '82',
+    });
+    const notice = (nonEmpty.structuredContent as { notice?: string }).notice;
+    expect(notice).toBe(
+      'interpreted_by lists only the rulings with a recorded provision in Article 82; 14 interpreting rulings CELLAR records no provision for were left out. To list them, drop article with relation_types ["interpreted_by"], or query relation_types ["cites"] with include_citation_paragraphs true and article "82" to find rulings that cite the article.',
+    );
+    expect(readCommonMark(textOf(nonEmpty))).toContain(notice);
+
+    const countCalls = mockQuery.mock.calls.filter((c) => isUnannotatedCountQuery(c[0] as string));
+    expect(countCalls).toHaveLength(1);
+    expect(countCalls[0]?.[0]).toContain(
+      `?relatedWork cdm:case-law_interpretes_resource_legal <${GDPR_WORK_URI}> .`,
+    );
+    expect(countCalls[0]?.[0]).toContain(
+      'FILTER NOT EXISTS { ?relatedWork cdm:resource_legal_id_celex ?ownCelex',
+    );
+    expect(countCalls[0]?.[0]).toContain('reference_to_modified_location');
+    expect(countCalls[0]?.[2]).toEqual({ timeoutMs: BEST_EFFORT_READ_TIMEOUT_MS });
+
+    // Non-empty, singular count = 1
+    mockQuery.mockReset();
+    mockQuery.mockImplementation(
+      routeQuery({
+        resolve: [makeResolveBinding(GDPR_WORK_URI)],
+        interpretedBy: RULINGS_82,
+        unannotatedCount: 1,
+      }),
+    );
+    const singular = await runToolContract(eurlex_get_relations, {
+      celex_number: '32016R0679',
+      relation_types: ['interpreted_by'],
+      article: '82',
+    });
+    expect((singular.structuredContent as { notice?: string }).notice).toContain(
+      '1 interpreting ruling CELLAR records no provision for was left out.',
+    );
+
+    // Empty first page, count = 14
+    mockQuery.mockReset();
+    mockQuery.mockImplementation(
+      routeQuery({
+        resolve: [makeResolveBinding(GDPR_WORK_URI)],
+        unannotatedCount: 14,
+      }),
+    );
+    const empty = await runToolContract(eurlex_get_relations, {
+      celex_number: '32016R0679',
+      relation_types: ['interpreted_by'],
+      article: '170',
+    });
+    expect((empty.structuredContent as { notice?: string }).notice).toBe(
+      'No interpreted_by rulings with a recorded provision in Article 170 were found for 32016R0679; 14 interpreting rulings CELLAR records no provision for were left out. Name another article, drop article with relation_types ["interpreted_by"] to list every interpreting ruling, or query relation_types ["cites"] with include_citation_paragraphs true and article "170" to find rulings that cite the article.',
+    );
+  });
+
+  it('omits the cites suggestion when cites with include_citation_paragraphs true is already requested', async () => {
+    // Non-empty interpreted_by + cites with include_citation_paragraphs: true
+    mockQuery.mockImplementation(
+      routeQuery({
+        resolve: [makeResolveBinding(GDPR_WORK_URI)],
+        interpretedBy: RULINGS_82,
+        unannotatedCount: 14,
+      }),
+    );
+    const nonEmpty = await runToolContract(eurlex_get_relations, {
+      celex_number: '32016R0679',
+      relation_types: ['interpreted_by', 'cites'],
+      include_citation_paragraphs: true,
+      article: '82',
+    });
+    const nonEmptyNotice = (nonEmpty.structuredContent as { notice?: string }).notice ?? '';
+    expect(nonEmptyNotice).toContain(
+      'interpreted_by lists only the rulings with a recorded provision in Article 82; 14 interpreting rulings CELLAR records no provision for were left out. To list them, drop article with relation_types ["interpreted_by"].',
+    );
+    expect(nonEmptyNotice).not.toContain('query relation_types ["cites"]');
+
+    // Empty interpreted_by + cites with include_citation_paragraphs: true
+    mockQuery.mockReset();
+    mockQuery.mockImplementation(
+      routeQuery({
+        resolve: [makeResolveBinding(GDPR_WORK_URI)],
+        unannotatedCount: 14,
+      }),
+    );
+    const empty = await runToolContract(eurlex_get_relations, {
+      celex_number: '32016R0679',
+      relation_types: ['interpreted_by', 'cites'],
+      include_citation_paragraphs: true,
+      article: '170',
+    });
+    const emptyNotice = (empty.structuredContent as { notice?: string }).notice ?? '';
+    expect(emptyNotice).toContain(
+      'No interpreted_by rulings with a recorded provision in Article 170 were found for 32016R0679; 14 interpreting rulings CELLAR records no provision for were left out. Name another article, or drop article with relation_types ["interpreted_by"] to list every interpreting ruling.',
+    );
+    expect(emptyNotice).not.toContain('query relation_types ["cites"]');
+  });
+
+  it('states no interpreting ruling was left out when unannotatedCount is 0 on both non-empty and empty first pages', async () => {
+    mockQuery.mockImplementation(
+      routeQuery({
+        resolve: [makeResolveBinding(GDPR_WORK_URI)],
+        interpretedBy: RULINGS_82,
+        unannotatedCount: 0,
+      }),
+    );
+    const nonEmpty = await runToolContract(eurlex_get_relations, {
+      celex_number: '32016R0679',
+      relation_types: ['interpreted_by'],
+      article: '82',
+    });
+    const nonEmptyNotice = (nonEmpty.structuredContent as { notice?: string }).notice;
+    expect(nonEmptyNotice).toBe(
+      'interpreted_by lists only the rulings with a recorded provision in Article 82; no interpreting ruling of this work was left out for lacking one.',
+    );
+
+    mockQuery.mockReset();
+    mockQuery.mockImplementation(
+      routeQuery({
+        resolve: [makeResolveBinding(GDPR_WORK_URI)],
+        unannotatedCount: 0,
+      }),
+    );
+    const empty = await runToolContract(eurlex_get_relations, {
+      celex_number: '32016R0679',
+      relation_types: ['interpreted_by'],
+      article: '170',
+    });
+    const emptyNotice = (empty.structuredContent as { notice?: string }).notice;
+    expect(emptyNotice).toBe(
+      'No interpreted_by rulings with a recorded provision in Article 170 were found for 32016R0679; no interpreting ruling was left out for lacking a provision. Name another article, or drop article to list every interpreting ruling.',
+    );
+  });
+
+  it('degrades to present notice wording on CELLAR error and propagates abort/RequestCancelled/non-McpError', async () => {
+    const baseRoute = routeQuery({
+      resolve: [makeResolveBinding(GDPR_WORK_URI)],
+      interpretedBy: RULINGS_82,
+    });
+    mockQuery.mockImplementation(async (q: string) => {
+      if (isUnannotatedCountQuery(q)) throw serviceUnavailable('CELLAR busy');
+      return baseRoute(q);
+    });
+    const degraded = await runToolContract(eurlex_get_relations, {
+      celex_number: '32016R0679',
+      relation_types: ['interpreted_by'],
+      article: '82',
+    });
+    expect(degraded.isError).not.toBe(true);
+    expect((degraded.structuredContent as { notice?: string }).notice).toBe(
+      'interpreted_by lists only the rulings with a recorded provision in Article 82; rulings CELLAR records no provision for are left out.',
+    );
+
+    // Caller abort propagates
+    const controller = new AbortController();
+    mockQuery.mockImplementation(async (q: string) => {
+      if (isUnannotatedCountQuery(q)) {
+        controller.abort();
+        throw serviceUnavailable('aborted');
+      }
+      return baseRoute(q);
+    });
+    await expect(
+      eurlex_get_relations.handler(
+        eurlex_get_relations.input.parse({
+          celex_number: '32016R0679',
+          relation_types: ['interpreted_by'],
+          article: '82',
+        }),
+        createMockContext({ errors: eurlex_get_relations.errors, signal: controller.signal }),
+      ),
+    ).rejects.toThrow('aborted');
+
+    // RequestCancelled propagates
+    mockQuery.mockImplementation(async (q: string) => {
+      if (isUnannotatedCountQuery(q)) {
+        throw new McpError(JsonRpcErrorCode.RequestCancelled, 'cancelled');
+      }
+      return baseRoute(q);
+    });
+    await expect(
+      eurlex_get_relations.handler(
+        eurlex_get_relations.input.parse({
+          celex_number: '32016R0679',
+          relation_types: ['interpreted_by'],
+          article: '82',
+        }),
+        createMockContext({ errors: eurlex_get_relations.errors }),
+      ),
+    ).rejects.toThrow('cancelled');
+
+    // Non-McpError propagates
+    mockQuery.mockImplementation(async (q: string) => {
+      if (isUnannotatedCountQuery(q)) throw new TypeError('bad row');
+      return baseRoute(q);
+    });
+    await expect(
+      eurlex_get_relations.handler(
+        eurlex_get_relations.input.parse({
+          celex_number: '32016R0679',
+          relation_types: ['interpreted_by'],
+          article: '82',
+        }),
+        createMockContext({ errors: eurlex_get_relations.errors }),
+      ),
+    ).rejects.toThrow('bad row');
+  });
+
+  it('sends zero count queries on offset > 0, Lisbon treaty CELEXes, cites-only calls, and when article is absent or sector 6 excluded', async () => {
+    const cases: Array<{ label: string; input: Record<string, unknown>; resolveUri?: string }> = [
+      {
+        label: 'offset > 0',
+        input: {
+          celex_number: '32016R0679',
+          relation_types: ['interpreted_by'],
+          article: '82',
+          offset: 10,
+        },
+      },
+      {
+        label: 'Lisbon treaty article 12016E102',
+        input: { celex_number: '12016E102', relation_types: ['interpreted_by'], article: '102' },
+        resolveUri: `${CELLAR}12016E102`,
+      },
+      {
+        label: 'Lisbon treaty whole text 12016E/TXT',
+        input: {
+          celex_number: '12016E/TXT',
+          relation_types: ['interpreted_by'],
+          article: '102',
+        },
+        resolveUri: `${CELLAR}12016E-TXT`,
+      },
+      {
+        label: 'cites-only with include_citation_paragraphs',
+        input: {
+          celex_number: '32016R0679',
+          relation_types: ['cites'],
+          include_citation_paragraphs: true,
+          article: '82',
+        },
+      },
+      {
+        label: 'article absent',
+        input: { celex_number: '32016R0679', relation_types: ['interpreted_by'] },
+      },
+      {
+        label: 'related_sectors excludes 6',
+        input: {
+          celex_number: '32016R0679',
+          relation_types: ['cites', 'interpreted_by'],
+          include_citation_paragraphs: true,
+          article: '82',
+          related_sectors: ['8'],
+        },
+      },
+    ];
+
+    for (const { label, input, resolveUri } of cases) {
+      mockQuery.mockReset();
+      mockQuery.mockImplementation(
+        routeQuery({
+          resolve: [makeResolveBinding(resolveUri ?? GDPR_WORK_URI)],
+          interpretedBy: RULINGS_82,
+          unannotatedCount: 14,
+        }),
+      );
+      const res = await runToolContract(eurlex_get_relations, input);
+      expect(res.isError, label).not.toBe(true);
+      expect(
+        mockQuery.mock.calls.filter((c) => isUnannotatedCountQuery(c[0] as string)),
+        label,
+      ).toEqual([]);
+    }
   });
 });

@@ -2474,6 +2474,449 @@ describe('eurlex_lookup_celex', () => {
         expect(sentQueries()).toHaveLength(1);
       });
     });
+
+    // --- #279: recommendation citations (sector 3 type H, and K for sole-ECSC) ---
+
+    describe('recommendation citations (#279)', () => {
+      /** Pinned, so a swap notice names 2027 as next year in every run. */
+      beforeEach(() => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(new Date('2026-07-01T12:00:00Z'));
+      });
+      afterEach(() => {
+        vi.useRealTimers();
+      });
+
+      /** Captured live CELLAR rows for recommendation shapes (2026-12-23). */
+      const RECO_WORKS: Record<string, { work: string; date: string; title: string }> = {
+        '32003H0361': {
+          work: `${CELLAR}6ca8d655-126b-4a42-ada4-e9058fa45155`,
+          date: '2003-05-06',
+          title:
+            'Commission Recommendation of 6 May 2003 concerning the definition of micro, small and medium-sized enterprises (Text with EEA relevance) (notified under document number C(2003) 1422)',
+        },
+        '32021H1086': {
+          work: `${CELLAR}887cd7da-dd2a-11eb-895a-01aa75ed71a1`,
+          date: '2021-06-23',
+          title:
+            'Commission Recommendation (EU) 2021/1086 of 23 June 2021 on building a Joint Cyber Unit',
+        },
+        '32020H0912': {
+          work: `${CELLAR}77c3d4b7-bb7d-11ea-811c-01aa75ed71a1`,
+          date: '2020-06-30',
+          title:
+            'Council Recommendation (EU) 2020/912 of 30 June 2020 on the temporary restriction on non-essential travel into the EU and the possible lifting of such restriction',
+        },
+        '31999H0519': {
+          work: `${CELLAR}9509b04f-1df0-4221-bfa2-c7af77975556`,
+          date: '1999-07-12',
+          title:
+            '1999/519/EC: Council Recommendation of 12 July 1999 on the limitation of exposure of the general public to electromagnetic fields (0 Hz to 300 GHz)',
+        },
+        '32006H0962': {
+          work: `${CELLAR}0259ec35-9594-4648-b5a4-fb2b23218096`,
+          date: '2006-12-18',
+          title:
+            'Recommendation of the European Parliament and of the Council of 18 December 2006 on key competences for lifelong learning',
+        },
+        '32026H1834': {
+          work: `${CELLAR}32026H1834-work`,
+          date: '2026-07-20',
+          title:
+            'Commission Recommendation (EU) 2026/1834 of 20 July 2026 on optional model clauses developed pursuant to Regulation (EU) 2024/1787 of the European Parliament and of the Council on the reduction of methane emissions in the energy sector and amending Regulation (EU) 2019/942',
+        },
+        '31975H0436': {
+          work: `${CELLAR}31975H0436-work`,
+          date: '1975-03-03',
+          title:
+            '75/436/Euratom, ECSC, EEC: Council Recommendation of 3 March 1975 regarding cost allocation and action by public authorities on environmental matters',
+        },
+        '31979H0167': {
+          work: `${CELLAR}31979H0167-work`,
+          date: '1979-02-05',
+          title:
+            '79/167/ECSC, EEC, Euratom: Council recommendation of 5 February 1979 on the reduction of energy requirements for buildings in the Community',
+        },
+        '31986H0037': {
+          work: `${CELLAR}31986H0037-work`,
+          date: '1986-02-28',
+          title:
+            '86/37/EEC, ECSC: Recommendation of the Commission of 28 February 1986 to the Member States on the extension of the period of validity of the transitional measures',
+        },
+        '31979K3018': {
+          work: `${CELLAR}9a30d662-2bbc-4d86-9a75-4f421b86ec97`,
+          date: '1979-12-21',
+          title:
+            'Commission Recommendation No 3018/79/ECSC of 21 December 1979 on protection against dumped or subsidized imports from countries not members of the European Coal and Steel Community',
+        },
+        '31979K0267': {
+          work: `${CELLAR}31979K0267-work`,
+          date: '1979-02-09',
+          title:
+            'Commission Recommendation 267/79/ECSC of 9 February 1979 imposing a provisional anti-dumping duty',
+        },
+        '31996K2393': {
+          work: `${CELLAR}31996K2393-work`,
+          date: '1996-12-16',
+          title:
+            'Commission Recommendation No 2393/96/ECSC of 16 December 1996 amending Recommendation 91/141/ECSC concerning the questionnaires contained in the Annex',
+        },
+        '31977K0329': {
+          work: `${CELLAR}a25f8b74-1cee-4b15-95e0-cb09abc6e4d2`,
+          date: '1977-04-15',
+          title:
+            '77/329/ECSC: Commission Recommendation of 15 April 1977 on protection against dumping or the granting of bounties or subsidies by countries which are not members of the European Coal and Steel Community',
+        },
+        '31988K0027': {
+          work: `${CELLAR}31988K0027-work`,
+          date: '1987-12-22',
+          title:
+            '88/27/ECSC: Commission Recommendation of 22 December 1987 amending High Authority recommendation No 1/64 of 15 January 1964',
+        },
+        '31991H0141': {
+          work: `${CELLAR}31991H0141-work`,
+          date: '1991-01-31',
+          title:
+            '91/141/ECSC: Commission Recommendation of 31 January 1991 concerning coal statistics',
+        },
+        '31994H0780': {
+          work: `${CELLAR}31994H0780-work`,
+          date: '1994-11-16',
+          title:
+            '94/780/ECSC: Commission Recommendation of 16 November 1994 concerning steel merchants statistics',
+        },
+      };
+
+      function holdsRecos(...celexList: string[]): void {
+        const subset = new Set(celexList.length > 0 ? celexList : Object.keys(RECO_WORKS));
+        mockQuery.mockImplementation(async (q: string) =>
+          Object.entries(RECO_WORKS)
+            .filter(([celex]) => subset.has(celex) && q.includes(`"${celex}"^^xsd:string`))
+            .map(([celex, { work, date, title }]) => ({
+              celexNumber: { type: 'literal', value: celex },
+              work: { type: 'uri', value: work },
+              type: { type: 'uri', value: `${RESOURCE_TYPE}RECO` },
+              date: { type: 'literal', value: date },
+              title: { type: 'literal', value: title },
+              canonicalAlias: {
+                type: 'uri',
+                value: `http://publications.europa.eu/resource/celex/${celex}`,
+              },
+            })),
+        );
+      }
+
+      /**
+       * Characterization: existing Regulation, Directive, and Decision citations whose
+       * full title mentions a Recommendation resolve to their own act type.
+       */
+      it.each<[string, string]>([
+        [
+          'Regulation (EU) 2024/1787 of 13 June 2024 repealing Commission Recommendation 2003/361/EC',
+          '32024R1787',
+        ],
+        ['Directive 95/46/EC of 24 October 1995 following Recommendation 81/679/EEC', '31995L0046'],
+        [
+          'Decision (EU) 2015/1814 of 6 October 2015 amending Recommendation 2003/361/EC',
+          '32015D1814',
+        ],
+      ])(
+        'keeps resolving %j to its own act type %s when its title mentions a Recommendation',
+        async (citation, celex) => {
+          holdsEach(celex);
+          const result = await callTool({ identifier: citation });
+
+          expect(result.isError).toBeFalsy();
+          expect(result.structuredContent).toMatchObject({ found: true, celex_number: celex });
+          expect(sentQueries()).toHaveLength(1);
+          expect(sentQueries()[0]).toContain(`"${celex}"^^xsd:string`);
+          expect(sentQueries()[0]).not.toContain('32003H0361');
+        },
+      );
+
+      it.each<[string, string, string[]?]>([
+        ['Commission Recommendation 2003/361/EC', '32003H0361'],
+        ['Recommendation (EU) 2021/1086', '32021H1086'],
+        ['Council Recommendation (EU) 2020/912', '32020H0912'],
+        ['Council Recommendation 1999/519/EC', '31999H0519'],
+        ['European Parliament and Council Recommendation 2006/962/EC', '32006H0962'],
+        ['Recommendation 2021/1086', '32021H1086'],
+        ['commission recommendation 2003/361/ec', '32003H0361'],
+        ['Recommendation (EU, Euratom) 2021/1086', '32021H1086'],
+        ['Council Recommendation 75/436/Euratom, ECSC, EEC', '31975H0436'],
+        ['Council Recommendation 79/167/ECSC, EEC, Euratom', '31979H0167'],
+        ['Recommendation 86/37/EEC, ECSC', '31986H0037'],
+        ['Commission Recommendation No 3018/79/ECSC', '31979K3018'],
+        ['Commission Recommendation (ECSC) No 3018/79', '31979K3018'],
+        ['Commission Recommendation No 2393/96/ECSC', '31996K2393'],
+        ['Commission Recommendation 77/329/ECSC', '31977K0329', ['31977K0329', '31977H0329']],
+        ['Commission Recommendation 88/27/ECSC', '31988K0027', ['31988K0027', '31988H0027']],
+        ['Commission Recommendation 91/141/ECSC', '31991H0141', ['31991K0141', '31991H0141']],
+        ['Commission Recommendation 94/780/ECSC', '31994H0780', ['31994K0780', '31994H0780']],
+        ['Commission Recommendation 2003/361/EC (OJ L 124, 20.5.2003, p. 36).', '32003H0361'],
+        [
+          'Commission Recommendation (EU) 2026/1834 of 20 July 2026 on optional model clauses developed pursuant to Regulation (EU) 2024/1787',
+          '32026H1834',
+        ],
+      ])(
+        'resolves %j to %s in one query on both surfaces with no notice',
+        async (citation, celex, sent = [celex]) => {
+          holdsRecos();
+          const result = await callTool({ identifier: citation });
+          const work = RECO_WORKS[celex];
+
+          expect(result.isError).toBeFalsy();
+          expect(result.structuredContent).toEqual({
+            found: true,
+            work_uri: work?.work,
+            celex_number: celex,
+            resource_type: 'Recommendation',
+            date: work?.date,
+            title: work?.title,
+          });
+          expect(sentQueries()).toEqual([expect.stringContaining(celexMatch(...sent))]);
+          const read = readCommonMark(contentText(result));
+          expect(read).toContain(`⟨strong⟩CELEX:⟨/strong⟩ ${celex}\n`);
+          expect(read).toContain('⟨strong⟩Type:⟨/strong⟩ Recommendation\n');
+          expect(read).toContain(`⟨strong⟩Title:⟨/strong⟩ ${work?.title}`);
+        },
+      );
+
+      it('prefers K over H for a year-first sole-ECSC Recommendation when both are held', async () => {
+        holdsEach('31977K0329', '31977H0329');
+        const result = await callTool({ identifier: 'Commission Recommendation 77/329/ECSC' });
+
+        expect(result.structuredContent).toMatchObject({ found: true, celex_number: '31977K0329' });
+        expect(result.structuredContent).not.toHaveProperty('notice');
+        expect(sentQueries()).toEqual([
+          expect.stringContaining(celexMatch('31977K0329', '31977H0329')),
+        ]);
+      });
+
+      const swapNotice = (year: string, number: string, slot = number) =>
+        `Read ${year} as the year and ${number} as the number: ${slot} names no year from 1951 to 2027.`;
+
+      it.each<[string, string, string[], string]>([
+        [
+          'Recommendation (EU) No 2021/1086',
+          '32021H1086',
+          ['32021H1086'],
+          swapNotice('2021', '1086'),
+        ],
+        [
+          'Commission Recommendation 3018/79/ECSC',
+          '31979K3018',
+          ['31979K3018'],
+          swapNotice('79 (1979)', '3018'),
+        ],
+        [
+          'Commission Recommendation 267/79/ECSC',
+          '31979K0267',
+          ['31979K0267'],
+          swapNotice('79 (1979)', '267'),
+        ],
+        [
+          'Commission Recommendation No 77/329/ECSC',
+          '31977K0329',
+          ['31977K0329', '31977H0329'],
+          swapNotice('77 (1977)', '329'),
+        ],
+      ])(
+        'swaps reversed numbers in %j to %s with the swap notice on both surfaces',
+        async (citation, celex, sent, notice) => {
+          holdsRecos();
+          const result = await callTool({ identifier: citation });
+          const blocks = result.content.map((b) => (b as { text?: string }).text ?? '');
+
+          expect(result.isError).toBeFalsy();
+          expect(result.structuredContent).toMatchObject({
+            found: true,
+            celex_number: celex,
+            notice,
+          });
+          expect(sentQueries()).toEqual([expect.stringContaining(celexMatch(...sent))]);
+          expect(readCommonMark(blocks.at(-1) ?? '')).toBe(
+            `⟨blockquote_open⟩\n\n${notice}\n\n⟨blockquote_close⟩`,
+          );
+        },
+      );
+
+      it.each<[string, string, string[], string]>([
+        [
+          'Recommendation (EU) 2021/9999',
+          'CELEX 32021H9999',
+          ['32021H9999'],
+          '"32021H9999(01)"^^xsd:string',
+        ],
+        [
+          'Commission Recommendation No 9999/79/ECSC',
+          'CELEX 31979K9999',
+          ['31979K9999'],
+          '"31979K9999(01)"^^xsd:string',
+        ],
+        [
+          'Commission Recommendation 1991/9999/ECSC',
+          'CELEX 31991K9999 or 31991H9999',
+          ['31991K9999', '31991H9999'],
+          '"31991K9999(01)"^^xsd:string',
+        ],
+      ])(
+        'returns found: false naming %s and runs the held-CELEX check for unheld %j',
+        async (citation, tried, sent, heldProbe) => {
+          mockQuery.mockResolvedValue([]);
+          const result = await callTool({ identifier: citation });
+          const notice = String((result.structuredContent as { notice?: string }).notice);
+
+          expect(result.isError).toBeFalsy();
+          expect(result.structuredContent).toMatchObject({ found: false });
+          expect(notice).toContain(`No CELLAR work matches ${tried} (parsed from "${citation}").`);
+          expect(contentText(result)).toContain(tried);
+          expect(sentQueries()).toHaveLength(2);
+          expect(sentQueries()[0]).toContain(celexMatch(...sent));
+          expect(sentQueries()[1]).toContain(heldProbe);
+        },
+      );
+
+      it('reports a held sibling ordinal for an unheld bare recommendation CELEX', async () => {
+        mockQuery
+          .mockResolvedValueOnce([])
+          .mockResolvedValueOnce([{ heldCelex: { type: 'literal', value: '32014H0729(21)' } }]);
+        const result = await callTool({ identifier: 'Recommendation (EU) 2014/729' });
+        const notice = String((result.structuredContent as { notice?: string }).notice);
+
+        expect(result.structuredContent).toMatchObject({ found: false });
+        expect(notice).toContain('No CELLAR work matches CELEX 32014H0729');
+        expect(notice).toContain('CELLAR holds 32014H0729(21).');
+        expect(contentText(result)).toContain('CELLAR holds 32014H0729(21).');
+        expect(sentQueries()).toHaveLength(2);
+      });
+
+      it('omits sparse upstream fields on both surfaces without fabricating values', async () => {
+        mockQuery.mockResolvedValue([makeBinding('31959K0211', { canonical: true })]);
+        const result = await callTool({ identifier: 'Commission Recommendation No 211/59/ECSC' });
+
+        expect(result.structuredContent).toEqual({
+          found: true,
+          work_uri: `${CELLAR}31959K0211`,
+          celex_number: '31959K0211',
+        });
+        const text = contentText(result);
+        expect(text).toContain('**CELEX:** 31959K0211');
+        expect(text).not.toContain('**Type:**');
+        expect(text).not.toContain('**Date:**');
+        expect(text).not.toContain('**Title:**');
+      });
+
+      it('does not parse a recommendation citation under forced identifier_type "celex"', async () => {
+        holdsRecos('32021H1086');
+        const result = await callTool({
+          identifier: 'Recommendation (EU) 2021/1086',
+          identifier_type: 'celex',
+        });
+
+        expect(result.structuredContent).toMatchObject({ found: false });
+        expect(sentQueries()[0]).toContain('"RECOMMENDATION (EU) 2021/1086"^^xsd:string');
+      });
+
+      it.each([
+        'Council Recommendation of 11 December 2026',
+        'Council Recommendation of 11 December 2026 Allowing Portugal to deviate from the maximum growth rates of net expenditure as set by the Council under Regulation (EU) 2024/1263 (Activation of the national escape clause)',
+        'Council Recommendation allowing Portugal to deviate under Regulation (EU) 2024/1263',
+        'Recommendation ECB/2026/29',
+        'Recommendation ESRB/2026/4',
+        'Recommendation No 17',
+        'Recommendation No 1-64',
+        'Recommendations 2003/361/EC',
+        'Recommendation (EU) 2021/1086 and Directive 95/46/EC',
+        'Recommendation 2003/361/XYZ',
+        'Recommendation (EU) 2021/1086..',
+      ])(
+        'raises ambiguous_identifier for unnumbered or malformed %j with no CELLAR call',
+        async (identifier) => {
+          const result = await callTool({ identifier });
+
+          expect(result.isError).toBe(true);
+          expect(result.structuredContent).toMatchObject({
+            error: {
+              code: JsonRpcErrorCode.ValidationError,
+              data: { reason: 'ambiguous_identifier' },
+            },
+          });
+          expect(mockQuery).not.toHaveBeenCalled();
+        },
+      );
+
+      it.each(['ECB/2026/29', 'ESRB/2026/4'])(
+        'keeps bare %j on the pre-existing CELEX miss path rather than fabricating an H/K CELEX',
+        async (identifier) => {
+          mockQuery.mockResolvedValue([]);
+          const result = await callTool({ identifier });
+
+          expect(result.isError).toBeFalsy();
+          expect(result.structuredContent).toMatchObject({ found: false });
+          expect(sentQueries()).toHaveLength(1);
+          expect(sentQueries()[0]).toContain(`"${identifier}"^^xsd:string`);
+          expect(sentQueries()[0]).not.toMatch(/32026[HK]/);
+        },
+      );
+
+      it('names recommendation citations in input.identifier and ambiguous_identifier recovery', () => {
+        const identifierDesc = eurlex_lookup_celex.input.shape.identifier.description ?? '';
+        const recovery =
+          eurlex_lookup_celex.errors?.find((e) => e.reason === 'ambiguous_identifier')?.recovery ??
+          '';
+
+        expect(identifierDesc).toContain('Recommendation 2003/361/EC');
+        expect(identifierDesc).toContain('3018/79/ECSC');
+        expect(recovery).toContain('Recommendation 2003/361/EC');
+      });
+
+      it.each<[string, (n: number) => string]>([
+        ['repeated openers', (n) => `Recommendation 2003/361/EC (OJ ${'('.repeat(n)}`],
+        ['unclosed OJ reference', (n) => `Recommendation 2003/361/EC (OJ ${'x'.repeat(n)}`],
+        ['overlapping prefixes', (n) => `Recommendation ${'Recommendation '.repeat(n / 15)}typo`],
+        ['whitespace before opener', (n) => `Recommendation 2003/361/EC${' '.repeat(n)}(`],
+        [
+          'one long line ending in a break',
+          (n) => `Recommendation 2003/361/EC (OJ ${'§1 x'.repeat(n / 4)}\ny`,
+        ],
+        ['breaks throughout', (n) => `Recommendation (${'  \r\n'.repeat(n / 4)}x`],
+      ])(
+        'parses recommendation inputs in linear time: %s (#279)',
+        async (_label, shape) => {
+          const ctx = createMockContext({ errors: eurlex_lookup_celex.errors });
+          const time = async (size: number) => {
+            const input = eurlex_lookup_celex.input.parse({ identifier: shape(size) });
+            await expect(eurlex_lookup_celex.handler(input, ctx)).rejects.toMatchObject({
+              data: { reason: 'ambiguous_identifier' },
+            });
+            const calls = Math.max(1, Math.round(80_000 / size));
+            const batch = await bestCpuMs(async () => {
+              for (let call = 0; call < calls; call++) {
+                await Promise.resolve(eurlex_lookup_celex.handler(input, ctx)).catch(
+                  () => undefined,
+                );
+              }
+            });
+            expect(batch, `${size} characters: ${batch.toFixed(3)} ms CPU`).toBeLessThan(150);
+            return batch / calls;
+          };
+          const baselines: number[] = [];
+          const timings: number[] = [];
+          for (const size of [10_000, 20_000, 40_000, 80_000, 160_000, 320_000]) {
+            baselines.push(await time(5_000));
+            timings.push(await time(size));
+          }
+          const largest = timings.at(-1) ?? 0;
+          expect(
+            largest / Math.max(...baselines, 0.001),
+            JSON.stringify({ baselines, timings }),
+          ).toBeLessThan(256);
+          expect(mockQuery).not.toHaveBeenCalled();
+        },
+        0,
+      );
+    });
   });
 
   // --- #170: Official Journal references ---
@@ -3235,8 +3678,8 @@ describe('eurlex_lookup_celex', () => {
       expect(shape.identifier.description).toContain('Article 102 TFEU');
       expect(shape.identifier_type.description).toContain('treaty-article citation');
       expect(output.found.description).toContain('treaty-article citation');
-      expect(eurlex_lookup_celex.enrichment?.notice?.description).toContain(
-        'treaty-article citation',
+      expect(eurlex_lookup_celex.enrichment?.notice?.description).toMatch(
+        /misses.*citation resolution caveats/,
       );
     });
 

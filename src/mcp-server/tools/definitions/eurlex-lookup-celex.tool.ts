@@ -128,7 +128,7 @@ function normalizeIdentifier(identifier: string, identifierType: LookupType | 'a
  * first, so "Framework Decision" is never read as a plain Decision.
  */
 const CITATION_ACT_TYPE =
-  /\b(framework\s+decision|joint\s+action|common\s+position|definitive\s+adoption|final\s+adoption|regulation|directive|decision)\b/i;
+  /\b(framework\s+decision|joint\s+action|common\s+position|definitive\s+adoption|final\s+adoption|regulation|directive|decision|recommendation)\b/i;
 
 /** One domain an OJ citation names, any case; each name precedes the names it starts with. */
 const CITATION_DOMAIN = '(?:Euratom|ECSC|CFSP|EEC|JHA|EC|EU)';
@@ -165,11 +165,16 @@ const CITATION_NUMBERS = new RegExp(
   'i',
 );
 
-/** CELEX type letter per act type; a Decision can be `S` or `B` instead (see {@link citationCelex}). */
+/**
+ * CELEX type letter per act type; a Decision can be `S` or `B` and a sole-ECSC
+ * Recommendation is `K` (with `H` as alternative when read year first — see
+ * {@link citationCelex}).
+ */
 const CITATION_TYPE_LETTER: Record<string, string> = {
   regulation: 'R',
   directive: 'L',
   decision: 'D',
+  recommendation: 'H',
   'framework decision': 'F',
   'joint action': 'E',
   'common position': 'E',
@@ -180,11 +185,17 @@ const CITATION_TYPE_LETTER: Record<string, string> = {
 /** The CELEX an OJ citation names. */
 interface CitedCelex {
   /**
-   * Other Decision filings in priority order. English self-citations distinguish
-   * the same numbers used for different acts (#244, #245).
+   * Other filings in priority order. For Decisions, English self-citations distinguish
+   * the same numbers used for different acts (#244, #245); for year-first sole-ECSC
+   * Recommendations, CELLAR files four 1990–1994 acts under H instead of K (#279).
    */
   alternatives?: readonly string[];
   celex: string;
+  /**
+   * When true, falling back from `celex` to `alternatives[0]` requires the English
+   * title to confirm a number-first ECSC Decision (#245).
+   */
+  confirmDecisionFallback?: boolean;
   /**
    * The sentence naming the number read as the year, when the two numbers were read
    * in the order opposite to the one the `No` marker sets (#234); both the found and
@@ -247,6 +258,14 @@ function namesCelexYear(digits: string): boolean {
  *   cite type-B Decisions year first.
  * - A number-first ECSC Decision falls back to D only on its own title's evidence.
  *   Final and Definitive adoption name a budget directly, without a Decision fallback.
+ * - A Recommendation names `H` (`Commission Recommendation 2003/361/EC` →
+ *   32003H0361, `Council Recommendation 75/436/Euratom, ECSC, EEC` → 31975H0436),
+ *   except one whose sole domain is ECSC (#279): CELLAR files ECSC Recommendations
+ *   under `K` (`Commission Recommendation No 3018/79/ECSC` → 31979K3018,
+ *   `Commission Recommendation 77/329/ECSC` → 31977K0329), apart from four
+ *   year-first 1990–1994 acts filed under `H` with no `K` twin (`91/141/ECSC` →
+ *   31991H0141), so a year-first sole-ECSC Recommendation names `K` with `H` as its
+ *   alternative.
  * - An institution or an Implementing/Delegated qualifier before the act type
  *   changes nothing, so only letters and spaces may precede it.
  *
@@ -293,13 +312,24 @@ function citationCelex(identifier: string): CitedCelex | undefined {
         swap: `Read ${asYear(yearText)} as the year and ${number} as the number: ${asYear(number)} names no year from ${FIRST_CELEX_YEAR} to ${lastCelexYear()}.`,
       }
     : {};
+  const soleEcsc = domains.size === 1 && domains.has('ECSC');
+  if (type === 'recommendation') {
+    if (!soleEcsc) return { celex: celex(letter), ...reading };
+    return yearFirst
+      ? { celex: celex('K'), alternatives: [celex('H')], ...reading }
+      : { celex: celex('K'), ...reading };
+  }
   if (type !== 'decision') return { celex: celex(letter), ...reading };
   if (!yearFirst)
     return domains.has('ECSC')
-      ? { celex: celex('S'), alternatives: [celex('D')], ...reading }
+      ? {
+          celex: celex('S'),
+          alternatives: [celex('D')],
+          confirmDecisionFallback: true,
+          ...reading,
+        }
       : { celex: celex(letter), ...reading };
   const typeB = celex('B');
-  const soleEcsc = domains.size === 1 && domains.has('ECSC');
   return {
     celex: celex(letter),
     alternatives: soleEcsc ? [celex('S'), typeB] : [typeB],
@@ -579,7 +609,7 @@ export const eurlex_lookup_celex = tool('eurlex_lookup_celex', {
     identifier: nonBlankText(
       'identifier must be the citation to resolve, not empty or whitespace only.',
     ).describe(
-      'The EU legal citation to resolve: a CELEX number (e.g. 32016R0679), a work-level ELI URI (e.g. http://data.europa.eu/eli/reg/2016/679, with or without the /oj suffix), an ECLI (e.g. ECLI:EU:C:2014:317), or an OJ citation that names its act type and year, resolved to the CELEX it names under identifier_type "auto": Regulation (EU) 2016/679, Regulation (EC) No 1049/2001, Directive 95/46/EC, Decision No 1313/2013/EU, Council Framework Decision 2002/584/JHA, Council Joint Action 2008/124/CFSP, Common Position 2003/444/CFSP. Final adoption and Definitive adoption name budgets directly (Definitive adoption (EU, Euratom) 2018/251 or 82/49/ECSC, EEC, Euratom: Final Adoption). An act adopted under several Treaties names up to four domains joined by commas, before or after the numbers: Regulation (EU, Euratom) 2024/2509, Decision 2014/335/EU, Euratom. "No" before the numbers means number/year, otherwise year/number; a two-digit year is 19YY. When that order would read as the year a number that names no year from 1951 through next year (one or three digits never do) and the other number names one, the two swap and the notice names the number read as the year: Regulation (EU) No 2019/2088, Commission Decision 2514/76/ECSC, and Regulation (EC) 1/2003 resolve to 32019R2088, 31976S2514, and 32003R0001. A Decision read year first that CELLAR holds under neither type D nor, for one naming ECSC alone, S resolves to the work it files under type B, its type for budget acts, with a notice saying so: Decision (EU, Euratom) 2017/1615 resolves to 32017B1615. A year-first Decision also takes B when its English title gives the cited year first and the D title gives the number first. A number-first ECSC Decision takes S, falling back to D only if its title confirms the number-first ECSC citation. A citation without its act type (95/46/EC) or year (Regulation No 17) is not parsed; one followed by its parenthesized OJ reference (Directive 95/46/EC (OJ L 281, 23.11.1995, p. 31)) or by the period closing a sentence resolves as the citation. An Official Journal reference resolves, also under "auto", to the act starting on the page it cites: OJ L 281, 23.11.1995, p. 31 (also "of 23.11.1995", a page range, a class letter as in OJ L 42I, OJ C, and before 1968 the series-less OJ 13, 21.2.1962, p. 204/62), the year-first OJ 1995 L 281, p. 31 or [1995] OJ L281/31, and the act-by-act OJ L, 2024/1689, 12.7.2024 or OJ C, C/2024/2664, 29.4.2024; the spellings OJ No L 281, O.J. L 281, a spaced date (23. 11. 1995), pp. 1-88, and OJ L 2024/1689 without its comma are read too, and the cited date must be the publication date. A reference without its year or first page (OJ L 281, OJ L 119/1) is not parsed. A Commission document number resolves, also under "auto", to the work carrying it: COM(2021) 206 final, also COM(2021)206, COM/2021/206, or COM (2021) 0206, final/2 for its second version, a two-digit year read as 19YY (COM(90) 314 final), and SEC, SWD, and JOIN numbers; a Commission decision number (C(2021) 4500 final) is not read. An interinstitutional procedure reference resolves to the act that initiated the procedure: 2021/0106(COD), also 2021/106 (COD) or 2021/0106/COD; one without its type (2021/0106) is not read. A treaty-article citation resolves, also under "auto", to that article in the current consolidated TFEU, TEU, or Charter of Fundamental Rights: Article 102 TFEU, also Art. 102 TFEU, Art 102 TFEU, or TFEU Article 102; Article 4(3) TEU, its paragraph and point designators dropped; Article 102 of the Treaty on the Functioning of the European Union; Article 6 of the Treaty on European Union; and Article 47 of the Charter, also Article 47 CFR, CFREU, or of the Charter of Fundamental Rights. Several articles (Articles 101 and 102 TFEU), text after the treaty (Article 267 TFEU, third paragraph), and pre-Lisbon numbering (Art 82 EC, Article 6 EU) are not read. A CELEX is also read in lowercase, after a CELEX: prefix, from a EUR-Lex page URL carrying uri=CELEX:… (e.g. https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:32016R0679), or from a publications.europa.eu/resource/celex/ URI; an ELI over https, on the eur-lex.europa.eu host, without a scheme, with a trailing slash, or with a language segment after /oj or a date (…/oj/eng). A case number (C-131/12) names several records rather than one work and returns found false with a pointer to eurlex_get_cases.',
+      'The EU legal citation to resolve: a CELEX number (e.g. 32016R0679), a work-level ELI URI (e.g. http://data.europa.eu/eli/reg/2016/679, with or without the /oj suffix), an ECLI (e.g. ECLI:EU:C:2014:317), or an OJ citation that names its act type and year, resolved to the CELEX it names under identifier_type "auto": Regulation (EU) 2016/679, Regulation (EC) No 1049/2001, Directive 95/46/EC, Decision No 1313/2013/EU, Council Framework Decision 2002/584/JHA, Council Joint Action 2008/124/CFSP, Common Position 2003/444/CFSP, Commission Recommendation 2003/361/EC, Recommendation (EU) 2021/1086, Commission Recommendation No 3018/79/ECSC (a sole-ECSC Recommendation resolves under type K, with year-first forms falling back to H; multi-domain and other Recommendations resolve under type H). Final adoption and Definitive adoption name budgets directly (Definitive adoption (EU, Euratom) 2018/251 or 82/49/ECSC, EEC, Euratom: Final Adoption). An act adopted under several Treaties names up to four domains joined by commas, before or after the numbers: Regulation (EU, Euratom) 2024/2509, Decision 2014/335/EU, Euratom. "No" before the numbers means number/year, otherwise year/number; a two-digit year is 19YY. When that order would read as the year a number that names no year from 1951 through next year (one or three digits never do) and the other number names one, the two swap and the notice names the number read as the year: Regulation (EU) No 2019/2088, Commission Decision 2514/76/ECSC, and Regulation (EC) 1/2003 resolve to 32019R2088, 31976S2514, and 32003R0001. A Decision read year first that CELLAR holds under neither type D nor, for one naming ECSC alone, S resolves to the work it files under type B, its type for budget acts, with a notice saying so: Decision (EU, Euratom) 2017/1615 resolves to 32017B1615. A year-first Decision also takes B when its English title gives the cited year first and the D title gives the number first. A number-first ECSC Decision takes S, falling back to D only if its title confirms the number-first ECSC citation. A citation without its act type (95/46/EC) or year (Regulation No 17) is not parsed; one followed by its parenthesized OJ reference (Directive 95/46/EC (OJ L 281, 23.11.1995, p. 31)) or by the period closing a sentence resolves as the citation. An Official Journal reference resolves, also under "auto", to the act starting on the page it cites: OJ L 281, 23.11.1995, p. 31 (also "of 23.11.1995", a page range, a class letter as in OJ L 42I, OJ C, and before 1968 the series-less OJ 13, 21.2.1962, p. 204/62), the year-first OJ 1995 L 281, p. 31 or [1995] OJ L281/31, and the act-by-act OJ L, 2024/1689, 12.7.2024 or OJ C, C/2024/2664, 29.4.2024; the spellings OJ No L 281, O.J. L 281, a spaced date (23. 11. 1995), pp. 1-88, and OJ L 2024/1689 without its comma are read too, and the cited date must be the publication date. A reference without its year or first page (OJ L 281, OJ L 119/1) is not parsed. A Commission document number resolves, also under "auto", to the work carrying it: COM(2021) 206 final, also COM(2021)206, COM/2021/206, or COM (2021) 0206, final/2 for its second version, a two-digit year read as 19YY (COM(90) 314 final), and SEC, SWD, and JOIN numbers; a Commission decision number (C(2021) 4500 final) is not read. An interinstitutional procedure reference resolves to the act that initiated the procedure: 2021/0106(COD), also 2021/106 (COD) or 2021/0106/COD; one without its type (2021/0106) is not read. A treaty-article citation resolves, also under "auto", to that article in the current consolidated TFEU, TEU, or Charter of Fundamental Rights: Article 102 TFEU, also Art. 102 TFEU, Art 102 TFEU, or TFEU Article 102; Article 4(3) TEU, its paragraph and point designators dropped; Article 102 of the Treaty on the Functioning of the European Union; Article 6 of the Treaty on European Union; and Article 47 of the Charter, also Article 47 CFR, CFREU, or of the Charter of Fundamental Rights. Several articles (Articles 101 and 102 TFEU), text after the treaty (Article 267 TFEU, third paragraph), and pre-Lisbon numbering (Art 82 EC, Article 6 EU) are not read. A CELEX is also read in lowercase, after a CELEX: prefix, from a EUR-Lex page URL carrying uri=CELEX:… (e.g. https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:32016R0679), or from a publications.europa.eu/resource/celex/ URI; an ELI over https, on the eur-lex.europa.eu host, without a scheme, with a trailing slash, or with a language segment after /oj or a date (…/oj/eng). A case number (C-131/12) names several records rather than one work and returns found false with a pointer to eurlex_get_cases.',
     ),
     identifier_type: enumInput(
       IDENTIFIER_TYPES,
@@ -608,40 +638,42 @@ export const eurlex_lookup_celex = tool('eurlex_lookup_celex', {
     found: z
       .boolean()
       .describe(
-        'True when the identifier resolves to a CELLAR work; false when a well-formed CELEX, ELI, ECLI, OJ citation, Official Journal reference, Commission document number, procedure reference, or treaty-article citation matches no work in the corpus, when an OJ reference\'s first page starts several acts, when a document number or procedure names several works, when a procedure has no initiating act with a CELEX (the notice then naming each act it produced), or when the identifier is a case number, with a notice naming what was tried. Only an identifier_type "auto" value that, after trimming, is neither an ECLI, an ELI, a CELEX in any accepted form, an OJ citation naming its act type and year, an OJ reference naming its issue, year, and first page, a Commission document number, a procedure reference with its type, nor a treaty-article citation naming one article raises ambiguous_identifier instead.',
+        'True if resolved to one CELLAR work; false if a valid CELEX, ELI, ECLI, OJ citation/reference, Commission doc, procedure, case number, or treaty-article citation matched none or multiple works (details in notice).',
       ),
-    work_uri: z.string().optional().describe('CELLAR work URI (stable resource identifier).'),
-    celex_number: z.string().optional().describe('Confirmed CELEX number for the resolved work.'),
+    work_uri: z
+      .string()
+      .optional()
+      .describe('Canonical CELLAR work URI; absent when found is false.'),
+    celex_number: z
+      .string()
+      .optional()
+      .describe('Confirmed CELEX number; absent when found is false.'),
     ecli: z
       .string()
       .optional()
       .describe(
-        'European Case Law Identifier of the case (e.g. "ECLI:EU:C:2014:317"), as CELLAR stores it — the resolved work\'s own, or the one another work holding the same CELEX records. Present for case law that carries one; absent for legislation and judicial notices.',
+        'Case ECLI (e.g. "ECLI:EU:C:2014:317"); absent for non-case works or if unrecorded.',
       ),
     resource_type: z
       .string()
       .optional()
       .describe(
-        'Human-readable document category resolved from the CDM resource type (e.g. "Regulation", "Directive", "Judgment"). Works with several resource-types (e.g. corrigenda) list all, comma-separated ("Corrigendum, Regulation"). An authority value with no known label falls back to its code. Absent for some works.',
+        'Document type label(s), comma-separated (code fallback if unlabelled); absent if unrecorded.',
       ),
     date: z
       .string()
       .optional()
-      .describe(
-        `Document date in ISO 8601 format (YYYY-MM-DD). Absent when CELLAR records no real document date — none, or the ${UNDATED_PLACEHOLDER} it records for an undated work.`,
-      ),
+      .describe(`Document date (YYYY-MM-DD); absent if unrecorded or ${UNDATED_PLACEHOLDER}.`),
     in_force: z
       .boolean()
       .optional()
       .describe(
-        'Whether the act is in force, as CELLAR flags it; for a consolidated text, whether its base act is. False covers a repealed or expired act and one not yet in force: eurlex_get_document gives the reason where CELLAR records one. Absent when CELLAR records no flag, as for most works; absent does not mean false.',
+        'Whether the act (or consolidated base act) is in force; false includes repealed, expired, or not yet in force. Absent when unrecorded; absent does not mean false.',
       ),
     title: z
       .string()
       .optional()
-      .describe(
-        'English title of the resolved work as CELLAR records it, a case-law title with its "#"-separated segments. Absent when the work records no English title.',
-      ),
+      .describe('English title ("#"-separated for case law); absent if unrecorded.'),
   }),
 
   // A miss is a result, not an error: found false plus a notice on both surfaces.
@@ -650,7 +682,7 @@ export const eurlex_lookup_celex = tool('eurlex_lookup_celex', {
       .string()
       .optional()
       .describe(
-        'Present when found is false, and when found is true for an OJ citation whose two numbers were read in the order opposite to the one its "No" marker sets, because that order named no year, or for a Decision citation resolved under type B, CELLAR\'s type for budget acts: then it names the number read as the year, a sentence the miss notice of such a citation also carries, and explains the type-B filing, including a number-first Decision sharing its numbers. On a miss: the CELEX (each one a Decision citation tried), ELI, ECLI, OJ reference, Commission document number, or procedure looked up, the accepted forms, and the search to use instead; for a treaty-article citation, the CELEX it names and the article and treaty, and that pre-Lisbon numbering is not converted; for a CELEX one numbering convention away from one CELLAR holds (a consolidated CELEX with no date or a date no version carries, a (nn) suffix missing or extra, a number not zero-padded to four digits, or to three for a treaty article), each held CELEX in place of the accepted forms; for an OJ reference whose first page starts several acts, or a document number or procedure naming several works, the CELEX of each; for a procedure with no initiating act, the CELEX of each act it produced.',
+        'Optional runtime note explaining misses, disambiguation candidates, or citation resolution caveats; absent on plain matches.',
       ),
   },
   enrichmentTrailer: { notice: { render: (notice) => renderNoticeBlockquote(String(notice)) } },
@@ -659,14 +691,14 @@ export const eurlex_lookup_celex = tool('eurlex_lookup_celex', {
     {
       reason: 'ambiguous_identifier',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'identifier_type is "auto" and the identifier, after trimming, is neither an ECLI (ECLI: prefix), an ELI, a CELEX (bare, after a CELEX: prefix, or in a EUR-Lex URL), a prefixed case number, an OJ citation naming its act type and year (e.g. "Regulation No 17" names no year), an Official Journal reference naming its issue, year, and first page (e.g. "OJ L 281" names neither), a Commission document number (COM, SEC, SWD, or JOIN with its year and number; "C(2021) 4500 final" is none), a procedure reference with its type (e.g. "2021/0106(COD)"), nor a treaty-article citation naming one article of the TFEU, the TEU, or the Charter ("Articles 101 and 102 TFEU" names two, "Art 82 EC" a pre-Lisbon treaty), so no lookup branch applies.',
+      when: 'identifier_type is "auto" and identifier matches no CELEX, ELI, ECLI, case number, OJ citation/reference, Commission doc, procedure, or treaty-article citation.',
       recovery:
-        'Pass a CELEX (32016R0679), an ELI URI (http://data.europa.eu/eli/reg/2016/679), an ECLI (ECLI:EU:C:2014:317), an OJ citation with its act type and year ("Regulation (EU) 2016/679", "Directive 95/46/EC"), an OJ reference with its issue, date, and first page ("OJ L 119, 4.5.2016, p. 1"), a Commission document number ("COM(2021) 206 final"), a procedure reference ("2021/0106(COD)"), or one treaty article ("Article 102 TFEU", "Article 47 of the Charter"); to find an act by title words, use eurlex_search_documents with keyword.',
+        'Pass a CELEX (32016R0679), an ELI URI (http://data.europa.eu/eli/reg/2016/679), an ECLI (ECLI:EU:C:2014:317), an OJ citation with its act type and year ("Regulation (EU) 2016/679", "Directive 95/46/EC", "Recommendation 2003/361/EC"), an OJ reference with its issue, date, and first page ("OJ L 119, 4.5.2016, p. 1"), a Commission document number ("COM(2021) 206 final"), a procedure reference ("2021/0106(COD)"), or one treaty article ("Article 102 TFEU", "Article 47 of the Charter"); to find an act by title words, use eurlex_search_documents with keyword.',
     },
     {
       reason: 'sparql_error',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'CELLAR rejected the lookup query this call sent. The same call fails the same way again.',
+      when: 'CELLAR rejected the lookup query.',
       recovery:
         'Pass the identifier in another of its forms (its bare CELEX in place of an ELI, ECLI, or OJ citation), or set identifier_type to the form it is.',
       thrownBy: 'service',
@@ -674,15 +706,24 @@ export const eurlex_lookup_celex = tool('eurlex_lookup_celex', {
     {
       reason: 'sparql_timeout',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: "The lookup ran past its time budget (retryable: CELLAR's response time varies, so a later lookup can finish), or CELLAR refused a lookup query as too costly to run (not retryable: the same query is refused again). Neither is retried within the call, apart from one re-send, inside the same budget, of a lookup CELLAR leaves unanswered for 20 s.",
+      when: 'Lookup exceeded time budget (retryable) or CELLAR cost limit (not retryable).',
       recovery:
         "When the error is retryable, look the identifier up again shortly: whether the lookup finishes inside its time budget turns on CELLAR's response time, not on the identifier.",
       thrownBy: 'service',
     },
     {
+      reason: 'sparql_unavailable',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'CELLAR outage, network failure, non-JSON body, or HTTP 202 throttle.',
+      recovery:
+        'Retry shortly if CELLAR had a temporary outage; if throttled (HTTP 202), wait about a minute before calling again.',
+      retryable: true,
+      thrownBy: 'service',
+    },
+    {
       reason: 'request_too_large',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A lookup query built from the identifier is over the 8,192 bytes CELLAR accepts in one request, which only an identifier thousands of characters long reaches. It is refused before it is sent.',
+      when: "Lookup query exceeds CELLAR's 8,192 bytes limit (overlong identifier).",
       recovery:
         "Pass the identifier as its citation writes it: no CELEX, ECLI, or ELI is long enough to reach CELLAR's 8,192-byte request limit, so a value this long names no work.",
       thrownBy: 'service',
@@ -705,8 +746,9 @@ export const eurlex_lookup_celex = tool('eurlex_lookup_celex', {
     let identifier = normalizeIdentifier(citation, input.identifier_type);
     let effectiveType: LookupType;
     let treatyArticle: TreatyArticle | undefined;
-    // Decision filings checked together, with title evidence on collisions (#244, #245).
+    // Alternative filings checked together, with title evidence on Decision collisions (#244, #245, #279).
     let alternativeCelex: readonly string[] = [];
+    let confirmDecisionFallback = false;
     let unconfirmedDecision: string | undefined;
     // The type-B one among them, served with a notice (#232).
     let typeBCelex: string | undefined;
@@ -756,6 +798,7 @@ export const eurlex_lookup_celex = tool('eurlex_lookup_celex', {
         effectiveType = 'celex';
         identifier = citedCelex.celex;
         alternativeCelex = citedCelex.alternatives ?? [];
+        confirmDecisionFallback = citedCelex.confirmDecisionFallback ?? false;
         typeBCelex = citedCelex.typeB;
         citationSwap = citedCelex.swap;
       } else if (ojReference) {
@@ -826,7 +869,7 @@ export const eurlex_lookup_celex = tool('eurlex_lookup_celex', {
         let held = candidates.find((c) => byCelex.has(c));
         if (
           held &&
-          !typeBCelex &&
+          confirmDecisionFallback &&
           held !== identifier &&
           !numberFirstTitle(held, titleFor(held), true)
         ) {

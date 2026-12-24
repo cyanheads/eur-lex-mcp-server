@@ -602,186 +602,157 @@ export const eurlex_get_cases = tool('eurlex_get_cases', {
         z
           .object({
             work_uri: z.string().describe('CELLAR work URI.'),
-            celex_number: z.string().describe('CELEX identifier for the case (e.g. 62024CJ0629).'),
+            celex_number: z.string().describe('Case CELEX (e.g. 62024CJ0629).'),
             ecli: z
               .string()
               .optional()
-              .describe(
-                'European Case Law Identifier, the citation form of the record (e.g. "ECLI:EU:C:2014:317"); eurlex_lookup_celex resolves one back to its CELEX. Absent for judicial notices and the few records that carry none.',
-              ),
+              .describe('Case ECLI (e.g. "ECLI:EU:C:2014:317"); absent if unrecorded.'),
             resource_type: z
               .string()
               .optional()
-              .describe(
-                'Human-readable case type label (e.g. "Judgment", "Order", "AG Opinion"). Cases with several resource-types (e.g. corrigenda) list all, comma-separated. Absent for some older cases.',
-              ),
+              .describe('Case type label(s), comma-separated; absent if unrecorded.'),
             date: z
               .string()
               .optional()
               .describe(
-                `Judgment/opinion date in ISO 8601 format. Absent when CELLAR records no real document date — none, or the ${UNDATED_PLACEHOLDER} it records for an undated work; such cases sort last.`,
+                `Judgment/opinion date (YYYY-MM-DD); absent if unrecorded or ${UNDATED_PLACEHOLDER} (sorts last).`,
               ),
             title: z
               .string()
               .optional()
               .describe(
-                'Raw English expression title as stored in CELLAR, a "#"-delimited string (court, formation and date; parties; referral; subject matter; case reference). Present only when the parsed fields do not capture all of it: a segment the parser could not place, a judgment or order published by extracts ("(Extracts)"), a leading date that differs from date, or a title with no "#". Absent when the parse is complete, and for records with no English title.',
+                'Raw "#"-delimited English title; present only when unparsed or partially parsed, absent otherwise.',
               ),
             formation: z
               .string()
               .optional()
               .describe(
-                'Formation that decided, from the title\'s leading segment, verbatim (e.g. "Grand Chamber", "Full Court", "Fourth Chamber, Extended Composition"), or "President", "Vice-President", or "President of the Second Chamber" for an order issued by that office. Absent when the title names none, as older "Judgment of the Court of …" titles do.',
+                'Deciding formation or office from title (e.g. "Grand Chamber", "President"); absent if unnamed.',
               ),
             advocate_general: z
               .string()
               .optional()
-              .describe(
-                'Advocate General who delivered the opinion or view, as its title names them (e.g. "Jääskinen"). Absent on judgments and orders, and when the title names no one.',
-              ),
+              .describe('Advocate General from title; absent on judgments/orders or if unnamed.'),
             display_title: z
               .string()
               .optional()
               .describe(
-                'Clean human-readable title for display — the parties for a contested case (e.g. "Google Spain SL v AEPD"), or the court/AG descriptor when a case has no named parties. Parsed from the English title; absent when the record has none or its title carries no "#" segments.',
+                'Parsed display title (parties, or court/AG descriptor); absent if unparseable or missing.',
               ),
             parties: z
               .string()
               .optional()
-              .describe(
-                'Parties to the case, parsed from the title (e.g. "WhatsApp Ireland Ltd v European Data Protection Board."). Absent when the title carries no parties segment (e.g. AG opinions).',
-              ),
+              .describe('Case parties parsed from title; absent if none.'),
             referring_court: z
               .string()
               .optional()
               .describe(
-                'National court that referred a preliminary ruling, from the title\'s referral segment (e.g. "Audiencia Nacional", or "Tariefcommissie - Netherlands" in older titles). Absent on direct actions and appeals.',
+                'Referring national court parsed from title; absent on direct actions and appeals.',
               ),
             subject_matter: z
               .string()
               .optional()
               .describe(
-                "Subject-matter keyword summary parsed from the title — the legal topics and provisions at issue. Free text, unlike subjects, CELLAR's subject classification. Absent when the title carries no subject-matter segment.",
+                'Free-text subject-matter summary from title (distinct from subjects); absent if none.',
               ),
             case_reference: z
               .string()
               .optional()
               .describe(
-                'Case reference parsed from the title (e.g. "Case C-97/23 P."). Absent when the title carries no case-reference segment.',
+                'Case reference parsed from title (e.g. "Case C-97/23 P."); absent if none.',
               ),
             countries: z
-              .array(z.string().describe('ISO 3166-1 alpha-3 country code, e.g. "BGR".'))
+              .array(z.string())
               .optional()
               .describe(
-                "Countries CELLAR records the case as originating in, as ISO 3166-1 alpha-3 codes, sorted: the referring court's state on a preliminary reference, the defendant state on an action for failure to fulfil obligations, the applicant's state on a direct action. Member states, the values member_state takes, bar a few older direct actions by non-EU applicants. Absent when CELLAR records none, as on Civil Service Tribunal staff cases.",
+                'Originating ISO 3166-1 alpha-3 country codes, sorted; absent if unrecorded.',
               ),
             procedure_types: z
-              .array(
-                z
-                  .string()
-                  .describe('English procedure label, e.g. "Action for annulment - successful".'),
-              )
+              .array(z.string())
               .optional()
               .describe(
-                'Procedure types CELLAR classifies the case under, as English labels with the outcome where recorded ("Reference for a preliminary ruling", "Appeal - unfounded"), sorted; what procedure_type and outcome match. An appeal also lists the action appealed. Absent when CELLAR records none.',
+                'Court procedure type labels with outcome where recorded, sorted (appeals include appealed action); absent if unrecorded.',
               ),
             subjects: z
-              .array(
-                z.string().describe('English subject label, e.g. "Protection of personal data".'),
-              )
+              .array(z.string())
               .optional()
-              .describe(
-                "Subjects of CELLAR's case-law subject classification, as English labels, sorted; what subject matches. A controlled vocabulary, unlike the title's subject_matter keywords. Absent when CELLAR records none.",
-              ),
+              .describe('Controlled case-law subject labels, sorted; absent if unrecorded.'),
             procedure_languages: z
-              .array(z.string().describe('Two-letter EUR-Lex language code, e.g. "BG".'))
+              .array(z.string())
               .optional()
-              .describe(
-                'Languages of the case, as the two-letter codes eurlex_get_document takes as language, sorted. Absent when CELLAR records none, as on about half of the Court of Justice AG opinions and records dated before 1990.',
-              ),
+              .describe('Case language two-letter codes, sorted; absent if unrecorded.'),
             appeals: z
-              .array(z.string().describe('Case number of an appeal, e.g. "C-413/14 P".'))
+              .array(z.string())
               .optional()
               .describe(
-                'Case numbers of the appeals CELLAR records against this record, sorted, as its case URIs name them ("C-413/14 P", "C-542/22 P(R)" in interim proceedings); each is a case_number this tool takes. Whether an appeal succeeded is in declared_void_by and confirmed_by. Absent when CELLAR records none.',
+                'Appeal case numbers against this record, sorted (outcomes in declared_void_by/confirmed_by); absent if none.',
               ),
             declared_void_by: z
-              .array(z.string().describe('CELEX number of a ruling, e.g. "62014CJ0413".'))
+              .array(z.string())
               .optional()
               .describe(
-                'CELEX numbers of the rulings CELLAR records as declaring this record void, sorted: it was set aside or annulled, in whole or in part, and no longer stands as given. A ruling with no CELEX is listed by its work URI. Absent when CELLAR records none.',
+                'CELEX (or work URI) of rulings setting aside or annulling this record, sorted; absent if none.',
               ),
             confirmed_by: z
-              .array(z.string().describe('CELEX number of a ruling, e.g. "62022CJ0240".'))
+              .array(z.string())
               .optional()
               .describe(
-                'CELEX numbers of the rulings CELLAR records as confirming this record, sorted: each dismissed an appeal or action against it, as unfounded or inadmissible. Relayed as recorded, so a record can carry both confirmed_by and declared_void_by. A ruling with no CELEX is listed by its work URI. Absent when CELLAR records none.',
+                'CELEX (or work URI) of rulings dismissing an appeal/action against this record, sorted (can coexist with declared_void_by); absent if none.',
               ),
           })
-          .describe('A single CJEU or General Court case law record.'),
+          .describe('CJEU/General Court case record.'),
       )
-      .describe(
-        'Matching case law records ordered by date descending, then by CELEX number ascending among records sharing a date, so pages are stable across calls.',
-      ),
-    total: z.number().describe('Number of cases returned in this page (not a corpus-wide count).'),
-    offset: z.number().describe('Pagination offset used for this response.'),
+      .describe('Matching cases, newest date first then CELEX ascending.'),
+    total: z.number().describe('Cases returned in this page.'),
+    offset: z.number().describe('Applied pagination offset.'),
     has_more: z
       .boolean()
       .describe(
-        'True only when CELLAR returned an additional valid row beyond this page and next_offset continues it. False on a page that ends at row 10,000, the last one CELLAR sorts, and on a case_number page answered by the English-title fallback for joined cases, which no later page continues; the notice of either says whether more may match.',
+        'True if another row follows. False at the 10,000-row sort cap or on an English-title fallback page for joined cases.',
       ),
-    next_offset: z
-      .number()
-      .optional()
-      .describe('Offset for the next page. Present only when has_more is true.'),
+    next_offset: z.number().optional().describe('Next page offset; present when has_more is true.'),
     query_echo: z
       .object({
-        case_number: z.string().optional().describe('Case number filter applied.'),
+        case_number: z.string().optional().describe('Applied case_number filter.'),
         celex_fragment: z
           .string()
           .optional()
           .describe(
-            'CELEX pattern matched for case_number: year, court letter, and zero-padded case number, with * standing for any document letter that court files under a case number (e.g. "2023C*0097" reaches 62023CJ0097, 62023CO0097, and 62023CC0097). Absent when case_number was matched as a raw CELEX substring.',
+            'Parsed CELEX pattern (e.g. "2023C*0097"); absent on raw CELEX substring match.',
           ),
-        keyword: z.string().optional().describe('Keyword filter applied.'),
-        court: z.string().optional().describe('Court filter applied.'),
-        case_type: z.string().optional().describe('Case type filter applied.'),
-        member_state: z
-          .string()
-          .optional()
-          .describe('Member-state filter applied, as its ISO 3166-1 alpha-3 code.'),
-        procedure_type: z.string().optional().describe('Procedure type filter applied.'),
-        outcome: z.string().optional().describe('Outcome filter applied.'),
-        subject: z.string().optional().describe('Subject phrase applied.'),
+        keyword: z.string().optional().describe('Applied keyword filter.'),
+        court: z.string().optional().describe('Applied court filter.'),
+        case_type: z.string().optional().describe('Applied case_type filter.'),
+        member_state: z.string().optional().describe('Applied alpha-3 member_state filter.'),
+        procedure_type: z.string().optional().describe('Applied procedure_type filter.'),
+        outcome: z.string().optional().describe('Applied outcome filter.'),
+        subject: z.string().optional().describe('Applied subject phrase.'),
         subject_labels: z
-          .array(z.string().describe('English subject label.'))
+          .array(z.string())
           .optional()
           .describe(
-            'English labels of the subjects the subject phrase matched, sorted: the subjects the search was narrowed to. Empty when the phrase matched none, and then no case was searched. Absent when no subject was given.',
+            'Matched controlled subject labels, sorted (empty if none matched; absent if subject omitted).',
           ),
         include_derivative: z
           .boolean()
           .describe(
-            'Effective include_derivative value after the false default is applied — whether derivative sector-6 records (notices, abstracts, summaries, corrigenda) were admitted alongside primary cases. Also true on a case_number page that returns derivative records because CELLAR files no primary record under the number. Always present, since the default shapes which records can appear.',
+            'Effective include_derivative flag (also true when case_number falls back to derivative records).',
           ),
-        date_from: z.string().optional().describe('Start date filter applied.'),
-        date_to: z.string().optional().describe('End date filter applied.'),
+        date_from: z.string().optional().describe('Applied date_from filter.'),
+        date_to: z.string().optional().describe('Applied date_to filter.'),
       })
-      .describe('Echo of filters applied to this search. Useful for diagnosing empty results.'),
+      .describe('Echo of effective search filters.'),
   }),
 
   enrichment: {
-    truncated: z
-      .boolean()
-      .optional()
-      .describe('True when an additional CELLAR row proves more cases exist beyond this page.'),
-    shown: z.number().optional().describe('Number of cases returned in this page.'),
-    cap: z.number().optional().describe('The limit that was applied to this page.'),
+    truncated: z.boolean().optional().describe('True when more cases exist beyond this page.'),
+    shown: z.number().optional().describe('Cases returned in this page.'),
+    cap: z.number().optional().describe('Applied limit.'),
     notice: z
       .string()
       .optional()
       .describe(
-        'Guidance for the next call: on an empty first page, the filters that matched nothing and how to broaden them, and for a case number searched alone whether a derivative record is filed under it; on a case_number page of derivative records, that CELLAR holds no judgment, order, or AG opinion under the number; when subject matched no subject label, that no case was searched; on a page with more rows, the offset to continue from; on a page ending at row 10,000, that no later page can be read and the closed date_from/date_to window that continues past it; on an English-title fallback page for joined cases with more matches than limit, that the list was cut there and whether a higher limit reaches the rest.',
+        'Optional runtime note on empty results, pagination, derivative/title fallbacks, or unmatched subjects; absent otherwise.',
       ),
     limit_clamp: limitClampEnrichment,
   },
@@ -797,49 +768,49 @@ export const eurlex_get_cases = tool('eurlex_get_cases', {
     {
       reason: 'offset_past_window',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'offset is 10,000 or more, past the last row CELLAR sorts for one search.',
+      when: 'offset >= 10,000 (CELLAR sort ceiling).',
       recovery:
         'Narrow the search below 10,000 matches — search a date_from/date_to window ending at the date of the last case reached (results run newest first), or use a more specific keyword — then page from offset 0.',
     },
     {
       reason: 'invalid_date_range',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'date_from or date_to is not a real calendar date, or date_from falls after date_to.',
+      when: 'Invalid calendar date or date_from > date_to.',
       recovery:
         'Supply each date as a real calendar day in YYYY-MM-DD form, with date_from on or before date_to.',
     },
     {
       reason: 'invalid_case_number',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'case_number is not a recognizable case number and holds characters no CELEX contains, names more than one case (e.g. "C-131/12 and C-132/12"), or is a prefix-less number dated outside 1953–1988.',
+      when: 'Unrecognized case_number, multiple cases, or prefix-less number outside 1953–1988.',
       recovery:
         'Pass one case number per call, written as C-{number}/{year}, T-{number}/{year}, or F-{number}/{year} (e.g. C-131/12); a leading "Case", a trailing procedural suffix, and a pre-1989 Court of Justice number such as 26/62 are also accepted.',
     },
     {
       reason: 'invalid_keyword',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'keyword holds no letters or digits, so no case title and no CELEX can match it.',
+      when: 'keyword has no letters or digits.',
       recovery:
         'Pass a party name or title phrase (e.g. "Google Spain") or a CELEX number (e.g. 62013CJ0131), or omit keyword.',
     },
     {
       reason: 'invalid_subject',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'subject holds no letters or digits, so no subject label can match it.',
+      when: 'subject has no letters or digits.',
       recovery:
         'Pass a subject phrase such as "data protection", "trade mark", or "state aid", or omit subject.',
     },
     {
       reason: 'invalid_search_phrase',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'CELLAR rejected the keyword phrase as too long or found no searchable words in it.',
+      when: 'CELLAR rejected keyword phrase as too long or unsearchable.',
       recovery: 'Shorten keyword or use searchable words.',
       thrownBy: 'service',
     },
     {
       reason: 'sparql_error',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'CELLAR rejected the search it was sent: a filter combination its query planner cannot compile. The same call fails the same way again.',
+      when: 'CELLAR rejected the search query.',
       recovery:
         'Drop one of the combined filters (keyword, case_number, case_type, court, member_state, procedure_type, outcome, subject), then search again.',
       thrownBy: 'service',
@@ -847,15 +818,24 @@ export const eurlex_get_cases = tool('eurlex_get_cases', {
     {
       reason: 'sparql_timeout',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: "The search ran past its time budget (retryable: CELLAR's response time varies, so a later search can finish), or CELLAR refused it as too costly to run (not retryable: the same search is refused again). Neither is retried within the call, apart from one re-send, inside the same budget, of a lookup CELLAR leaves unanswered for 20 s.",
+      when: 'Search exceeded time budget (retryable) or CELLAR cost limit (not retryable).',
       recovery:
         'Narrow the search with a closer date_from/date_to range or a more specific keyword, then search again. A partial CELEX keyword that opens with type letters needs more of its number (C0131, not C0): its lookups take as long whatever else the search sets.',
       thrownBy: 'service',
     },
     {
+      reason: 'sparql_unavailable',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'CELLAR outage, network failure, non-JSON body, or HTTP 202 throttle.',
+      recovery:
+        'Retry shortly if CELLAR had a temporary outage; if throttled (HTTP 202), wait about a minute before calling again.',
+      retryable: true,
+      thrownBy: 'service',
+    },
+    {
       reason: 'request_too_large',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A search query is over the 8,192 bytes CELLAR accepts in one request, so it is refused before it is sent. It carries keyword and case_number beside the other filters, so how long a keyword fits depends on what else the search sets. A partial CELEX keyword that opens with type letters (C0) is completed into one term per sector, year, and type code that holds it, so a short one can reach too many to fit.',
+      when: "Search query exceeds CELLAR's 8,192 bytes limit (e.g. overlong filters or short type-letter CELEX fragment).",
       recovery:
         'Shorten keyword or case_number to the party name, title words, or case number itself, or drop a filter the search can do without. Give a partial CELEX keyword that opens with type letters more of its number (C0131, not C0), or pass the whole CELEX. CELLAR refuses a request over 8,192 bytes.',
       thrownBy: 'service',

@@ -259,3 +259,131 @@ describe('works no ruling struck down (#256)', () => {
     );
   });
 });
+
+describe('annulling rulings set aside on appeal (#265)', () => {
+  const APPELLATE_ONE =
+    'Read that ruling and the appellate ruling before relying on the act, whatever in_force says: their text settles what is void, whether the set-aside leaves the act standing, and whether any effects are limited in time.';
+  const APPELLATE_ONE_RULING_MANY_APPELLATE =
+    'Read that ruling and the appellate rulings before relying on the act, whatever in_force says: their text settles what is void, whether the set-aside leaves the act standing, and whether any effects are limited in time.';
+  const APPELLATE_MANY_RULINGS_ONE_APPELLATE =
+    'Read those rulings and the appellate ruling before relying on the act, whatever in_force says: their text settles what is void, whether the set-aside leaves the act standing, and whether any effects are limited in time.';
+  const APPELLATE_MANY_BOTH =
+    'Read those rulings and the appellate rulings before relying on the act, whatever in_force says: their text settles what is void, whether the set-aside leaves the act standing, and whether any effects are limited in time.';
+
+  it('32016D1699: reports declared_void_by_set_aside on both surfaces and names the appellate ruling in notice', async () => {
+    const { structured, text, raw } = await metadataOf('32016D1699');
+
+    const expectedNotice = `CELLAR records 32016D1699 as annulled by 62016TJ0131 (no provision recorded; set aside on appeal by 62019CJ0337). ${APPELLATE_ONE}`;
+    expect(structured).toMatchObject({
+      in_force: true,
+      declared_void_by: ['62016TJ0131'],
+      declared_void_by_set_aside: [{ ruling: '62016TJ0131', set_aside_by: ['62019CJ0337'] }],
+      notice: expectedNotice,
+    });
+    expect(raw).toContain('**Declared void (annulled) by:** 62016TJ0131');
+    expect(raw).toContain(
+      '**Annulling rulings set aside on appeal:** 62016TJ0131 (set aside by 62019CJ0337)',
+    );
+    expect(text).toContain(expectedNotice);
+
+    const lines = text.split('\n').filter(Boolean);
+    const at = (label: string) => lines.findIndex((line) => line.includes(label));
+    expect(at('Declared void (annulled) by:')).toBeLessThan(
+      at('Annulling rulings set aside on appeal:'),
+    );
+    expect(at('Annulling rulings set aside on appeal:')).toBeLessThan(at('Date:'));
+
+    expect(queryRoles(sent)).toEqual(
+      roles(
+        'resolution',
+        'consolidation',
+        'core',
+        'citation',
+        'agents',
+        'legal_basis',
+        'eurovoc',
+        'procedures',
+        'date_amendments',
+        'corrigenda',
+      ),
+    );
+  });
+
+  it('32000D0797: preserves provisions alongside multiple sorted set-aside CELEX records', async () => {
+    const { structured, raw, text } = await metadataOf('32000D0797');
+
+    const expectedNotice = `CELLAR records 32000D0797 as annulled by 62000TJ0308 (provisions A02, A03; set aside on appeal by 62004CA0408 and 62004CJ0408). ${APPELLATE_ONE_RULING_MANY_APPELLATE}`;
+    expect(structured).toMatchObject({
+      in_force: true,
+      declared_void_by: ['62000TJ0308'],
+      declared_void_by_set_aside: [
+        { ruling: '62000TJ0308', set_aside_by: ['62004CA0408', '62004CJ0408'] },
+      ],
+      notice: expectedNotice,
+    });
+    expect(raw).toContain(
+      '**Annulling rulings set aside on appeal:** 62000TJ0308 (set aside by 62004CA0408, 62004CJ0408)',
+    );
+    expect(text).toContain(expectedNotice);
+  });
+
+  it('32011D0282: reports two set-aside rulings with provisions sharing one appellate ruling', async () => {
+    const { structured, raw } = await metadataOf('32011D0282');
+
+    expect(structured).toMatchObject({
+      declared_void_by: ['62010TJ0219', '62011TJ0399'],
+      declared_void_by_set_aside: [
+        { ruling: '62010TJ0219', set_aside_by: ['62015CJ0020'] },
+        { ruling: '62011TJ0399', set_aside_by: ['62015CJ0020'] },
+      ],
+      notice: `CELLAR records 32011D0282 as annulled by 62010TJ0219 (provisions A01P1, A04; set aside on appeal by 62015CJ0020) and 62011TJ0399 (provisions A01P1, A04; set aside on appeal by 62015CJ0020). ${APPELLATE_MANY_RULINGS_ONE_APPELLATE}`,
+    });
+    expect(raw).toContain(
+      '**Annulling rulings set aside on appeal:** 62010TJ0219 (set aside by 62015CJ0020); 62011TJ0399 (set aside by 62015CJ0020)',
+    );
+  });
+
+  it('32013R0501 and 32014D0200: mixed acts keep all annulling rulings in declared_void_by and only set-aside ones in declared_void_by_set_aside', async () => {
+    const reg = await metadataOf('32013R0501');
+    expect(reg.structured).toMatchObject({
+      declared_void_by: ['62013TJ0412', '62013TJ0413'],
+      declared_void_by_set_aside: [{ ruling: '62013TJ0412', set_aside_by: ['62015CJ0247'] }],
+      notice: `CELLAR records 32013R0501 as annulled by 62013TJ0412 (no provision recorded; set aside on appeal by 62015CJ0247) and 62013TJ0413 (no provision recorded). ${APPELLATE_MANY_RULINGS_ONE_APPELLATE}`,
+    });
+
+    const dec = await metadataOf('32014D0200');
+    expect(dec.structured).toMatchObject({
+      declared_void_by: ['62013TJ0515', '62020CJ0649'],
+      declared_void_by_set_aside: [
+        { ruling: '62013TJ0515', set_aside_by: ['62016CJ0128', '62020CJ0649'] },
+      ],
+      notice: `CELLAR records 32014D0200 as annulled by 62013TJ0515 (no provision recorded; set aside on appeal by 62016CJ0128 and 62020CJ0649) and 62020CJ0649 (no provision recorded). ${APPELLATE_MANY_BOTH}`,
+    });
+  });
+
+  it('consolidated text inherits its base act’s declared_void_by_set_aside on both surfaces', async () => {
+    const { structured, raw, text } = await metadataOf('02016D1699-20190214');
+
+    const expectedNotice = `CELLAR records 32016D1699 as annulled by 62016TJ0131 (no provision recorded; set aside on appeal by 62019CJ0337). ${APPELLATE_ONE}`;
+    expect(structured).toMatchObject({
+      celex_number: '02016D1699-20190214',
+      base_act_celex: '32016D1699',
+      declared_void_by: ['62016TJ0131'],
+      declared_void_by_set_aside: [{ ruling: '62016TJ0131', set_aside_by: ['62019CJ0337'] }],
+      notice: expectedNotice,
+    });
+    expect(raw).toContain(
+      '**Annulling rulings set aside on appeal:** 62016TJ0131 (set aside by 62019CJ0337)',
+    );
+    expect(text).toContain(expectedNotice);
+  });
+
+  it.each(['32004L0113', '32013R1194', '52015XC1204(01)', '32016R0679', '62012CJ0131'])(
+    '%s omits declared_void_by_set_aside and its text line when no annulling ruling is set aside',
+    async (celex) => {
+      const { structured, text } = await metadataOf(celex);
+      expect(structured).not.toHaveProperty('declared_void_by_set_aside');
+      expect(text).not.toContain('Annulling rulings set aside on appeal');
+    },
+  );
+});

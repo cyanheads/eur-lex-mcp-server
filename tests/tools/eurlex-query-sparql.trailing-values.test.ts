@@ -192,8 +192,8 @@ describe('eurlex_query_sparql trailing VALUES block (#239)', () => {
       thrownBy: 'service',
     });
     const enrichment = eurlex_query_sparql.enrichment as Record<string, { description?: string }>;
-    expect(enrichment.notice?.description).toMatch(/LIMIT precedes a VALUES block/);
-    expect(enrichment.notice?.description).toMatch(/one notice carries each/);
+    expect(enrichment.notice?.description).toMatch(/trailing-VALUES/);
+    expect(enrichment.notice?.description).toContain('absent otherwise');
     const guidance = eurlex_query_sparql.input.shape.sparql_query.description ?? '';
     expect(guidance).toContain('trailing_values_without_limit');
     expect(guidance).toMatch(/VALUES block inside the WHERE group/);

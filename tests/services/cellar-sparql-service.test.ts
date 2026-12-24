@@ -15,15 +15,29 @@ import {
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ServerConfig } from '@/config/server-config.js';
+import { eurlex_document_resource } from '@/mcp-server/resources/definitions/eurlex-document.resource.js';
+import { eurlex_document_relations_resource } from '@/mcp-server/resources/definitions/eurlex-document-relations.resource.js';
+import { eurlex_browse_subjects } from '@/mcp-server/tools/definitions/eurlex-browse-subjects.tool.js';
 import { eurlex_get_cases } from '@/mcp-server/tools/definitions/eurlex-get-cases.tool.js';
+import { eurlex_get_document } from '@/mcp-server/tools/definitions/eurlex-get-document.tool.js';
+import { eurlex_get_relations } from '@/mcp-server/tools/definitions/eurlex-get-relations.tool.js';
 import { eurlex_lookup_celex } from '@/mcp-server/tools/definitions/eurlex-lookup-celex.tool.js';
 import { eurlex_query_sparql } from '@/mcp-server/tools/definitions/eurlex-query-sparql.tool.js';
 import { eurlex_search_documents } from '@/mcp-server/tools/definitions/eurlex-search-documents.tool.js';
+import { withTimeoutAlternative } from '@/mcp-server/tools/timeout-alternative.js';
 import {
   CellarSparqlService,
   enforceLimitInQuery,
   initCellarSparqlService,
 } from '@/services/cellar-sparql/cellar-sparql-service.js';
+import { startNarrowerCount } from '@/services/cellar-sparql/eurovoc-hierarchy.js';
+import { findHeldCelex } from '@/services/cellar-sparql/held-celex.js';
+import { fetchLegislativeProceduresBatch } from '@/services/cellar-sparql/legislative-procedures.js';
+import {
+  countUnannotatedInterpretingRulings,
+  findConsolidationBaseCelex,
+  isDegradableCellarError,
+} from '@/services/cellar-sparql/relation-traversal.js';
 
 const TEST_SERVER_CONFIG = {
   cellarSparqlEndpoint: 'http://cellar.test/sparql',
@@ -1322,7 +1336,7 @@ describe('CellarSparqlService non-200 bodies (#145)', () => {
     expect(fetchMock).toHaveBeenCalledTimes(4);
     expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
     expect(error.message).toContain(`CELLAR SPARQL HTTP ${status}`);
-    expect(error.data?.reason).toBeUndefined();
+    expect(error.data?.reason).toBe('sparql_unavailable');
   });
 
   /*
@@ -1341,8 +1355,8 @@ describe('CellarSparqlService non-200 bodies (#145)', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
     expect(error.message).toBe('CELLAR SPARQL HTTP 403');
-    // No reason, no retryAttempts, and no retryable flag: a later call may be answered.
-    expect(error.data).toEqual({ status: 403 });
+    // No retryAttempts and no explicit retryable flag: contract supplies recovery/retryable.
+    expect(error.data).toEqual({ reason: 'sparql_unavailable', status: 403 });
   });
 
   it('ends the retry ladder at a 403 that answers a retried outage', async () => {
@@ -1357,7 +1371,7 @@ describe('CellarSparqlService non-200 bodies (#145)', () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(error.message).toBe('CELLAR SPARQL HTTP 403');
-    expect(error.data).toEqual({ status: 403 });
+    expect(error.data).toEqual({ reason: 'sparql_unavailable', status: 403 });
   });
 
   it('fails an HTTP 501 on the first attempt as non-retryable ServiceUnavailable', async () => {
@@ -1368,7 +1382,7 @@ describe('CellarSparqlService non-200 bodies (#145)', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
     expect(error.message).toBe('CELLAR SPARQL HTTP 501');
-    expect(error.data).toEqual({ status: 501, retryable: false });
+    expect(error.data).toEqual({ reason: 'sparql_unavailable', status: 501, retryable: false });
   });
 
   it('reports a request that fails before any response as an outage, after the retry ladder', async () => {
@@ -2439,5 +2453,312 @@ describe('CellarSparqlService request size limit (#206, #214)', () => {
     expect(error.message).toContain('8,193 bytes');
     expect(error.message).toContain('8,192 bytes');
     expect(error.message).not.toContain('form-encoded');
+  });
+});
+
+// --- #278: SPARQL outages carry sparql_unavailable + empty HTTP 202 throttle ---
+
+describe('CellarSparqlService outages and empty HTTP 202 throttling (#278)', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  function stubResponse(
+    status: number,
+    body: string,
+    headers?: Record<string, string>,
+  ): ReturnType<typeof vi.fn> {
+    const fetchMock = vi.fn(async (url: string) => {
+      if (new URL(url).hostname !== 'cellar.test') throw new Error(`unmocked fetch: ${url}`);
+      return new Response(body, headers ? { status, headers } : { status });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    return fetchMock;
+  }
+
+  async function rejectionOf(sparqlQueryTimeoutMs = 60_000): Promise<{
+    code?: number;
+    message: string;
+    data?: Record<string, unknown>;
+  }> {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const pending = makeService({ sparqlQueryTimeoutMs })
+      .query('SELECT ?work WHERE { ?s ?p ?o } LIMIT 1', createMockContext())
+      .then(
+        () => {
+          throw new Error('Expected the query to reject');
+        },
+        (error: unknown) =>
+          error as { code?: number; message: string; data?: Record<string, unknown> },
+      );
+    await vi.runAllTimersAsync();
+    return pending;
+  }
+
+  it('characterization: resolves a non-empty HTTP 202 carrying valid SPARQL results JSON on attempt 1', async () => {
+    const fetchMock = stubResponse(202, JSON.stringify(rowsPayload(2)));
+
+    const rows = await makeService().query(
+      'SELECT ?work WHERE { ?s ?p ?o } LIMIT 2',
+      createMockContext(),
+    );
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(rows).toHaveLength(2);
+  });
+
+  it.each([
+    ['bare empty 202', '', undefined],
+    ['empty 202 with x-amzn-waf-action header', '', { 'x-amzn-waf-action': 'challenge' }],
+    ['whitespace-only 202', '   \r\n\t  ', undefined],
+  ])(
+    'fails %s on attempt 1 with sparql_unavailable, status 202, retryable true, and wait-about-a-minute recovery',
+    async (_label, body, headers) => {
+      const fetchMock = stubResponse(202, body, headers);
+
+      const error = await rejectionOf();
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(error.data).toMatchObject({
+        reason: 'sparql_unavailable',
+        status: 202,
+        retryable: true,
+        recovery: { hint: expect.stringMatching(/minute/i) },
+      });
+      expect(error.data).not.toHaveProperty('retryAttempts');
+    },
+  );
+
+  it('ends the retry ladder immediately when an outage is followed by an empty HTTP 202', async () => {
+    const responses = [
+      new Response(GATEWAY_PAGE, { status: 502 }),
+      new Response('', { status: 202, headers: { 'x-amzn-waf-action': 'challenge' } }),
+    ];
+    const fetchMock = vi.fn(async () => responses.shift() ?? new Response('', { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const error = await rejectionOf();
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(error.data).toMatchObject({
+      reason: 'sparql_unavailable',
+      status: 202,
+      retryable: true,
+      recovery: { hint: expect.stringMatching(/minute/i) },
+    });
+  });
+
+  it('stays stateless after an empty HTTP 202 so a subsequent call hits CELLAR immediately', async () => {
+    const responses = [
+      new Response('', { status: 202 }),
+      new Response(JSON.stringify(rowsPayload(1)), { status: 200 }),
+    ];
+    const fetchMock = vi.fn(async () => responses.shift() ?? new Response('', { status: 500 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const service = makeService();
+
+    await expect(
+      service.query('SELECT ?work WHERE { ?s ?p ?o } LIMIT 1', createMockContext()),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: { reason: 'sparql_unavailable', status: 202 },
+    });
+    const rows = await service.query(
+      'SELECT ?work WHERE { ?s ?p ?o } LIMIT 1',
+      createMockContext(),
+    );
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(rows).toHaveLength(1);
+  });
+
+  it.each([
+    ['HTTP 502 gateway', 502, GATEWAY_PAGE, 4, { status: 502 }],
+    ['HTTP 503 empty', 503, '', 4, { status: 503 }],
+    ['HTTP 504 empty', 504, '', 4, { status: 504 }],
+    ['HTTP 429 rate limit', 429, 'Too Many Requests', 4, { status: 429 }],
+    [
+      'HTTP 500 transient',
+      500,
+      'Virtuoso 40001 Error SR172: Transaction deadlocked',
+      4,
+      { status: 500 },
+    ],
+    ['HTTP 403 forbidden', 403, '<html><title>403</title></html>', 1, { status: 403 }],
+    ['HTTP 501 not implemented', 501, 'Not Implemented', 1, { status: 501, retryable: false }],
+    ['HTTP 200 HTML page', 200, '<!DOCTYPE html><html><body>Rate limited</body></html>', 4, {}],
+    ['HTTP 200 non-JSON text', 200, 'not valid json', 4, {}],
+  ])(
+    'classifies %s as sparql_unavailable while preserving attempts and flags',
+    async (_label, status, body, attempts, expectedData) => {
+      const fetchMock = stubResponse(status, body);
+
+      const error = await rejectionOf();
+
+      expect(fetchMock).toHaveBeenCalledTimes(attempts);
+      expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(error.data).toMatchObject({ reason: 'sparql_unavailable', ...expectedData });
+      expect(error.data).not.toHaveProperty('recovery');
+    },
+  );
+
+  it('classifies a network failure before response as sparql_unavailable after 4 attempts', async () => {
+    const fetchMock = vi.fn(async () => {
+      throw new TypeError('fetch failed');
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const error = await rejectionOf();
+
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(error.data).toMatchObject({ reason: 'sparql_unavailable', retryAttempts: 4 });
+  });
+
+  it('declares sparql_unavailable on all 7 tools and both resources with ServiceUnavailable, retryable: true, thrownBy: service, and >=5-word recovery', () => {
+    const definitions = [
+      eurlex_browse_subjects,
+      eurlex_get_cases,
+      eurlex_get_document,
+      eurlex_get_relations,
+      eurlex_lookup_celex,
+      eurlex_query_sparql,
+      eurlex_search_documents,
+      eurlex_document_resource,
+      eurlex_document_relations_resource,
+    ];
+    for (const def of definitions) {
+      const entry = def.errors?.find((e) => e.reason === 'sparql_unavailable');
+      expect(entry, `${def.name} should declare sparql_unavailable`).toBeDefined();
+      expect(entry?.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(entry?.retryable).toBe(true);
+      expect(entry?.thrownBy).toBe('service');
+      expect((entry?.recovery ?? '').trim().split(/\s+/).length).toBeGreaterThanOrEqual(5);
+    }
+  });
+
+  it('wires sparql_unavailable through runToolContract for empty 202, 502 outage, and non-retryable 501', async () => {
+    initCellarSparqlService({} as unknown as AppConfig, {} as unknown as StorageService, {
+      ...TEST_SERVER_CONFIG,
+      sparqlQueryTimeoutMs: 60_000,
+    });
+
+    // Empty 202: attempt 1, custom wait-about-a-minute recovery preserved on both surfaces.
+    const fetch202 = stubResponse(202, '', { 'x-amzn-waf-action': 'challenge' });
+    const res202 = await runToolContract(eurlex_lookup_celex, { identifier: '32016R0679' });
+    expect(fetch202).toHaveBeenCalledTimes(1);
+    expect(res202.isError).toBe(true);
+    const err202 = (
+      res202.structuredContent as {
+        error: {
+          code: number;
+          data: { reason: string; status: number; retryable: boolean; recovery?: { hint: string } };
+        };
+      }
+    ).error;
+    expect(err202.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(err202.data).toMatchObject({
+      reason: 'sparql_unavailable',
+      status: 202,
+      retryable: true,
+      recovery: { hint: expect.stringMatching(/minute/i) },
+    });
+    expect((res202.content[0] as { text: string }).text).toContain('minute');
+
+    // HTTP 501: attempt 1, preserves retryable: false while filling contract recovery.
+    const fetch501 = stubResponse(501, 'Not Implemented');
+    const res501 = await runToolContract(eurlex_lookup_celex, { identifier: '32016R0679' });
+    expect(fetch501).toHaveBeenCalledTimes(1);
+    const err501 = (
+      res501.structuredContent as {
+        error: {
+          code: number;
+          data: { reason: string; status: number; retryable: boolean; recovery?: { hint: string } };
+        };
+      }
+    ).error;
+    expect(err501.data).toMatchObject({
+      reason: 'sparql_unavailable',
+      status: 501,
+      retryable: false,
+    });
+    expect(err501.data.recovery?.hint).toBe(
+      eurlex_lookup_celex.errors?.find((e) => e.reason === 'sparql_unavailable')?.recovery,
+    );
+
+    // HTTP 502: 4 attempts, fills contract recovery and retryable: true.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const fetch502 = stubResponse(502, GATEWAY_PAGE);
+    const pending502 = runToolContract(eurlex_lookup_celex, { identifier: '32016R0679' });
+    await vi.runAllTimersAsync();
+    const res502 = await pending502;
+    expect(fetch502).toHaveBeenCalledTimes(4);
+    const err502 = (
+      res502.structuredContent as {
+        error: {
+          code: number;
+          data: { reason: string; status: number; retryable: boolean; recovery?: { hint: string } };
+        };
+      }
+    ).error;
+    expect(err502.data).toMatchObject({
+      reason: 'sparql_unavailable',
+      status: 502,
+      retryable: true,
+      recovery: {
+        hint: eurlex_lookup_celex.errors?.find((e) => e.reason === 'sparql_unavailable')?.recovery,
+      },
+    });
+  });
+
+  it('keeps optional SPARQL reads degrading cleanly and leaves withTimeoutAlternative untouched on empty HTTP 202', async () => {
+    const fetchMock = stubResponse(202, '', { 'x-amzn-waf-action': 'challenge' });
+    const svc = makeService();
+    const ctx = createMockContext({ errors: eurlex_lookup_celex.errors });
+    const workUri =
+      'http://publications.europa.eu/resource/cellar/12345678-1234-1234-1234-123456789abc';
+
+    const empty202Err = await svc
+      .query('SELECT ?s WHERE { ?s ?p ?o } LIMIT 1', ctx)
+      .catch((e: unknown) => e);
+    expect(isDegradableCellarError(empty202Err, ctx.signal)).toBe(true);
+
+    // Optional reads all degrade cleanly on empty 202 (each hits CELLAR once, no retry):
+    await expect(findHeldCelex(svc, '32016R679', ctx)).resolves.toMatchObject({
+      kind: 'unchecked',
+    });
+    await expect(findConsolidationBaseCelex(svc, workUri, ctx)).resolves.toEqual({
+      kind: 'unread',
+    });
+    await expect(countUnannotatedInterpretingRulings(svc, workUri, ctx)).resolves.toBeUndefined();
+    await expect(fetchLegislativeProceduresBatch(svc, [workUri], ctx)).resolves.toEqual({
+      kind: 'unread',
+    });
+
+    const narrower = startNarrowerCount(svc, 'http://eurovoc.europa.eu/5595', createMockContext());
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(narrower.value).toBeUndefined();
+    narrower[Symbol.dispose]();
+
+    // withTimeoutAlternative must NOT rewrite empty-202 sparql_unavailable as a timeout hint:
+    const preserved = await withTimeoutAlternative(
+      ctx,
+      'Try narrowing the filter.',
+      svc.query('SELECT ?s WHERE { ?s ?p ?o } LIMIT 1', ctx),
+    ).then(
+      () => {
+        throw new Error('Expected empty HTTP 202 rejection');
+      },
+      (e: unknown) => e as { data?: { reason?: string; recovery?: { hint?: string } } },
+    );
+    expect(preserved.data?.reason).toBe('sparql_unavailable');
+    expect(preserved.data?.recovery?.hint).toMatch(/minute/i);
+    expect(preserved.data?.recovery?.hint).not.toContain('Try narrowing the filter.');
+    // 7 distinct single-attempt calls (0 retries on 202 across all 7!).
+    expect(fetchMock).toHaveBeenCalledTimes(7);
   });
 });

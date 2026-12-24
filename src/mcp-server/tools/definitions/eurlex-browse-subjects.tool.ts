@@ -94,67 +94,56 @@ export const eurlex_browse_subjects = tool('eurlex_browse_subjects', {
       .array(
         z
           .object({
-            concept_uri: z
+            concept_uri: z.string().describe('EuroVoc concept URI for eurovoc_concept filter.'),
+            pref_label: z.string().describe('Preferred label in the requested language.'),
+            concept_code: z
               .string()
-              .describe('Full URI for the EuroVoc concept, usable in the eurovoc_concept filter.'),
-            pref_label: z
-              .string()
-              .describe('Preferred label for the concept in the requested language.'),
-            concept_code: z.string().optional().describe('Numeric EuroVoc concept code.'),
+              .optional()
+              .describe('Numeric EuroVoc concept code; absent if none.'),
             broader_label: z
               .string()
               .optional()
-              .describe('Preferred label of the broader (parent) concept, if available.'),
+              .describe('Preferred label of a broader concept; absent if none.'),
             broader_uri: z
               .string()
               .optional()
-              .describe(
-                'URI of the broader concept broader_label names (a concept can have several). Absent for a concept with none.',
-              ),
+              .describe('URI of the concept broader_label names; absent if none.'),
             narrower_count: z
               .number()
               .int()
               .optional()
               .describe(
-                'Number of concepts directly below this one; 0 when it has none. eurlex_search_documents include_narrower matches these and every concept below them.',
+                'Direct narrower concept count (0 if none); absent if hierarchy lookup failed.',
               ),
             matched_label: z
               .string()
               .optional()
-              .describe(
-                'Alternative (non-preferred) EuroVoc label that matched the keyword, when one did — the closest match (exact, then word start, then substring), alphabetical among equals. Absent when the keyword matched the preferred label alone.',
-              ),
+              .describe('Best-matching alternative label; absent if only pref_label matched.'),
           })
-          .describe('A single EuroVoc concept with its URI, label, code, and hierarchy context.'),
+          .describe('EuroVoc concept.'),
       )
       .describe(
-        'Matching EuroVoc concepts, exact label matches first, then word-start matches, then other substring matches, each group ordered by preferred label.',
+        'Matching concepts ordered by match tier (exact, word-start, substring), then preferred label.',
       ),
-    total: z.number().describe('Number of concepts returned in this response.'),
-    offset: z.number().describe('Pagination offset used for this response.'),
+    total: z.number().describe('Concepts returned.'),
+    offset: z.number().describe('Applied pagination offset.'),
     has_more: z
       .boolean()
       .describe(
-        'True only when CELLAR returned an additional valid row beyond this page and next_offset continues it. False on a page that ends at row 10,000, the last one CELLAR sorts, and on a text-index fallback page, which no later page continues; the notice of either says whether more may match.',
+        'True if another row follows. False at the 10,000-row sort cap or on a text-index fallback page.',
       ),
-    next_offset: z
-      .number()
-      .optional()
-      .describe('Offset for the next page. Present only when has_more is true.'),
+    next_offset: z.number().optional().describe('Next page offset; present when has_more is true.'),
   }),
 
   enrichment: {
-    truncated: z
-      .boolean()
-      .optional()
-      .describe('True when an additional CELLAR row proves more concepts exist beyond this page.'),
-    shown: z.number().optional().describe('Number of concepts returned in this response.'),
-    cap: z.number().optional().describe('The limit that was applied to this response.'),
+    truncated: z.boolean().optional().describe('True when more concepts exist beyond this page.'),
+    shown: z.number().optional().describe('Concepts returned.'),
+    cap: z.number().optional().describe('Applied limit.'),
     notice: z
       .string()
       .optional()
       .describe(
-        'Guidance for the next call: on an empty first page, the keyword and language that matched nothing and how to broaden them; on a page with more rows, the offset to continue from; on a page ending at row 10,000, that no later page can be read and how to narrow the keyword; when the full substring scan times out and the text-index fallback answers instead, that only full-word/exact-phrase matches are returned, and when more of them match than limit, that the list was cut there; when CELLAR did not answer the hierarchy lookup, that broader_uri and narrower_count were left out.',
+        'Optional runtime note on empty results, pagination, fallback truncation, or omitted hierarchy fields; absent otherwise.',
       ),
     limit_clamp: limitClampEnrichment,
   },
@@ -170,13 +159,13 @@ export const eurlex_browse_subjects = tool('eurlex_browse_subjects', {
     {
       reason: 'offset_past_window',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'offset is 10,000 or more, past the last row CELLAR sorts for one search.',
+      when: 'offset >= 10,000 (CELLAR sort ceiling).',
       recovery: 'Use a more specific keyword so fewer concepts match, then page from offset 0.',
     },
     {
       reason: 'sparql_error',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'CELLAR rejected the thesaurus search this call sent. The same call fails the same way again.',
+      when: 'CELLAR rejected the thesaurus query.',
       recovery:
         'Search again with a plainer keyword (words only, no punctuation) or another language code.',
       thrownBy: 'service',
@@ -184,15 +173,24 @@ export const eurlex_browse_subjects = tool('eurlex_browse_subjects', {
     {
       reason: 'sparql_timeout',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: "The thesaurus search ran past its time budget (retryable: CELLAR's response time varies, so a later search can finish), or CELLAR refused it as too costly to run (not retryable: the same search is refused again). Neither is retried within the call.",
+      when: 'Query exceeded time budget (retryable) or CELLAR cost limit (not retryable).',
       recovery:
         'Retry the search (CELLAR latency varies), try a simpler word or phrase for keyword, or query EuroVoc directly with eurlex_query_sparql.',
       thrownBy: 'service',
     },
     {
+      reason: 'sparql_unavailable',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'CELLAR outage, network failure, non-JSON body, or HTTP 202 throttle.',
+      recovery:
+        'Retry shortly if CELLAR had a temporary outage; if throttled (HTTP 202), wait about a minute before calling again.',
+      retryable: true,
+      thrownBy: 'service',
+    },
+    {
       reason: 'request_too_large',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The thesaurus query, which repeats keyword about a dozen times, is over the 8,192 bytes CELLAR accepts in one request (measured in raw UTF-8): about 615 ASCII characters in keyword reach it, and fewer non-ASCII characters (2–4 bytes each). It is refused before it is sent.',
+      when: "Query exceeds CELLAR's 8,192 bytes UTF-8 limit (keyword repeats ~12x): about 615 ASCII characters in keyword reach it, and fewer non-ASCII characters (2–4 bytes each).",
       recovery:
         'Shorten keyword to the term itself: the thesaurus query repeats it about a dozen times, and CELLAR refuses a request over 8,192 bytes.',
       thrownBy: 'service',

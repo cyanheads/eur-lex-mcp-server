@@ -1374,7 +1374,147 @@ describe('eurlex_document_resource', () => {
     it('asks nothing about rulings on a case-law record', async () => {
       const result = await read('62012CJ0131');
       expect(result).not.toHaveProperty('declared_void_by');
+      expect(result).not.toHaveProperty('declared_void_by_set_aside');
       expect(sent().some((q) => q.includes('declares_void'))).toBe(false);
+    });
+
+    it.each<[string, string[], { ruling: string; set_aside_by: string[] }[]]>([
+      ['32016D1699', ['62016TJ0131'], [{ ruling: '62016TJ0131', set_aside_by: ['62019CJ0337'] }]],
+      [
+        '32000D0797',
+        ['62000TJ0308'],
+        [{ ruling: '62000TJ0308', set_aside_by: ['62004CA0408', '62004CJ0408'] }],
+      ],
+      [
+        '32011D0282',
+        ['62010TJ0219', '62011TJ0399'],
+        [
+          { ruling: '62010TJ0219', set_aside_by: ['62015CJ0020'] },
+          { ruling: '62011TJ0399', set_aside_by: ['62015CJ0020'] },
+        ],
+      ],
+      [
+        '32013R0501',
+        ['62013TJ0412', '62013TJ0413'],
+        [{ ruling: '62013TJ0412', set_aside_by: ['62015CJ0247'] }],
+      ],
+      [
+        '32014D0200',
+        ['62013TJ0515', '62020CJ0649'],
+        [{ ruling: '62013TJ0515', set_aside_by: ['62016CJ0128', '62020CJ0649'] }],
+      ],
+      [
+        '02016D1699-20190214',
+        ['62016TJ0131'],
+        [{ ruling: '62016TJ0131', set_aside_by: ['62019CJ0337'] }],
+      ],
+    ])(
+      '#265: %s reports declared_void_by_set_aside alongside declared_void_by with no extra query',
+      async (celex, declaredVoid, setAside) => {
+        const result = await read(celex);
+
+        expect(result.declared_void_by).toEqual(declaredVoid);
+        expect(result.declared_void_by_set_aside).toEqual(setAside);
+        const expectedRoles = celex.startsWith('0')
+          ? roles('resolution', 'consolidation', ...READ_ROLES, 'procedures')
+          : roles('resolution', ...READ_ROLES, 'procedures');
+        expect(queryRoles(sent())).toEqual(expectedRoles);
+      },
+    );
+
+    it('#265: omits declared_void_by_set_aside on acts with standing rulings or none', async () => {
+      for (const celex of ['32004L0113', '32013R1194', '32016R0679']) {
+        const result = await read(celex);
+        expect(result).not.toHaveProperty('declared_void_by_set_aside');
+      }
+    });
+  });
+
+  describe('Advocate General fallback when CELLAR links none (#267)', () => {
+    const readWith = async (
+      celex: string,
+      core: Record<string, { type: string; value: string }>,
+      agents: Record<string, { type: string; value: string }>[] = [],
+    ) => {
+      mockQuery.mockImplementation(async (sparql: string) => {
+        if (isResolutionQuery(sparql)) return resolutionRows(sparql);
+        if (sparql.includes('cdm:case-law_delivered_by_advocate-general')) return agents;
+        if (sparql.includes('cdm:work_has_resource-type')) return [core];
+        return [];
+      });
+      const response = await readOverWire(`eurlex://document/${encodeURIComponent(celex)}`);
+      expect(response.error).toBeUndefined();
+      return JSON.parse(response.result?.contents[0]?.text ?? '{}') as Record<string, unknown>;
+    };
+
+    it('recovers advocates_general from the English title for 62012CC0061 with zero extra queries', async () => {
+      const rawTitle =
+        'Advocate General’s Opinion - 7 November 2013#Commission v Lithuania#Case C-61/12#Advocate General: Jääskinen';
+      const result = await readWith('62012CC0061', {
+        title: { type: 'literal', value: rawTitle },
+        date: { type: 'literal', value: '2013-11-07' },
+      });
+
+      expect(result.title).toBe(rawTitle);
+      expect(result.advocates_general).toEqual(['Jääskinen']);
+      expect(queryRoles(mockQuery.mock.calls.map((c) => c[0] as string))).toEqual(
+        roles('resolution', ...READ_ROLES),
+      );
+    });
+
+    it('recovers advocates_general for 62013CC0200', async () => {
+      const result = await readWith('62013CC0200', {
+        title: {
+          type: 'literal',
+          value: 'Opinion of Advocate General Sharpston delivered on 26 February 2015.',
+        },
+        date: { type: 'literal', value: '2015-02-26' },
+      });
+
+      expect(result.advocates_general).toEqual(['Sharpston']);
+    });
+
+    it('keeps CELLAR’s linked Advocate General verbatim on 61988CC0177 without merging title casing', async () => {
+      const result = await readWith(
+        '61988CC0177',
+        {
+          title: {
+            type: 'literal',
+            value:
+              'JOINED OPINIONS OF MR ADVOCATE GENERAL DARMON DELIVERED ON 14 NOVEMBER 1989. # CASE 177/88.',
+          },
+          date: { type: 'literal', value: '1989-11-14' },
+        },
+        [
+          {
+            agent: { type: 'uri', value: `${CELLAR}ag-darmon` },
+            role: { type: 'literal', value: 'advocate_general' },
+            personName: { type: 'literal', value: 'Darmon' },
+          },
+        ],
+      );
+
+      expect(result.advocates_general).toEqual(['Darmon']);
+    });
+
+    it('omits advocates_general on case law naming no AG and on legislation', async () => {
+      const unlinkedNoAg = await readWith('61982CC0033(01)', {
+        title: {
+          type: 'literal',
+          value: 'Opinion of Mr Advocate General delivered on 26 February 1985. # Case 33/82.',
+        },
+        date: { type: 'literal', value: '1985-02-26' },
+      });
+      expect(unlinkedNoAg).not.toHaveProperty('advocates_general');
+
+      const legislation = await readWith('32016R0679', {
+        title: {
+          type: 'literal',
+          value: 'Opinion of Advocate General Fake delivered on 1 January 2016.',
+        },
+        date: { type: 'literal', value: '2016-01-01' },
+      });
+      expect(legislation).not.toHaveProperty('advocates_general');
     });
   });
 });

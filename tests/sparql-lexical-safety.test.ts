@@ -334,7 +334,7 @@ const SELECT_EXEMPTION =
 const EXEMPT: Record<string, string> = {
   'eurlex_query_sparql.sparql_query': 'takes caller SPARQL by design',
   ...Object.fromEntries(
-    ['articles', 'chapters', 'recitals', 'annexes', 'headings'].map((key) => [
+    ['articles', 'chapters', 'recitals', 'annexes', 'headings', 'paragraphs'].map((key) => [
       `eurlex_get_document.select.${key}`,
       SELECT_EXEMPTION,
     ]),

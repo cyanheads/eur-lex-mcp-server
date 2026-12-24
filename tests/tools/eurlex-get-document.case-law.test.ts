@@ -87,6 +87,38 @@ const GOOGLE_SPAIN_HEADINGS = [
   'Costs',
 ];
 
+const HEADINGLESS_AG_OPINION = `<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<body>
+   <p class="coj-subtitle"><span class="coj-bold">I. Legal context</span></p>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/><col width="95%"/>
+      <tr>
+         <td valign="top"><p class="coj-count" id="point1">1.</p></td>
+         <td valign="top"><p class="coj-normal">Article 4 defines personal data breach.</p></td>
+      </tr>
+   </table>
+   <p class="coj-subtitle"><span class="coj-bold">IV. Conclusion</span></p>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/><col width="95%"/>
+      <tr>
+         <td valign="top"><p class="coj-count" id="point84">84.</p></td>
+         <td valign="top">
+            <p class="coj-normal">In the light of the above considerations, I propose that the Court answer:</p>
+            <p class="coj-normal">Articles 5, 24, 32 and 82 must be interpreted as follows.</p>
+         </td>
+      </tr>
+   </table>
+   <hr class="coj-note"/>
+   <p class="coj-note">(<span class="coj-note"><a id="t-1" href="#c-1">1</a></span>) Original language: Italian.</p>
+   <p class="coj-note">(<span class="coj-note"><a id="t-2" href="#c-2">2</a></span>) Footnote body excluded from paragraph 84.</p>
+</body>
+</html>`;
+
+const FORMEX_NP_ECR_JUDGMENT = `<?xml version="1.0" encoding="UTF-8"?><JUDGMENT><CONTENTS.JUDGMENT><GR.SEQ LEVEL="1"><TITLE><TI><P><HT TYPE="BOLD">Judgment</HT></P></TI></TITLE><NP.ECR IDENTIFIER="NP0001"><NO.P>1</NO.P><TXT>This request concerns Article 56 TFEU.</TXT></NP.ECR><NP.ECR IDENTIFIER="NP0036"><NO.P>36</NO.P><TXT>Decision on costs is a matter for the referring court.</TXT></NP.ECR></GR.SEQ><JURISDICTION><INTRO>On those grounds, the Court hereby rules:</INTRO></JURISDICTION></CONTENTS.JUDGMENT></JUDGMENT>`;
+
+const FORMEX_LEGACY_JUDGMENT = `<?xml version="1.0" encoding="UTF-8"?><JUDGMENT><CONTENTS.JUDGMENT><GR.SEQ LEVEL="1"><NP><NO.P>I —</NO.P><TXT>Procedure in Van Gend en Loos.</TXT></NP></GR.SEQ></CONTENTS.JUDGMENT></JUDGMENT>`;
+
 /** Bodies served per CELEX, keyed by the ISO 639-2/T language and the wire format. */
 const BODIES: Record<string, Record<string, string>> = {
   '62012CJ0131': {
@@ -95,9 +127,11 @@ const BODIES: Record<string, Record<string, string>> = {
     'deu html': JUDGMENT_CONVEX_DE,
     'eng xml': JUDGMENT_FORMEX,
   },
+  '62019CJ0311': { 'eng xml': FORMEX_NP_ECR_JUDGMENT },
+  '62021CC0340': { 'eng html': HEADINGLESS_AG_OPINION },
   '62023CO0141': { 'eng html': ORDER_WORD },
   '62023CC0135': { 'eng html': AG_OPINION_COJ },
-  '61962CJ0026': { 'eng html': LEGACY_JUDGMENT },
+  '61962CJ0026': { 'eng html': LEGACY_JUDGMENT, 'eng xml': FORMEX_LEGACY_JUDGMENT },
   '62024CJ0001': {
     'eng html': `<html><body>${'<p>A judgment body with no section markup at all.</p>'.repeat(4)}</body></html>`,
   },
@@ -288,6 +322,132 @@ describe('eurlex_get_document on case law (#117)', () => {
       expect(mockSparqlQuery.mock.calls.some(([q]) => isCaseLawFactsQuery(q as string))).toBe(
         false,
       );
+    });
+
+    describe('Advocate General fallback when CELLAR links none (#267)', () => {
+      it.each([
+        [
+          '62012CC0061',
+          '2013-11-07',
+          'Advocate General’s Opinion - 7 November 2013#Commission v Lithuania#Case C-61/12#Advocate General: Jääskinen',
+          'Commission v Lithuania',
+          'Jääskinen',
+        ],
+        [
+          '62011CC0204',
+          '2012-12-12',
+          'Advocate General’s Opinion - 12 December 2012#FIFA v Commission#Case C-204/11 P#Advocate General: Jääskinen',
+          'FIFA v Commission',
+          'Jääskinen',
+        ],
+        [
+          '62008CC0053',
+          '2010-09-14',
+          'Advocate General’s Opinion - 14 September 2010#Commission v Austria#Case C-53/08#Advocate General: Cruz Villalón',
+          'Commission v Austria',
+          'Cruz Villalón',
+        ],
+        [
+          '62014CC0080',
+          '2015-02-05',
+          'Advocate General’s Opinion - 5 February 2015#USDAW and Wilson#Case C-80/14#Advocate General: Wahl',
+          'USDAW and Wilson',
+          'Wahl',
+        ],
+      ])(
+        '%s recovers advocates_general from the English title on both surfaces',
+        async (celex, date, title, parties, ag) => {
+          core = { title: literal(title), date: literal(date) };
+          const { result, text } = await call({
+            celex_number: celex,
+            content_mode: 'metadata_only',
+          });
+
+          expect(result.title).toBe(parties);
+          expect(result.advocates_general).toEqual([ag]);
+          expect(text).toContain(`**Advocates General:** ${ag}`);
+        },
+      );
+
+      it('recovers advocates_general from the English title under a non-English language', async () => {
+        core = {
+          title: literal(
+            'Advocate General’s Opinion - 7 November 2013#Commission v Lithuania#Case C-61/12#Advocate General: Jääskinen',
+          ),
+          languageTitle: literal('Conclusions de l’avocat général - 7 novembre 2013'),
+          date: literal('2013-11-07'),
+        };
+        const { result, text } = await call({
+          celex_number: '62012CC0061',
+          language: 'fr',
+          content_mode: 'metadata_only',
+        });
+
+        expect(result.title).toBe('Commission v Lithuania');
+        expect(result.advocates_general).toEqual(['Jääskinen']);
+        expect(text).toContain('**Advocates General:** Jääskinen');
+      });
+
+      it('62013CC0200 keeps its raw incomplete title and still recovers advocates_general', async () => {
+        const rawTitle = 'Opinion of Advocate General Sharpston delivered on 26 February 2015.';
+        core = { title: literal(rawTitle), date: literal('2015-02-26') };
+        const { result, text } = await call({
+          celex_number: '62013CC0200',
+          content_mode: 'metadata_only',
+        });
+
+        expect(result.title).toBe(rawTitle);
+        expect(result.advocates_general).toEqual(['Sharpston']);
+        expect(text).toContain('**Advocates General:** Sharpston');
+      });
+
+      it('61988CC0177 keeps CELLAR’s linked Advocate General without merging differently cased title text', async () => {
+        core = {
+          title: literal(
+            'JOINED OPINIONS OF MR ADVOCATE GENERAL DARMON DELIVERED ON 14 NOVEMBER 1989. # ELISABETH JOHANNA PACIFICA DEKKER V STICHTING VORMINGSCENTRUM VOOR JONG VOLWASSENEN PLUS. # CASE 177/88.',
+          ),
+          date: literal('1989-11-14'),
+        };
+        mockSparqlQuery.mockImplementation(async (q: string) => {
+          if (isResolutionQuery(q)) return resolutionRows(q);
+          if (isCaseLawFactsQuery(q)) return facts;
+          if (q.includes('cdm:case-law_delivered_by_advocate-general')) {
+            return [
+              {
+                agent: { type: 'uri', value: `${CELLAR}ag-darmon` },
+                role: literal('advocate_general'),
+                personName: literal('Darmon'),
+              },
+            ];
+          }
+          return q.includes('cdm:work_has_resource-type') ? [core] : [];
+        });
+
+        const { result, text } = await call({
+          celex_number: '61988CC0177',
+          content_mode: 'metadata_only',
+        });
+
+        expect(result.advocates_general).toEqual(['Darmon']);
+        expect(text).toContain('**Advocates General:** Darmon');
+        expect(text).not.toContain('DARMON');
+      });
+
+      it('omits advocates_general when CELLAR links none and the title names none', async () => {
+        core = {
+          title: literal(
+            'Opinion of Mr Advocate General delivered on 26 February 1985. # Murri Frères v Commission of the European Communities. # Case 33/82.',
+          ),
+          date: literal('1985-02-26'),
+        };
+        const { result, text } = await call({
+          celex_number: '61982CC0033(01)',
+          content_mode: 'metadata_only',
+        });
+
+        expect(result).not.toHaveProperty('advocates_general');
+        expect(text).not.toContain('**Advocates General:**');
+      });
     });
   });
 
@@ -623,6 +783,197 @@ describe('eurlex_get_document on case law (#117)', () => {
         missed: ['Heading 1', 'Operative part'],
       });
       expect(text).toContain('no such section in this act');
+    });
+
+    it('selects numbered paragraphs in html, markdown, and Formex xml, on both surfaces (#280)', async () => {
+      for (const format of ['html', 'markdown', 'xml'] as const) {
+        const { result, text } = await call({
+          celex_number: '62012CJ0131',
+          format,
+          select: { paragraphs: '14,100' },
+        });
+        expect(result.structure_detected).toBe(true);
+        expect(result.selection).toEqual({
+          requested: ['Paragraph 14', 'Paragraph 100'],
+          matched: ['Paragraph 14', 'Paragraph 100'],
+          missed: [],
+        });
+        expect(result.selected_sections).toHaveLength(2);
+        expect(result.content).toContain('Costeja González');
+        expect(result.content).toContain('Since these proceedings');
+        expect(result.content).not.toContain('On those grounds');
+        expect(text).toContain('Returned: Paragraph 14, Paragraph 100.');
+      }
+    });
+
+    it('reports explanatory notice when select.paragraphs runs on legislation or unanchored case law (#280)', async () => {
+      const actCall = await runToolContract(eurlex_get_document, {
+        celex_number: '32024R1689',
+        select: { paragraphs: '1' },
+      });
+      const actText = actCall.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+      const actSc = actCall.structuredContent as {
+        selection?: { missed: string[] };
+        notice?: string;
+      };
+      expect(actSc.selection?.missed).toEqual(['Paragraph 1']);
+      expect(actSc.notice).toMatch(/case law/i);
+      expect(actText).toMatch(/case law/i);
+
+      const unanchoredCall = await runToolContract(eurlex_get_document, {
+        celex_number: '61962CJ0026',
+        select: { paragraphs: '1' },
+      });
+      const unanchoredText = unanchoredCall.content
+        .map((b) => (b as { text?: string }).text ?? '')
+        .join('\n');
+      const unanchoredSc = unanchoredCall.structuredContent as {
+        selection?: { missed: string[] };
+        notice?: string;
+      };
+      expect(unanchoredSc.selection?.missed).toEqual(['Paragraph 1']);
+      expect(unanchoredSc.notice).toMatch(/no numbered paragraph/i);
+      expect(unanchoredText).toMatch(/no numbered paragraph/i);
+
+      const unanchoredXml = await runToolContract(eurlex_get_document, {
+        celex_number: '61962CJ0026',
+        format: 'xml',
+        select: { paragraphs: '1' },
+      });
+      const xmlText = unanchoredXml.content
+        .map((b) => (b as { text?: string }).text ?? '')
+        .join('\n');
+      const xmlSc = unanchoredXml.structuredContent as {
+        selection?: { missed: string[] };
+        notice?: string;
+      };
+      expect(xmlSc.selection?.missed).toEqual(['Paragraph 1']);
+      expect(xmlSc.notice).toContain('no numbered paragraph elements');
+      expect(xmlText).toContain('no numbered paragraph elements');
+    });
+
+    it('reports structure_detected true for select.paragraphs on a heading-less anchored opinion, stops before footnotes, and keeps outline [] (#280)', async () => {
+      const outlineCall = await call({ celex_number: '62021CC0340', outline: true });
+      expect(outlineCall.result.outline).toEqual([]);
+      expect(outlineCall.result.structure_detected).toBe(false);
+
+      // Selecting headings still reports structure_detected: false on a heading-less opinion.
+      const headingOnly = await call({ celex_number: '62021CC0340', select: { headings: '1' } });
+      expect(headingOnly.result.structure_detected).toBe(false);
+
+      for (const format of ['html', 'markdown'] as const) {
+        // Call twice for markdown to verify cached paragraphs + footnote boundaries.
+        const rounds = format === 'markdown' ? 2 : 1;
+        for (let r = 0; r < rounds; r++) {
+          const { result, text } = await call({
+            celex_number: '62021CC0340',
+            format,
+            select: { paragraphs: '84' },
+          });
+          expect(result.structure_detected).toBe(true);
+          expect(result.selection).toEqual({
+            requested: ['Paragraph 84'],
+            matched: ['Paragraph 84'],
+            missed: [],
+          });
+          expect(result.content).toContain('I propose that the Court answer');
+          expect(result.content).not.toContain('Original language: Italian');
+          expect(result.content).not.toContain('Footnote body excluded');
+          expect(text).toContain('Returned: Paragraph 84.');
+        }
+      }
+    });
+
+    it('selects Word-export <A NAME="pointN"> and Formex <NP.ECR> paragraphs and accepts aliases/arrays/strings (#280)', async () => {
+      const wordHtml = await call({ celex_number: '62023CO0141', select: { paragraphs: '1' } });
+      expect(wordHtml.result.content).toMatch(/^<P class="C01PointnumeroteAltN">/);
+      expect(wordHtml.result.content).toContain('order the suspension of operation');
+
+      const wordMd = await call({
+        celex_number: '62023CO0141',
+        format: 'markdown',
+        select: 'Paragraph 1',
+      });
+      expect(wordMd.result.selection?.matched).toEqual(['Paragraph 1']);
+      expect(wordMd.result.content).toContain('Telefónica de España');
+
+      const modernXml = await call({
+        celex_number: '62019CJ0311',
+        format: 'xml',
+        select: { paragraphs: [1, 36] },
+      });
+      expect(modernXml.result.selection?.matched).toEqual(['Paragraph 1', 'Paragraph 36']);
+      expect(modernXml.result.content).toContain('Article 56 TFEU');
+      expect(modernXml.result.content).not.toContain('On those grounds');
+
+      for (const select of [
+        { paragraph: '14' },
+        { Paragraphs: [14] },
+        { paragraphs: 14 },
+        'Paragraph 14',
+        ['Paragraph 14'],
+        '["Paragraph 14"]',
+      ]) {
+        const res = await call({ celex_number: '62012CJ0131', format: 'markdown', select });
+        expect(res.result.selection?.matched).toEqual(['Paragraph 14']);
+      }
+    });
+
+    it('handles out-of-range, inverted, and oversized paragraph ranges safely with notice (#280)', async () => {
+      const outOfRange = await runToolContract(eurlex_get_document, {
+        celex_number: '62012CJ0131',
+        select: { paragraphs: '999' },
+      });
+      const oorSc = outOfRange.structuredContent as {
+        structure_detected?: boolean;
+        selection?: { matched: string[]; missed: string[] };
+        notice?: string;
+      };
+      expect(oorSc.structure_detected).toBe(true);
+      expect(oorSc.selection).toEqual({
+        requested: ['Paragraph 999'],
+        matched: [],
+        missed: ['Paragraph 999'],
+      });
+      expect(oorSc.notice).toBeUndefined();
+
+      const badRanges = await runToolContract(eurlex_get_document, {
+        celex_number: '62012CJ0131',
+        select: { paragraphs: '16-14, 1-999999' },
+      });
+      const badText = badRanges.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+      const badSc = badRanges.structuredContent as {
+        selection?: { matched: string[]; missed: string[] };
+        notice?: string;
+      };
+      expect(badSc.selection).toEqual({
+        requested: ['Paragraph 16-14', 'Paragraph 1-999999'],
+        matched: [],
+        missed: ['Paragraph 16-14', 'Paragraph 1-999999'],
+      });
+      expect(badSc.notice).toMatch(/ascending positive integers/i);
+      expect(badText).toMatch(/ascending positive integers/i);
+    });
+
+    it('treats blank or comma-only select.paragraphs beside another selector as unrequested (#280)', async () => {
+      for (const paragraphs of ['   ', ',']) {
+        const res = await runToolContract(eurlex_get_document, {
+          celex_number: '62021CC0340',
+          select: { headings: '1', paragraphs },
+        });
+        const sc = res.structuredContent as {
+          structure_detected?: boolean;
+          selection?: { requested: string[]; matched: string[]; missed: string[] };
+          notice?: string;
+        };
+        expect(sc.structure_detected).toBe(false);
+        expect(sc.selection).toEqual({
+          requested: ['Heading 1'],
+          matched: [],
+          missed: ['Heading 1'],
+        });
+        expect(sc.notice).toBeUndefined();
+      }
     });
   });
 });

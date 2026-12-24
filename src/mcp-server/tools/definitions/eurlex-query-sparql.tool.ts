@@ -277,18 +277,12 @@ export const eurlex_query_sparql = tool('eurlex_query_sparql', {
           .object({})
           .passthrough()
           .describe(
-            'A single SPARQL result row. Each key is a SELECT variable name; each value is a SPARQL term object with "type" ("uri", "literal", or "bnode") and "value" (the string value), plus "datatype" (an IRI) on a typed literal or "xml:lang" (a language tag) on a language-tagged literal — the two are mutually exclusive. A variable left unbound by an OPTIONAL has no key in the row at all.',
+            'SPARQL row keyed by variable; values have type ("uri"|"literal"|"bnode"), value, and optional datatype or xml:lang. Unbound variables are omitted.',
           ),
       )
-      .describe(
-        'Raw SPARQL binding rows. To extract a value from a row: row["varName"]?.value. Use the variables array to iterate in query order.',
-      ),
-    variables: z
-      .array(z.string().describe('A SELECT variable name, in the order declared in the query.'))
-      .describe('Variable names from the SELECT head, in query order.'),
-    total: z
-      .number()
-      .describe("Number of binding rows returned (at most the server's row cap, 100 by default)."),
+      .describe('SPARQL result rows; access values via row[var]?.value.'),
+    variables: z.array(z.string()).describe('SELECT variable names in query order.'),
+    total: z.number().describe('Rows returned (up to server cap, default 100).'),
   }),
 
   enrichment: {
@@ -296,15 +290,15 @@ export const eurlex_query_sparql = tool('eurlex_query_sparql', {
       .boolean()
       .optional()
       .describe(
-        "True when the server's row cap (the deployment's configured cap, 100 by default; cap gives the value applied) limited the rows and more may exist upstream — page on with ORDER BY in the query and OFFSET raised by the cap per call (sorted queries reach row 10,000 at most), or narrow the query with FILTERs.",
+        'True when the row cap limited results; page with ORDER BY and OFFSET (up to row 10,000).',
       ),
-    shown: z.number().optional().describe('Number of binding rows returned in this response.'),
-    cap: z.number().optional().describe('The server-enforced result ceiling that was applied.'),
+    shown: z.number().optional().describe('Rows returned.'),
+    cap: z.number().optional().describe('Applied row cap.'),
     notice: z
       .string()
       .optional()
       .describe(
-        "When the query's LIMIT precedes a VALUES block after its WHERE group: that CELLAR applied the LIMIT before joining the block, so rows the block selects can be missing, and to move the block inside the WHERE group. On a truncated result: how to page past the row cap with ORDER BY and OFFSET, and the 10,000-row limit on a sorted query. On a zero-row result whose query has an untyped string literal as a triple object: how to type or language-tag it, since CELLAR stores identifiers as typed literals that an untyped one never matches. When several apply, the one notice carries each.",
+        'Optional runtime note on row truncation, trailing-VALUES ordering, or untyped-literal empty results; absent otherwise.',
       ),
   },
   // The notice quotes a literal from the caller's query, so it is escaped whole and reads back as written.
@@ -318,21 +312,21 @@ export const eurlex_query_sparql = tool('eurlex_query_sparql', {
     {
       reason: 'not_read_only',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The query is a SPARQL Update operation (INSERT, DELETE, WITH, LOAD, CLEAR, CREATE, DROP, COPY, MOVE, or ADD).',
+      when: 'Query is a SPARQL Update (INSERT, DELETE, WITH, LOAD, CLEAR, CREATE, DROP, COPY, MOVE, ADD).',
       recovery:
         'Rewrite the request as a read-only SPARQL SELECT query; this tool never runs updates such as INSERT or DELETE.',
     },
     {
       reason: 'unsupported_query_form',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The query is not a SELECT: an ASK, CONSTRUCT, or DESCRIBE form, an unrecognized keyword, or no query keyword after the prologue.',
+      when: 'Query is not a SELECT (e.g. ASK, CONSTRUCT, DESCRIBE, or missing keyword).',
       recovery:
         'Rewrite it as a SPARQL SELECT that projects the variables you need, placed after any PREFIX or BASE declarations.',
     },
     {
       reason: 'sparql_error',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'CELLAR rejected the query: a syntax or semantic error, a compile error, or a sorted query whose OFFSET + LIMIT passes row 10,000 (SR353, answered with its own recovery: lower OFFSET or narrow the query). The same query fails the same way again.',
+      when: 'CELLAR rejected the query (syntax/semantic error, or sorted OFFSET+LIMIT > 10,000 SR353).',
       recovery:
         'Fix the SPARQL query syntax, ensure predicates use the cdm: prefix, and verify variable names.',
       thrownBy: 'service',
@@ -340,15 +334,24 @@ export const eurlex_query_sparql = tool('eurlex_query_sparql', {
     {
       reason: 'sparql_timeout',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: "The query ran past the client-side timeout (timeout_hint, default 55 s; retryable: CELLAR's response time varies, so a later run can finish, though a query slower than its timeout fails every run), or Virtuoso refused it as over its estimated-cost limit (not retryable: the same query is refused again). Neither is retried within the call, which fails inside the configured bound.",
+      when: 'Query exceeded timeout_hint (default 55 s; retryable) or Virtuoso cost limit (not retryable).',
       recovery:
         'Narrow the query with more specific FILTER conditions or a smaller LIMIT: Virtuoso refuses a too-costly query every time, and a query slower than its timeout fails every run. When the error is retryable, a later run can also finish once CELLAR answers faster.',
       thrownBy: 'service',
     },
     {
+      reason: 'sparql_unavailable',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'CELLAR outage, network failure, non-JSON body, or HTTP 202 throttle.',
+      recovery:
+        'Retry shortly if CELLAR had a temporary outage; if throttled (HTTP 202), wait about a minute before calling again.',
+      retryable: true,
+      thrownBy: 'service',
+    },
+    {
       reason: 'request_too_large',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The UTF-8 request body, the injected prefixes and LIMIT included, is over the 8,192 bytes CELLAR accepts. It is refused before it is sent, and the same query is refused again.',
+      when: 'UTF-8 request body (with injected prefixes and LIMIT) exceeds 8,192 bytes.',
       recovery:
         "Shorten the query until its UTF-8 request body fits CELLAR's 8,192-byte limit: drop comments and indentation, or split a long VALUES list across several queries.",
       thrownBy: 'service',
@@ -356,7 +359,7 @@ export const eurlex_query_sparql = tool('eurlex_query_sparql', {
     {
       reason: 'trailing_values_without_limit',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The query ends in a VALUES block after its WHERE group (after ORDER BY, GROUP BY, HAVING, or OFFSET, if any) and has no LIMIT of its own. The row cap needs a LIMIT, which CELLAR rejects after the block and, placed before it, applies before joining the block, so the query is refused before it is sent, and the same query is refused again.',
+      when: 'Query has a trailing VALUES block after WHERE and no explicit LIMIT.',
       recovery:
         'Move the VALUES block inside the WHERE group: the row cap adds a LIMIT, and CELLAR applies a LIMIT before a trailing VALUES block.',
       thrownBy: 'service',

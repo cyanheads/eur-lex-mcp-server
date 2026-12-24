@@ -83,6 +83,7 @@ import {
 import type { SparqlBinding } from '@/services/cellar-sparql/types.js';
 import {
   readVoidingRulings,
+  type SetAsideVoidingRuling,
   VOIDING_RULINGS_SELECT,
   type VoidingRuling,
   type VoidingRulings,
@@ -101,9 +102,13 @@ import { resolveCelexWorks } from '@/services/cellar-sparql/work-resolution.js';
 import {
   type ActHeading,
   collapseRecitals,
+  type DuplicateSelectionMatch,
   extractSections,
   isCaseLawCelex,
+  MAX_PARAGRAPH_RANGE,
   outermostSections,
+  overlappingDeletedActs,
+  parseFormexDeletedSpans,
   readDocumentStructure,
   readSelectorString,
   type SectionSelectors,
@@ -145,30 +150,86 @@ const EURLEX_LANGUAGE_PATTERN = new RegExp(
 );
 
 /**
+ * Object schema for `select`, kept as one source of truth so `SELECT_FIELDS`,
+ * `SELECT_KEYS`, `SELECT_STRING_FIELDS`, and the unknown-key rejection message derive
+ * from it automatically (#275) while `tools/list` stays unchanged.
+ */
+const SELECT_OBJECT_SCHEMA = z.object({
+  articles: z
+    .string()
+    .optional()
+    .describe(
+      'Comma-separated article numbers, e.g. "1,5,17", or inserted forms in neutral ("21a", "325az") or printed ("21 bis", "21.o-A", "21 a") form.',
+    ),
+  chapters: z
+    .string()
+    .optional()
+    .describe(
+      'Comma-separated chapter numbers, Roman or Arabic, e.g. "I,IV", "1,4", or lettered/inserted forms such as "5a" or "1 BIS".',
+    ),
+  recitals: z.string().optional().describe('Comma-separated recital numbers, e.g. "1,10".'),
+  annexes: z
+    .string()
+    .optional()
+    .describe(
+      'Comma-separated annex numbers or letters, e.g. "I,II" or "IIIA". "ANNEX" alone (any case, or the served language\'s annex word, e.g. "Anhang") selects an act\'s lone unnumbered annex; on an act whose annexes are numbered it misses, and the notice names their numbers.',
+    ),
+  headings: z
+    .string()
+    .optional()
+    .describe(
+      'Case law: comma-separated positions of section headings, as numbered in the outline, e.g. "2" or "1,4". A section runs to the next heading or the operative part.',
+    ),
+  operative_part: z
+    .boolean()
+    .optional()
+    .describe(
+      'Case law: true to return a judgment\'s or order\'s operative part (the ruling) to the end of the body: from its opening words ("On those grounds, …") in a modern body, from the "Operative part" section in a legacy one.',
+    ),
+  paragraphs: z
+    .string()
+    .optional()
+    .describe(
+      'Case law: comma-separated paragraph numbers and ascending ranges, e.g. "85" or "14-16,85" (accepts en-dash "14–16" and optional "Paragraph " prefix). Each paragraph runs to the next paragraph, section heading, operative part, or footnote separator.',
+    ),
+});
+
+/** Canonical `select` object keys in advertised order, derived from {@link SELECT_OBJECT_SCHEMA}. */
+const SELECT_FIELDS = Object.keys(SELECT_OBJECT_SCHEMA.shape);
+const SELECT_FIELD_SET = new Set(SELECT_FIELDS);
+const SELECT_STRING_FIELDS = new Set(
+  Object.entries(SELECT_OBJECT_SCHEMA.shape)
+    .filter(([, fieldSchema]) => fieldSchema.unwrap() instanceof z.ZodString)
+    .map(([key]) => key),
+);
+
+/** Singular aliases mapped to canonical plural fields when present in {@link SELECT_OBJECT_SCHEMA}. */
+const SELECT_SINGULAR_ALIASES: Readonly<Record<string, string>> = {
+  article: 'articles',
+  chapter: 'chapters',
+  recital: 'recitals',
+  annex: 'annexes',
+  heading: 'headings',
+  paragraph: 'paragraphs',
+};
+
+/**
  * The select field a key names once case-folded — `-` and `_` dropped, lower-cased —
- * as itself or in the singular (#195): `article`, `Articles`, and `operative-part`
+ * as itself or in the singular (#195, #275): `article`, `Articles`, and `operative-part`
  * name `articles`, `articles`, and `operative_part`.
  */
-const SELECT_KEYS = new Map<string, keyof SectionSelectors>([
-  ['articles', 'articles'],
-  ['article', 'articles'],
-  ['chapters', 'chapters'],
-  ['chapter', 'chapters'],
-  ['recitals', 'recitals'],
-  ['recital', 'recitals'],
-  ['annexes', 'annexes'],
-  ['annex', 'annexes'],
-  ['headings', 'headings'],
-  ['heading', 'headings'],
-  ['operativepart', 'operative_part'],
+const SELECT_KEYS = new Map<string, string>([
+  ...SELECT_FIELDS.map((field) => [field.replaceAll(/[-_]/g, '').toLowerCase(), field] as const),
+  ...Object.entries(SELECT_SINGULAR_ALIASES).filter(([, field]) => SELECT_FIELD_SET.has(field)),
 ]);
 
 /**
  * A select object as the schema reads it (#195): a key naming a field it does not
  * spell (`article`, `Articles`) renamed to that field when the field is absent and
  * no other key claims it, and a list of strings or safe integers in a comma-separated
- * field joined with commas (`["1", 5]` as `"1,5"`, `[]` as `""`). Any other key or
- * value is kept as sent, for the schema to decide.
+ * field joined with commas (`["1", 5]` as `"1,5"`, `[]` as `""`). Any other key
+ * (unknown or colliding) or value is kept as sent so {@link readSelect} or the schema
+ * can reject or repair it.
  */
 function normalizeSelectObject(select: object): Record<string, unknown> {
   const entries = Object.entries(select);
@@ -185,9 +246,8 @@ function normalizeSelectObject(select: object): Record<string, unknown> {
   return Object.fromEntries(
     entries.map(([key, value]) => {
       const name = renamed.get(key) ?? key;
-      // A field spelled as itself is one of the five comma-separated ones.
       const joins =
-        SELECT_KEYS.get(name) === name &&
+        SELECT_STRING_FIELDS.has(name) &&
         Array.isArray(value) &&
         value.every((item) => typeof item === 'string' || Number.isSafeInteger(item));
       return [name, joins ? value.join(',') : value];
@@ -196,22 +256,128 @@ function normalizeSelectObject(select: object): Record<string, unknown> {
 }
 
 /**
- * The select value the schema reads (#195): an object normalized by
- * {@link normalizeSelectObject}, and a string read by its kind words
- * ({@link readSelectorString}) unless it opens `{` or `[`, which the framework's
- * JSON repair reads. Any other value raises the issue the object schema raises for
- * it, from here: an issue raised inside the transform leaves the framework reading
- * the value as sent ("Send select as an object, not a string."), where the object's
- * own issue, below a transform, would only be restated.
+ * Read a `select` sent as a list of section names (#268) through {@link readSelectorString}:
+ * every item must be a non-blank string with at least one non-comma character; tries
+ * comma-joined first (so a kind word in the first item covers bare numbers in later items),
+ * then item by item, merging repeated fields with commas only when every item parses.
+ */
+function readSelectorArray(items: unknown[]): SectionSelectors | undefined {
+  if (items.length === 0) return undefined;
+  const strings: string[] = [];
+  for (const item of items) {
+    if (typeof item !== 'string' || item.replaceAll(',', '').trim() === '') return undefined;
+    strings.push(item);
+  }
+  const joined = readSelectorString(strings.join(','));
+  if (joined) return joined;
+  const merged: Record<string, string> = {};
+  for (const item of strings) {
+    const parsed = readSelectorString(item);
+    if (!parsed) return undefined;
+    for (const [field, numbers] of Object.entries(parsed)) {
+      if (typeof numbers !== 'string') continue;
+      merged[field] = merged[field] ? `${merged[field]},${numbers}` : numbers;
+    }
+  }
+  return Object.keys(merged).length > 0 ? (merged as SectionSelectors) : undefined;
+}
+
+/**
+ * True when a normalized `select` object (whose keys are all known) names no section:
+ * empty object, blank/comma-only strings, empty lists (already joined to `""`), or
+ * `operative_part: false`. Non-string values on string fields (e.g. integers for repair,
+ * invalid arrays) and non-boolean values on `operative_part` return false so repair and
+ * Zod type errors stay intact (#275).
+ */
+function isBlankSelectObject(select: Record<string, unknown>): boolean {
+  for (const [key, fieldVal] of Object.entries(select)) {
+    if (fieldVal === undefined) continue;
+    if (SELECT_STRING_FIELDS.has(key)) {
+      if (typeof fieldVal !== 'string' || fieldVal.replaceAll(',', '').trim() !== '') return false;
+      continue;
+    }
+    if (fieldVal !== false) return false;
+  }
+  return true;
+}
+
+/** Error message for unknown or colliding keys inside `select` (#275). */
+function selectKeyError(rejectedKeys: string[]): string {
+  const unknown: string[] = [];
+  const conflicting: string[] = [];
+  for (const key of rejectedKeys) {
+    if (SELECT_KEYS.has(key.replaceAll(/[-_]/g, '').toLowerCase())) {
+      conflicting.push(`select.${key}`);
+    } else {
+      unknown.push(`select.${key}`);
+    }
+  }
+  const parts: string[] = [];
+  if (unknown.length > 0) {
+    parts.push(`Unknown key${unknown.length === 1 ? '' : 's'} ${unknown.join(', ')}.`);
+  }
+  if (conflicting.length > 0) {
+    parts.push(
+      `Conflicting key${conflicting.length === 1 ? '' : 's'} ${conflicting.join(', ')} (send each select field once).`,
+    );
+  }
+  parts.push(`select accepts: ${SELECT_FIELDS.join(', ')}.`);
+  if (rejectedKeys.some((key) => /^sections?$/i.test(key))) {
+    parts.push(
+      'Sections cannot be selected directly — call with outline: true to get each section\'s offset, then page with content_mode "paged" and offset.',
+    );
+  }
+  return parts.join(' ');
+}
+
+/**
+ * The select value the schema reads (#195, #268, #275): an object normalized by
+ * {@link normalizeSelectObject} (rejecting unknown or colliding keys via a custom issue
+ * and collapsing blank objects to `undefined` so the call serves a normal page), a
+ * non-empty list of section names ({@link readSelectorArray}), and a string read by its
+ * kind words ({@link readSelectorString}) unless it opens `{` or `[`, which the
+ * framework's JSON repair reads. Any other value raises the issue the object schema
+ * raises for it, from here: an issue raised inside the transform leaves the framework
+ * reading the value as sent ("Send select as an object, not a string."), where the
+ * object's own issue, below a transform, would only be restated.
  */
 function readSelect(value: unknown, ctx: z.core.$RefinementCtx): unknown {
   if (value === undefined) return value;
   if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
-    return normalizeSelectObject(value);
+    const normalized = normalizeSelectObject(value);
+    const rejectedKeys = Object.keys(normalized).filter((key) => !SELECT_FIELD_SET.has(key));
+    if (rejectedKeys.length > 0) {
+      ctx.addIssue({ code: 'custom', message: selectKeyError(rejectedKeys) });
+      return z.NEVER;
+    }
+    if (isBlankSelectObject(normalized)) return undefined;
+    return normalized;
   }
-  if (typeof value === 'string' && !/^[{[]/.test(value.trimStart())) {
-    const selectors = readSelectorString(value);
+  if (Array.isArray(value)) {
+    const selectors = readSelectorArray(value);
     if (selectors) return selectors;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trimStart();
+    if (trimmed.startsWith('{')) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        // Invalid JSON falls through to invalid_type below.
+      }
+      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+        const normalized = normalizeSelectObject(parsed);
+        const rejectedKeys = Object.keys(normalized).filter((key) => !SELECT_FIELD_SET.has(key));
+        if (rejectedKeys.length > 0) {
+          ctx.addIssue({ code: 'custom', message: selectKeyError(rejectedKeys) });
+          return z.NEVER;
+        }
+      }
+    } else if (!trimmed.startsWith('[')) {
+      const selectors = readSelectorString(value);
+      if (selectors) return selectors;
+    }
   }
   ctx.addIssue({ expected: 'object', code: 'invalid_type', input: value });
   return value;
@@ -357,13 +523,23 @@ function corrigendaNotice(
 }
 
 /**
- * The notice for the rulings CELLAR records against `act` (#256), each with the provisions
- * recorded as voided. A ruling with none recorded is said to have none, since its scope is
+ * The notice for the rulings CELLAR records against `act` (#256, #265), each with the
+ * provisions recorded as voided and any appellate rulings that set an annulling ruling
+ * aside. A ruling with no provision recorded is said to have none, since its scope is
  * then unknown: the whole act or part of it.
  */
 function voidingNotice(rulings: VoidingRulings, act: string): string | undefined {
-  const describe = ({ ruling, provisions }: VoidingRuling) =>
-    `${ruling} (${provisions.length === 0 ? 'no provision recorded' : `${provisions.length === 1 ? 'provision' : 'provisions'} ${provisions.join(', ')}`})`;
+  const describe = ({ ruling, provisions, setAsideBy }: VoidingRuling) => {
+    const provisionText =
+      provisions.length === 0
+        ? 'no provision recorded'
+        : `${provisions.length === 1 ? 'provision' : 'provisions'} ${provisions.join(', ')}`;
+    const setAsideText =
+      setAsideBy && setAsideBy.length > 0
+        ? `; set aside on appeal by ${LIST.format(setAsideBy)}`
+        : '';
+    return `${ruling} (${provisionText}${setAsideText})`;
+  };
   const { declared_void_by: annulling = [], declared_invalid_by: invalidating = [] } = rulings;
   const count = annulling.length + invalidating.length;
   if (count === 0) return;
@@ -374,25 +550,36 @@ function voidingNotice(rulings: VoidingRulings, act: string): string | undefined
       : undefined,
   ].filter(Boolean);
   const [those, their] = count === 1 ? ['that ruling', 'its'] : ['those rulings', 'their'];
+  const appellateCount = new Set(annulling.flatMap((entry) => entry.setAsideBy ?? [])).size;
+  if (appellateCount > 0) {
+    const appellate = appellateCount === 1 ? 'the appellate ruling' : 'the appellate rulings';
+    return `CELLAR records ${act} as ${outcomes.join(', and ')}. Read ${those} and ${appellate} before relying on the act, whatever in_force says: their text settles what is void, whether the set-aside leaves the act standing, and whether any effects are limited in time.`;
+  }
   return `CELLAR records ${act} as ${outcomes.join(', and ')}. Read ${those} before relying on the act, whatever in_force says: ${their} text settles what is void and whether the effects are limited in time.`;
 }
 
 /** Sparse national-measure citation facts retain CELLAR's lexical strings. */
 const NationalMeasureSchema = z.object({
-  journal: z.string().optional().describe('National official journal name supplied by CELLAR.'),
-  number: z.string().optional().describe('Official journal issue number, verbatim.'),
-  pages: z.string().optional().describe('Official journal pages, retaining leading zeroes.'),
+  journal: z.string().optional().describe('National official journal name; absent if unrecorded.'),
+  number: z
+    .string()
+    .optional()
+    .describe('Official journal issue number, verbatim; absent if unrecorded.'),
+  pages: z
+    .string()
+    .optional()
+    .describe('Official journal pages (leading zeroes kept); absent if unrecorded.'),
   publication_date: z
     .string()
     .optional()
     .describe(
-      `Publication date in the national official journal; distinct from the document date. Absent when CELLAR records no real date — none, or the ${UNDATED_PLACEHOLDER} it records for an unknown one.`,
+      `National journal publication date (distinct from document date); absent if unrecorded or ${UNDATED_PLACEHOLDER}.`,
     ),
   notification_date: z
     .string()
     .optional()
     .describe(
-      `Date the national measure was notified; not proof of complete transposition. Absent when CELLAR records no real date — none, or the ${UNDATED_PLACEHOLDER} it records for an unknown one.`,
+      `Notification date (not proof of complete transposition); absent if unrecorded or ${UNDATED_PLACEHOLDER}.`,
     ),
 });
 
@@ -424,6 +611,55 @@ function sectionsInJoinPrefix(
     joinedStart += span.trim().length + 2;
   }
   return held;
+}
+
+/**
+ * Source ranges of the outermost selected slices actually returned inside a
+ * `returnedChars`-character prefix of `selection.text`, for Formex `DELETED`
+ * overlap checks (#269).
+ */
+function returnedSectionRanges(
+  full: string,
+  sections: readonly SelectedSection[],
+  returnedChars: number,
+): { start: number; end: number }[] {
+  if (returnedChars <= 0) return [];
+  const ranges: { start: number; end: number }[] = [];
+  let remaining = returnedChars;
+  for (const section of outermostSections(sections)) {
+    if (remaining <= 0) break;
+    const raw = full.slice(section.offset, section.offset + section.chars);
+    const trimmed = raw.trim();
+    const leadingTrim = raw.length - raw.trimStart().length;
+    const take = Math.min(trimmed.length, remaining);
+    if (take > 0) {
+      const start = section.offset + leadingTrim;
+      ranges.push({ start, end: start + take });
+    }
+    remaining -= trimmed.length + 2;
+  }
+  return ranges;
+}
+
+/** Notice disclosing Formex `DELETED` modification spans overlapping returned XML (#269). */
+function formexDeletedNotice(deletingActs: readonly string[]): string {
+  if (deletingActs.length === 0) {
+    return 'The returned XML contains text marked deleted in this consolidated version (CLG.MDFO ACTION="DELETED"); it is no longer in force.';
+  }
+  return `The returned XML contains text marked deleted in this consolidated version (by ${deletingActs.join(', ')}; CLG.MDFO ACTION="DELETED"); it is no longer in force.`;
+}
+
+/** Notice disclosing duplicate heading matches for a `select` request (#276). */
+function duplicateSelectionNotice(matches: readonly DuplicateSelectionMatch[]): string {
+  const parts = matches.map((m) => {
+    const others = m.others
+      .map((o) => (o.title ? `"${o.title}" (offset ${o.offset})` : `offset ${o.offset}`))
+      .join(', ');
+    const remaining = m.total - 1 - m.others.length;
+    const more = remaining > 0 ? `, and ${remaining} more` : '';
+    return `${m.label} matches ${m.total} headings in this document; returned the first. Other matches: ${others}${more}.`;
+  });
+  return `${parts.join(' ')} Use outline: true to list all headings and their offsets, then read another with content_mode="paged" and its offset.`;
 }
 
 /**
@@ -537,7 +773,7 @@ const NON_WORK_RECOVERY =
 export const eurlex_get_document = tool('eurlex_get_document', {
   title: 'Get EU Document',
   description:
-    'Fetch the metadata and full text of an EU act or case-law record by CELEX number, ELI URI, or work URI. Returns structured metadata (title, date, type, ELI, Official Journal reference, typed dates of effect, transposition deadlines, author institution, Advocates General, legal basis, EuroVoc subjects, in-force status and, for an act not in force, its repealing acts, end of validity, or pending entry into force; the rulings that annulled an act or declared it invalid; the legislative procedures the act belongs to, each with its status — adopted, withdrawn, pending, or not adopted — and the acts it produced; the corrigenda correcting it, each with its date and the language versions it corrects; for case law, the ECLI, the formation, referring court, subject matter, and case reference parsed from the title, and what CELLAR records on it: countries, procedure types with their outcome, subjects, procedure languages, appeals, and the rulings that set it aside or confirmed it) plus the body as HTML, Markdown, or Formex4 XML, defaulting to English with automatic fallback, and naming the languages the work is held in when no language tried has a body. Every body returned in one call is capped at 100,000 characters — paged and full windows page onward with offset/limit; use outline: true for a heading map and select to pull specific articles, chapters, recitals, or annexes of an act, or the headed sections and operative part of a judgment or order, reading a selected section on its own from the offset and chars in selected_sections.',
+    'Fetch the metadata and full text of an EU act or case-law record by CELEX number, ELI URI, or work URI. Returns structured metadata (title, date, type, ELI, Official Journal reference, typed dates of effect, transposition deadlines, author institution, Advocates General, legal basis, EuroVoc subjects, in-force status and, for an act not in force, its repealing acts, end of validity, or pending entry into force; the rulings that annulled an act or declared it invalid; the legislative procedures the act belongs to, each with its status — adopted, withdrawn, pending, or not adopted — and the acts it produced; the corrigenda correcting it, each with its date and the language versions it corrects; for case law, the ECLI, the formation, referring court, subject matter, and case reference parsed from the title, and what CELLAR records on it: countries, procedure types with their outcome, subjects, procedure languages, appeals, and the rulings that set it aside or confirmed it) plus the body as HTML, Markdown, or Formex4 XML, defaulting to English with automatic fallback, and naming the languages the work is held in when no language tried has a body. Every body returned in one call is capped at 100,000 characters — paged and full windows page onward with offset/limit; use outline: true for a heading map and select to pull specific articles, chapters, recitals, or annexes of an act, or the headed sections, numbered paragraphs, and operative part of a judgment, order, or opinion, reading a selected section on its own from the offset and chars in selected_sections.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     celex_number: z
@@ -642,7 +878,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       .boolean()
       .default(false)
       .describe(
-        'Return a structural outline of the act — chapters, sections, articles, annexes, and the preamble\'s recitals as a heading list, each with its character offset — instead of body text. The recitals appear as one entry spanning the run (e.g. "Recitals 1–173") at the first recital\'s offset unless include_recitals is true. Headings of text an amending act inserts into another act are not listed. For case law, the outline lists each top-level section heading ("Legal context", "Costs") and, for a judgment or order, the operative part (the ruling). Read a section by paging with its offset, keeping the same format: outline offsets are measured in the requested format\'s body and land in the wrong place under any other format. Ignores offset/limit and select; no detectable structure returns an empty outline. Not applied in content_mode "metadata_only".',
+        'Return a structural outline of the act — chapters, sections, articles, annexes, and the preamble\'s recitals as a heading list, each with its character offset — instead of body text. The recitals appear as one entry spanning the run (e.g. "Recitals 1–173") at the first recital\'s offset unless include_recitals is true. Headings of text an amending act inserts into another act, and provisions marked deleted in consolidated xml, are not listed. For case law, the outline lists each top-level section heading ("Legal context", "Costs") and, for a judgment or order, the operative part (the ruling). Read a section by paging with its offset, keeping the same format: outline offsets are measured in the requested format\'s body and land in the wrong place under any other format. Ignores offset/limit and select; no detectable structure returns an empty outline. Not applied in content_mode "metadata_only".',
       ),
     include_recitals: z
       .boolean()
@@ -651,40 +887,9 @@ export const eurlex_get_document = tool('eurlex_get_document', {
         'List every recital as its own outline entry, with its own offset, instead of one entry for the run. Applies only when outline is true; select reaches a single recital either way.',
       ),
     select: selectInput(
-      z
-        .object({
-          articles: z
-            .string()
-            .optional()
-            .describe('Comma-separated article numbers, e.g. "1,5,17".'),
-          chapters: z
-            .string()
-            .optional()
-            .describe('Comma-separated chapter numbers, Roman or Arabic, e.g. "I,IV" or "1,4".'),
-          recitals: z.string().optional().describe('Comma-separated recital numbers, e.g. "1,10".'),
-          annexes: z
-            .string()
-            .optional()
-            .describe(
-              'Comma-separated annex numbers or letters, e.g. "I,II". "ANNEX" alone (any case, or the served language\'s annex word, e.g. "Anhang") selects an act\'s lone unnumbered annex; on an act whose annexes are numbered it misses, and the notice names their numbers.',
-            ),
-          headings: z
-            .string()
-            .optional()
-            .describe(
-              'Case law: comma-separated positions of section headings, as numbered in the outline, e.g. "2" or "1,4". A section runs to the next heading or the operative part.',
-            ),
-          operative_part: z
-            .boolean()
-            .optional()
-            .describe(
-              'Case law: true to return a judgment\'s or order\'s operative part (the ruling) to the end of the body: from its opening words ("On those grounds, …") in a modern body, from the "Operative part" section in a legacy one.',
-            ),
-        })
-        .optional()
-        .describe(
-          `Return only the text of specific sections by type and number, instead of a raw character window (Roman and Arabic numbers are equivalent; a number may carry an English kind word or one in the language served, e.g. "Article 5", "Artikel 5", "5. cikk"). For case law, select headed sections by position or the operative part. An act's section runs to its next heading, and its last article, section, and chapter stop where the enacting terms end: the closing formula, signatures, and footnotes after them (and in xml the annexes) belong to no section, nor do the notes closing a consolidated text — read those by paging on from the section's end. Sections are located in the body of the requested format, so pair select with the same format used for any outline. A section inside another selected section (an article in a selected chapter) is returned once, within the enclosing one. A section that cannot be located — including a number that appears only in text an amending act inserts into another act — is reported in selection.missed with no wrong text returned. offset and limit do not apply: the joined sections are capped at ${MAX_CONTENT_LIMIT} characters with no continuation, and each section stays readable on its own from its offset and chars in selected_sections. Ignored when outline is true or in content_mode "metadata_only".`,
-        ),
+      SELECT_OBJECT_SCHEMA.optional().describe(
+        `Return only the text of specific sections by type and number, instead of a raw character window (Roman and Arabic numbers are equivalent; a number may carry an English kind word or one in the language served, e.g. "Article 5", "Artikel 5", "5. cikk"). For case law, select headed sections by position, numbered paragraphs by number or ascending range (select.paragraphs, e.g. "14-16,85"), or the operative part. An act's section runs to its next heading, and its last article, section, and chapter stop where the enacting terms end: the closing formula, signatures, and footnotes after them belong to no enacting section, nor do the notes closing a consolidated text — read those by paging on from the section's end; annexes are selected with select.annexes in every format. Sections are located in the body of the requested format, so pair select with the same format used for any outline. A section inside another selected section (an article in a selected chapter, or a paragraph in a selected heading) is returned once, within the enclosing one. When a requested number matches multiple headings of its kind, the first match is returned and notice reports the total count and up to five other matches by title and offset. A section that cannot be located — including a number that appears only in text an amending act inserts into another act, or a provision marked deleted in consolidated xml — is reported in selection.missed with no wrong text returned. offset and limit do not apply: the joined sections are capped at ${MAX_CONTENT_LIMIT} characters with no continuation, and each section stays readable on its own from its offset and chars in selected_sections. Ignored when outline is true or in content_mode "metadata_only".`,
+      ),
     ),
   }),
   /*
@@ -694,136 +899,141 @@ export const eurlex_get_document = tool('eurlex_get_document', {
    */
   inputAliases: { celex: 'celex_number', max_chars: 'limit' },
   output: z.object({
-    celex_number: z.string().describe('Confirmed CELEX number for the retrieved work.'),
-    work_uri: z.string().optional().describe('CELLAR work URI.'),
+    celex_number: z.string().describe('Confirmed CELEX of the served work.'),
+    work_uri: z.string().optional().describe('CELLAR work URI; absent if unrecorded.'),
     title: z
       .string()
       .optional()
       .describe(
-        'Document title in the language the body is served in (see language), or in English when CELLAR records no title in that language. Case law is titled in English whatever the language, parsed from its English CELLAR title: the parties (e.g. "Google Spain SL and Google Inc. v Agencia Española de Protección de Datos (AEPD) and Mario Costeja González."), or the court/AG descriptor when the case names none, with the rest in formation, referring_court, subject_matter, and case_reference, when the parser places the title whole; otherwise the raw "#"-delimited English title, or the served language\'s raw title when there is no English one. Absent for some older works and judgments.',
+        'Document title in served language (English fallback). For case law, parsed English title (parties or court/AG) when complete, else raw "#"-delimited title. Absent if unrecorded.',
       ),
     ecli: z
       .string()
       .optional()
-      .describe(
-        'European Case Law Identifier of a case-law record (e.g. "ECLI:EU:C:2014:317"), as eurlex_lookup_celex reports it: the work\'s own, or the lowest another work holding the same CELEX records. Absent for legislation.',
-      ),
+      .describe('Case ECLI (e.g. "ECLI:EU:C:2014:317"); absent for legislation or if unrecorded.'),
     formation: z
       .string()
       .optional()
-      .describe(
-        'Case law: the formation that decided, from the title\'s leading segment, verbatim (e.g. "Grand Chamber"), or "President", "Vice-President", or "President of the Second Chamber" for an order issued by that office. Absent when the title names none.',
-      ),
+      .describe('Case law: deciding formation or office from title; absent if unnamed.'),
     referring_court: z
       .string()
       .optional()
-      .describe(
-        'Case law: the national court that referred a preliminary ruling, from the title (e.g. "Audiencia Nacional"). Absent on direct actions and appeals.',
-      ),
+      .describe('Case law: referring national court from title; absent on direct actions/appeals.'),
     subject_matter: z
       .string()
       .optional()
       .describe(
-        'Case law: the subject-matter keyword list from the title (e.g. "Personal data – Protection of individuals …"). Free text, unlike subjects, CELLAR\'s subject classification.',
+        'Case law: free-text subject-matter summary from title (distinct from subjects); absent if none.',
       ),
     case_reference: z
       .string()
       .optional()
-      .describe('Case law: the case reference from the title (e.g. "Case C-131/12.").'),
+      .describe('Case law: case reference from title; absent if none.'),
     countries: z
-      .array(z.string().describe('ISO 3166-1 alpha-3 country code, e.g. "BGR".'))
+      .array(z.string())
       .optional()
       .describe(
-        "Case law: countries CELLAR records the case as originating in, as ISO 3166-1 alpha-3 codes, sorted — the referring court's state on a preliminary reference, the defendant state on an action for failure to fulfil obligations, the applicant's state on a direct action; the values the member_state filter of eurlex_get_cases takes. Absent for legislation, and for case law with none recorded, as on Civil Service Tribunal staff cases.",
+        'Case law: originating alpha-3 country codes, sorted; absent if none or legislation.',
       ),
     procedure_types: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'Case law: court procedure type labels with outcome, sorted (appeals include appealed action). Not a legislative procedure: those are in procedures. Absent for legislation or if unrecorded.',
+      ),
+    subjects: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'Case law: controlled subject labels, sorted; absent for legislation or if unrecorded.',
+      ),
+    procedure_languages: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'Case law: two-letter language codes, sorted; absent for legislation or if unrecorded.',
+      ),
+    appeals: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'Case law: appeal case numbers against this ruling, sorted (outcomes in declared_void_by/confirmed_by); absent if none.',
+      ),
+    declared_void_by: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'CELEX (or work URI) of rulings annulling or setting aside this work (base act for consolidated texts), sorted; check notice for provisions and read before relying on the act. Absent if none.',
+      ),
+    declared_void_by_set_aside: z
       .array(
-        z.string().describe('English procedure label, e.g. "Action for annulment - successful".'),
+        z
+          .object({
+            ruling: z
+              .string()
+              .describe('Annulling ruling CELEX (or work URI) from declared_void_by.'),
+            set_aside_by: z
+              .array(z.string())
+              .describe('Appellate ruling CELEX(es) setting aside ruling, sorted.'),
+          })
+          .describe('Annulling ruling set aside on appeal.'),
       )
       .optional()
       .describe(
-        'Case law: the court procedure types CELLAR classifies the case under, as English labels with the outcome where recorded (e.g. "Reference for a preliminary ruling", "Appeal - unfounded"), sorted; what the procedure_type and outcome filters of eurlex_get_cases match. An appeal also lists the action appealed. Not a legislative procedure: those are in procedures. Absent for legislation, and for case law with none recorded.',
-      ),
-    subjects: z
-      .array(z.string().describe('English subject label, e.g. "Protection of personal data".'))
-      .optional()
-      .describe(
-        "Case law: subjects of CELLAR's case-law subject classification, as English labels, sorted; what the subject filter of eurlex_get_cases matches. A controlled vocabulary, unlike the title's subject_matter keywords. Absent for legislation, and for case law with none recorded.",
-      ),
-    procedure_languages: z
-      .array(z.string().describe('Two-letter EUR-Lex language code, e.g. "BG".'))
-      .optional()
-      .describe(
-        'Case law: languages of the case, as the two-letter codes language takes, sorted. Absent for legislation, and for case law with none recorded, as on about half of the Court of Justice AG opinions and records dated before 1990.',
-      ),
-    appeals: z
-      .array(z.string().describe('Case number of an appeal, e.g. "C-413/14 P".'))
-      .optional()
-      .describe(
-        'Case law: case numbers of the appeals CELLAR records against this ruling, sorted, as its case URIs name them ("C-413/14 P", "C-542/22 P(R)" in interim proceedings); pass one as case_number to eurlex_get_cases for the appeal\'s records. Whether an appeal succeeded is in declared_void_by and confirmed_by. Absent for legislation, and for case law with no appeal recorded.',
-      ),
-    declared_void_by: z
-      .array(z.string().describe('CELEX number of a ruling, e.g. "62014CJ0413".'))
-      .optional()
-      .describe(
-        "CELEX numbers of the rulings CELLAR records as declaring this work void, in whole or in part, sorted: a ruling so listed was set aside or annulled and no longer stands as given; any other act was annulled, and notice names the provisions CELLAR records. Read those rulings before relying on the work. The relation eurlex_get_relations names declared_void_by; a ruling with no CELEX is listed by its work URI. For a consolidated text, its base act's. Absent when none is recorded.",
+        "Annulling rulings from declared_void_by set aside on appeal (kept in declared_void_by because set-aside can be partial); base act's for consolidated texts. Absent for case law or if none.",
       ),
     declared_invalid_by: z
-      .array(z.string().describe('CELEX number of a ruling, e.g. "62018CJ0311".'))
+      .array(z.string())
       .optional()
       .describe(
-        "CELEX numbers of the rulings CELLAR records as declaring this act invalid, in whole or in part, on a reference for a preliminary ruling, sorted; notice names the provisions CELLAR records. Read those rulings before relying on the act, whatever in_force says. The relation eurlex_get_relations names declared_invalid_by; a ruling with no CELEX is listed by its work URI. For a consolidated text, its base act's. Absent for case law, and when none is recorded.",
+        'CELEX (or work URI) of preliminary rulings declaring this act invalid (base act for consolidated texts), sorted; read before relying on the act regardless of in_force. Absent for case law or if none.',
       ),
     confirmed_by: z
-      .array(z.string().describe('CELEX number of a ruling, e.g. "62022CJ0240".'))
+      .array(z.string())
       .optional()
       .describe(
-        'Case law: CELEX numbers of the rulings CELLAR records as confirming this one, sorted: each dismissed an appeal or action against it, as unfounded or inadmissible. The relation eurlex_get_relations names confirmed_by; a ruling with no CELEX is listed by its work URI. Relayed as recorded, so a ruling can carry both confirmed_by and declared_void_by. Absent for legislation, and for case law with none recorded.',
+        'Case law: CELEX (or work URI) of rulings dismissing an appeal/action against this one, sorted (can coexist with declared_void_by); absent for legislation or if none.',
       ),
     date: z
       .string()
       .optional()
-      .describe(
-        `Document date in ISO 8601 format (YYYY-MM-DD). Absent when CELLAR records no real document date — none, or the ${UNDATED_PLACEHOLDER} it records for an undated work.`,
-      ),
+      .describe(`Document date (YYYY-MM-DD); absent if unrecorded or ${UNDATED_PLACEHOLDER}.`),
     eli: z
       .string()
       .optional()
       .describe(
-        'European Legislation Identifier of the work served (e.g. "http://data.europa.eu/eli/reg/2016/679/oj"); a consolidated text carries its own point-in-time ELI (e.g. "http://data.europa.eu/eli/reg/2016/679/2016-05-04"), a corrigendum its own. Absent when CELLAR records none, as for case law, proposals, and national measures.',
+        'ELI URI of the served work (point-in-time for consolidated texts); absent if unrecorded.',
       ),
     oj_reference: z
       .string()
       .optional()
       .describe(
-        'Official Journal reference the act was published under, e.g. "OJ L 119, 4.5.2016, p. 1–88", "OJ 13, 21.2.1962, p. 204–211" (before 1968, no series letter), "OJ L 42I, …" (an issue class other than R), or for act-by-act publication "OJ L, 2024/1689, 12.7.2024" and "OJ C, C/2024/2664, 29.4.2024". Pages are the English edition\'s, or before 1973 the original-language edition\'s; an act also reprinted in a later issue cites the earliest. For a consolidated text, its base act\'s. Absent when CELLAR records no publication.',
+        "Official Journal citation (earliest issue; base act's for consolidated texts); absent if unrecorded.",
       ),
     national_measure: NationalMeasureSchema.optional().describe(
-      'National implementing measure publication citation and notification facts recorded on the served work. Missing facts are omitted; no source URL is inferred.',
+      'National implementing measure publication and notification facts; absent if none.',
     ),
     resource_type: z
       .string()
       .optional()
-      .describe(
-        'Human-readable document type label (e.g. "Regulation", "Directive"). Works with several resource-types (e.g. corrigenda) list all, comma-separated. Absent for some older works.',
-      ),
+      .describe('Document type label(s), comma-separated; absent if unrecorded.'),
     author_institution: z
       .string()
       .optional()
       .describe(
-        'Primary (first) author, by the English label of its CELLAR authority code: an EU institution or body (e.g. "European Parliament", "Court of Justice", "European Union"), a member state on a national implementing measure (e.g. "Netherlands"), an MEP by surname on a parliamentary question (e.g. "VAN MIERT"), "Provisional data" for a consolidated text with no linked base act, or for a national-court decision the deciding court (e.g. "Supremo Tribunal de Justiça"). A code with no English label shows the last segment of its code. Each label is accepted by the author_institution filter of eurlex_search_documents. For co-legislated acts, prefer author_institutions for the complete set. For a consolidated text, the base act\'s (see base_act_celex). Absent when not recorded, and for an AG opinion whose only recorded author is the Advocate General.',
+        "Primary author label (EU body, state, MEP, or national court; base act's for consolidated texts). Prefer author_institutions for co-legislated acts; absent if unrecorded.",
       ),
     author_institutions: z
-      .array(z.string().describe('Author label, as in author_institution.'))
+      .array(z.string())
       .optional()
       .describe(
-        'All authors, labelled as in author_institution and listed once each, for acts adopted by more than one body (e.g. ["European Parliament", "Council of the European Union"]) or signed by several states. Advocates General appear in advocates_general instead. For a consolidated text, the base act\'s. Absent when none recorded.',
+        "All author labels, deduplicated (Advocates General in advocates_general; base act's for consolidated texts); absent if none.",
       ),
     advocates_general: z
-      .array(z.string().describe('Advocate General surname, as CELLAR records it.'))
+      .array(z.string())
       .optional()
       .describe(
-        'Advocates General who delivered this case-law record, by surname as CELLAR records it (e.g. ["Jääskinen"]), sorted. A few Opinions of the Court list several. Absent for legislation and for case law with none recorded.',
+        'Case law: Advocate General surnames, sorted; absent for legislation or if unrecorded.',
       ),
     legal_basis: z
       .array(
@@ -832,60 +1042,50 @@ export const eurlex_get_document = tool('eurlex_get_document', {
             work_uri: z
               .string()
               .describe(
-                'CELLAR work URI of the legal basis act. When celex_number is present, pass either as work_uri or celex_number to eurlex_get_document to fetch that act; a basis with no CELEX is a CELLAR reference that may not resolve to a fetchable work.',
+                'Legal basis CELLAR work URI (may be unfetchable if celex_number is absent).',
               ),
             celex_number: z
               .string()
               .optional()
-              .describe(
-                'CELEX number of the legal basis act (e.g. 12012E016 for TFEU Article 16). Absent when CELLAR records no CELEX for the work.',
-              ),
+              .describe('Legal basis CELEX; absent if unrecorded.'),
           })
-          .describe('A legal basis act: its CELLAR work URI plus its CELEX number when recorded.'),
+          .describe('Legal basis work.'),
       )
       .optional()
-      .describe(
-        "Legal basis acts for this work — for a consolidated text, its base act's. Absent when none are recorded.",
-      ),
+      .describe("Legal basis acts (base act's for consolidated texts); absent if none."),
     eurovoc_subjects: z
       .array(
         z
           .object({
             concept_uri: z
               .string()
-              .describe(
-                'EuroVoc concept URI (http://eurovoc.europa.eu/{id}), the exact value the eurovoc_concept filter of eurlex_search_documents accepts.',
-              ),
+              .describe('EuroVoc concept URI (http://eurovoc.europa.eu/{id}).'),
             label: z
               .string()
               .optional()
-              .describe(
-                'EuroVoc preferred label in the requested language. Absent when the concept has no label in that language.',
-              ),
+              .describe('Preferred label in requested language; absent if unavailable.'),
           })
-          .describe('An EuroVoc subject: its concept URI plus its preferred label when available.'),
+          .describe('EuroVoc subject.'),
       )
       .optional()
-      .describe(
-        "EuroVoc subject classifications — for a consolidated text, its base act's. Absent when none are recorded.",
-      ),
+      .describe("EuroVoc subjects (base act's for consolidated texts); absent if none."),
     in_force: z
       .boolean()
       .optional()
       .describe(
-        'Whether the act is currently in force — for a consolidated text, whether its base act is. When false, repealed_by, entry_into_force, end_of_validity, declared_void_by, and declared_invalid_by give the reason where CELLAR records one: an explicit repeal, an entry into force still ahead, an end of validity — past for an expired act, possibly still ahead for one not yet in force — or a court ruling. Some acts not in force carry none of them. True does not rule out a ruling: an act can stay flagged in force after one voids it or part of it.',
+        'Whether the act (or consolidated base act) is in force. When false, check repealed_by, entry_into_force, end_of_validity, declared_void_by, declared_invalid_by; true does not rule out a voiding ruling. Absent if unrecorded; absent does not mean false.',
       ),
     repealed_by: z
-      .array(z.string().describe('CELEX number of a repealing act.'))
+      .array(z.string())
       .optional()
       .describe(
-        "CELEX numbers of the acts that explicitly repeal this one, the relation eurlex_get_relations names repealed_by (implicit repeals are listed there as implicitly_repealed_by). Present only when in_force is false; for a consolidated text, its base act's.",
+        "CELEX of explicitly repealing acts (base act's for consolidated texts); present only when in_force is false.",
       ),
     entry_into_force: z
       .string()
       .optional()
       .describe(
-        "Earliest entry-into-force date (YYYY-MM-DD) of an act not yet in force, the first date in dates_of_effect. Present only when in_force is false and that date is after today (UTC); for a consolidated text, its base act's. Every recorded date, typed, is in dates_of_effect.",
+        "Earliest future entry-into-force date (YYYY-MM-DD); present only when in_force is false and date is after today UTC (base act's for consolidated texts).",
       ),
     dates_of_effect: z
       .array(
@@ -896,32 +1096,32 @@ export const eurlex_get_document = tool('eurlex_get_document', {
               .enum(EFFECT_TYPE_VALUES)
               .optional()
               .describe(
-                'What takes effect on that date: "entry_into_force", "application", "partial_application", "provisional_application", "takes_effect", or "takes_partial_effect". "partial_application" is a date from which only some of the act\'s provisions apply; the clause in provision says which. Absent when CELLAR records no type, or one outside these.',
+                'Effect type ("entry_into_force", "application", "partial_application", "provisional_application", "takes_effect", "takes_partial_effect"); absent if unrecorded.',
               ),
             provision: z
               .string()
               .optional()
               .describe(
-                'The clause of the act that sets the date — e.g. "Article 113(a)", "Sole article", "Annex II", "Point 3" — numbered as CELLAR records it, so "Article 93.1" in an EU act is Article 93(1). Read it for which provisions the date covers. Absent when CELLAR names no single clause of the act: none at all, another act, an OJ reference, several provisions, or the text as a whole.',
+                'Clause setting the date (e.g. "Article 113(a)"); absent if no single clause is named.',
               ),
           })
-          .describe('One date of effect.'),
+          .describe('Date of effect.'),
       )
       .optional()
       .describe(
-        `Every date of effect CELLAR records for the act, sorted by date, one entry per date, type, and provision (a date can carry several, e.g. entry into force and application), whether past or ahead and whatever in_force says. An act that applies in stages records its general date of application as application and each date from which only some provisions apply as partial_application. A stage CELLAR records with no date (${NO_DATE_VALUES}) is left out. CELLAR's dates can lag an amending act that moves one: the current consolidated version (current_consolidated_celex) states the dates that apply, and notice names an amending act that changed an article setting a listed date. For a consolidated text, its base act's. Absent when none is recorded.`,
+        `Recorded dates of effect, sorted (${NO_DATE_VALUES} omitted; base act's for consolidated texts). May lag amendments—check current_consolidated_celex and notice. Absent if none.`,
       ),
     end_of_validity: z
       .string()
       .optional()
       .describe(
-        `Date (YYYY-MM-DD) the act's validity ends or ended: past for an expired act, and possibly in the future for one not yet in force (read it with entry_into_force), so on its own it does not mean the act expired. It can equal the date the act entered into force when a ruling voided the act (declared_void_by, declared_invalid_by). Present only when in_force is false and CELLAR records an actual date rather than its open-ended 9999-12-31 or a value for no date (${NO_DATE_VALUES}); for a consolidated text, its base act's.`,
+        `Validity end date (YYYY-MM-DD); present only when in_force is false and a real date is recorded (excludes 9999-12-31, ${NO_DATE_VALUES}; can be future or equal entry_into_force if voided; base act's for consolidated texts).`,
       ),
     transposition_deadlines: z
-      .array(z.string().describe('Deadline (YYYY-MM-DD).'))
+      .array(z.string())
       .optional()
       .describe(
-        `A directive's deadlines for transposition into national law, sorted; a deadline CELLAR records with no date (${NO_DATE_VALUES}) is left out. For a consolidated text, its base act's. Absent when none is recorded.`,
+        `Directive transposition deadlines (YYYY-MM-DD), sorted (${NO_DATE_VALUES} omitted; base act's for consolidated texts); absent if none.`,
       ),
     procedures: z
       .array(
@@ -929,198 +1129,166 @@ export const eurlex_get_document = tool('eurlex_get_document', {
           .object({
             reference: z
               .string()
-              .describe(
-                'Procedure reference: year, number, and procedure type, e.g. "2021/0106(COD)" (COD ordinary legislative procedure, CNS consultation, NLE non-legislative), the number as CELLAR writes it (e.g. "2011/341A(COD)"). eurlex_lookup_celex resolves it to the act that initiated the procedure. A reference CELLAR records in another shape (e.g. "2008/0073/") is returned as recorded.',
-              ),
+              .describe('Procedure reference (e.g. "2021/0106(COD)"), as recorded.'),
             status: z
               .enum(PROCEDURE_STATUS_VALUES)
               .optional()
               .describe(
-                'Where the procedure stands, from the flag CELLAR sets on it: "adopted", "withdrawn" (the proposal was withdrawn), "pending" (no outcome yet), or "not_adopted". Absent when CELLAR sets none, or more than one (some older procedures are flagged both adopted and withdrawn); an absent status is not "pending".',
+                'Procedure status ("adopted", "withdrawn", "pending", "not_adopted"); absent if unset or conflicting (not "pending").',
               ),
             withdrawal_date: z
               .string()
               .optional()
               .describe(
-                'Date the proposal was withdrawn (YYYY-MM-DD). Present when CELLAR flags the procedure withdrawn and records the date.',
+                'Proposal withdrawal date (YYYY-MM-DD); present when withdrawn with a recorded date.',
               ),
             adopted_acts: z
-              .array(z.string().describe('CELEX number of an act the procedure produced.'))
+              .array(z.string())
               .optional()
-              .describe(
-                'CELEX numbers of the acts the procedure produced, sorted — fetch each with eurlex_get_document. Present whatever the status; absent when CELLAR links no act with a CELEX.',
-              ),
+              .describe('CELEX of acts produced by this procedure, sorted; absent if none.'),
           })
-          .describe('One interinstitutional procedure.'),
+          .describe('Interinstitutional procedure.'),
       )
       .optional()
       .describe(
-        "The interinstitutional (legislative) procedures the act belongs to, sorted by reference: a proposal's own procedure, or the procedure that adopted an act. A work can belong to several. Distinct from procedure_types, which classifies a court case. For a consolidated text, its base act's. Absent when the act belongs to none, as for case law and acts that predate CELLAR's procedure records.",
+        "Interinstitutional legislative procedures, sorted (base act's for consolidated texts). Distinct from procedure_types (court cases). Absent if none.",
       ),
     corrigenda: z
       .array(
         z
           .object({
-            celex_number: z
-              .string()
-              .describe(
-                'CELEX number of the corrigendum (e.g. "32016R0679R(02)") — fetch it with eurlex_get_document.',
-              ),
+            celex_number: z.string().describe('Corrigendum CELEX (e.g. "32016R0679R(02)").'),
             date: z
               .string()
               .optional()
               .describe(
-                `Date of the corrigendum (YYYY-MM-DD). Absent when CELLAR records no real date — none, or one of its values for no date (${NO_DATE_VALUES}).`,
+                `Corrigendum date (YYYY-MM-DD); absent if unrecorded or ${NO_DATE_VALUES}.`,
               ),
             languages: z
-              .array(z.string().describe('Two-letter EUR-Lex language code, e.g. "DE".'))
-              .describe(
-                'The language versions the corrigendum is published in, and so corrects, as the two-letter codes language takes, sorted (e.g. ["DE", "ET", "HU", "IT"]). A language outside the 24 EUR-Lex languages is left out, so an empty list means CELLAR records none of the 24 on it.',
-              ),
+              .array(z.string())
+              .describe('Published two-letter EUR-Lex language codes (out of the 24), sorted.'),
           })
-          .describe('One corrigendum correcting the work served.'),
+          .describe('Corrigendum correcting the served work.'),
       )
       .optional()
       .describe(
-        "The corrigenda CELLAR records as correcting the work served, sorted by CELEX, each with its date and languages; notice names those correcting the language served. The text served may not reflect a corrigendum: read it before relying on the wording it corrects. Absent when CELLAR records none; for a consolidated text, which no corrigendum corrects; for case law, whose rectification orders eurlex_get_relations lists under corrected_by; and when CELLAR did not answer the read, which notice then says. A corrigendum CELLAR links to the act by its CELEX alone is not listed: eurlex_search_documents with include_corrigenda finds it by the act's CELEX.",
+        'Corrigenda linked in CELLAR, sorted (served text may not incorporate them; check notice for served-language hits). Absent for consolidated texts, case law, none recorded, or failed lookup.',
       ),
     base_act_celex: z
       .string()
       .optional()
       .describe(
-        "CELEX of the base act a consolidated text consolidates (e.g. 32024R1689), linked through CELLAR rather than derived from the consolidated CELEX. Its authors, in-force status, legal basis, and EuroVoc subjects are reported here in place of the consolidation's own. Absent for a base act, and for a consolidated text whose base act is unlinked or carries no CELEX.",
+        'Base act CELEX for a consolidated text (its authors, in_force, legal_basis, and subjects are reported here); absent for base acts or unlinked consolidations.',
       ),
     is_superseded: z
       .boolean()
       .optional()
       .describe(
-        'Whether a newer consolidated version (an unofficial reading aid merging later amendments) than the text served is in effect, so this text may lack those amendments. False when the text served is the newest consolidated version in effect (check notice for any later amending acts after consolidated_as_of not yet merged into it), or a consolidated version dated after it that does not apply yet. Not a repeal/replacement signal — the base act remains the law and may still be in force (see in_force). Present whenever the act has a consolidated version in effect; absent otherwise.',
+        'True if a newer in-effect consolidated version exists (reading aid, not a repeal signal); false if served text is newest in effect or future-dated. Present when an in-effect consolidation exists.',
       ),
     current_consolidated_celex: z
       .string()
       .optional()
       .describe(
-        'CELEX of the act\'s newest consolidated version in effect (e.g. 02014R0833-20260424) — fetch it with eurlex_get_document, or pass resolve "current_consolidated". A consolidation dated in the future is never this version. Present whenever is_superseded is.',
+        'Newest in-effect consolidated version CELEX (never future-dated); present whenever is_superseded is.',
       ),
     consolidated_as_of: z
       .string()
       .optional()
       .describe(
-        'Consolidation date of current_consolidated_celex in ISO 8601 (YYYY-MM-DD). Present whenever is_superseded is.',
+        'Consolidation date (YYYY-MM-DD) of current_consolidated_celex; present whenever is_superseded is.',
       ),
     requested_celex: z
       .string()
       .optional()
       .describe(
-        'The originally requested CELEX, echoed when resolve "current_consolidated" served a different consolidated version, including one served in place of a consolidated CELEX that names no work. celex_number holds the CELEX actually served. Absent when the served work is the one requested.',
+        'Originally requested CELEX when resolve "current_consolidated" served a different version; absent otherwise.',
       ),
     content: z
       .string()
       .optional()
       .describe(
-        `Body content of the act in the requested format and language. In "paged" mode this is the requested window; in "full" mode it starts at zero; under select it is the matched sections joined in document order, each source character once — a section inside another selected section (an article in a selected chapter) is carried inside the enclosing one. Every one is capped at ${MAX_CONTENT_LIMIT} characters. Omitted in "metadata_only" mode, when the window is empty, or when content is unavailable.`,
+        `Body text in requested format/language (window in paged/full, joined slices in select), capped at ${MAX_CONTENT_LIMIT} chars; absent in metadata_only, empty window, or unavailable.`,
       ),
-    content_mode: z
-      .string()
-      .describe('Content mode applied to this response: "metadata_only", "paged", or "full".'),
+    content_mode: z.string().describe('Applied content mode: "metadata_only", "paged", or "full".'),
     content_available: z
       .boolean()
-      .describe(
-        'Whether body content was fetched from EUR-Lex. False in "metadata_only" mode (no fetch attempted) — use content_mode to distinguish "not requested" from "unavailable upstream".',
-      ),
+      .describe('True if body content was fetched (false in metadata_only—check content_status).'),
     content_status: z
       .enum(['not_requested', 'available', 'unavailable'])
-      .describe(
-        'Body resolution status: "not_requested" for metadata-only calls, "available" when a body was resolved, or "unavailable" after ordinary resolution attempts returned no usable body.',
-      ),
+      .describe('Body resolution status: "not_requested", "available", or "unavailable".'),
     content_unavailability_reason: z
       .enum(['no_representation', 'upstream_failure', 'multipart_incomplete'])
       .optional()
       .describe(
-        'Why content_status is "unavailable": no representation exists (available_languages then names the languages the work is held in), the upstream request failed, or a multipart Formex body could not be assembled completely.',
+        'Why content_status is "unavailable": "no_representation", "upstream_failure", or "multipart_incomplete".',
       ),
     available_languages: z
-      .array(z.string().describe('Two-letter EUR-Lex language code, e.g. "DE".'))
+      .array(z.string())
       .optional()
       .describe(
-        'On a "no_representation" miss only: the languages CELLAR holds the served work in, as the two-letter codes language takes, sorted — empty when it holds the work in none of them. Holding a language does not mean holding a body in every format: when a language this call tried (the requested one, and EN after a fallback) is listed, it is the requested format that is missing there. Absent on any other outcome, and when CELLAR did not answer the lookup or refused it.',
+        'Two-letter languages CELLAR holds on "no_representation" miss only (empty if none; does not guarantee requested format); absent otherwise or if lookup failed.',
       ),
     content_omissions: z
       .object({
         tables: z
           .number()
           .int()
-          .describe(
-            'Number of missing-table markers in the full source body, independent of the returned window. 0 when only images are missing.',
-          ),
+          .describe('Missing-table markers across full source body (0 if only images omitted).'),
         images: z
           .number()
           .int()
           .optional()
           .describe(
-            'Number of embedded images, such as formulas, a "markdown" body marks "image not shown", counted across the full source. Absent when there are none, and in "html" and "xml".',
+            'Embedded images marked "image not shown" in markdown body; absent if none or in html/xml.',
           ),
       })
       .optional()
-      .describe(
-        'Known omissions; an available body can still omit substantive tables, formulas, or figures.',
-      ),
+      .describe('Known table/image omissions in an available body; absent if none.'),
     alternative_representations: z
       .array(
         z
           .object({
-            format: z.literal('pdf').describe('Alternative format advertised by CELLAR.'),
-            language: z.string().describe('Language of this representation.'),
-            url: z.string().describe('CELLAR-advertised stream URL for this work and language.'),
+            format: z.literal('pdf').describe('Alternative format ("pdf").'),
+            language: z.string().describe('Representation language.'),
+            url: z.string().describe('CELLAR stream URL.'),
           })
-          .describe('One explicitly advertised PDF stream.'),
+          .describe('Advertised PDF stream.'),
       )
       .optional()
       .describe(
-        'Verified alternative PDF stream locations; no claim that they contain every omitted table or image.',
+        'Advertised PDF stream URLs (no guarantee they contain omitted tables/images); absent if none.',
       ),
     content_offset: z
       .number()
       .int()
       .optional()
-      .describe(
-        'Character offset where the returned contiguous window begins. Present in "paged" and "full" modes. Absent for outline and select responses, whose content is not a contiguous span — read selected_sections for each matched section\'s own offset.',
-      ),
+      .describe('Start char offset of contiguous window (paged/full); absent for outline/select.'),
     content_chars_returned: z
       .number()
       .int()
       .optional()
-      .describe(
-        'Number of UTF-16 code units returned in this response (equals content length). Present when a body was fetched and available.',
-      ),
+      .describe('UTF-16 code units returned in content; absent if unavailable.'),
     content_chars_total: z
       .number()
       .int()
       .optional()
-      .describe(
-        'Total character length of the full document body. Present when content was fetched and available; use with content_offset to page through the entire act.',
-      ),
+      .describe('Total UTF-16 length of full body; absent if unavailable.'),
     has_more: z
       .boolean()
       .describe(
-        'True when body content exists beyond the returned contiguous window. Continue in "paged" mode with offset = content_offset + content_chars_returned until false. Always false in "metadata_only" mode, and always false for outline and select responses, where that recipe cannot resume across disjoint slices — a cut selection is disclosed through the truncated enrichment instead.',
+        'True if body continues past contiguous window (resume at content_offset + content_chars_returned). Always false for metadata_only, outline, and select (check truncated).',
       ),
-    language: z.string().describe('Language code of the returned content.'),
+    language: z.string().describe('Effective content language code.'),
     requested_language: z
       .string()
       .optional()
-      .describe(
-        'Originally requested language code when English fallback changed the effective language reported in language.',
-      ),
+      .describe('Originally requested language when English fallback occurred; absent otherwise.'),
     language_fallback: z
       .string()
       .optional()
-      .describe(
-        'Human-readable note explaining the fallback that occurred (e.g. "Requested FR content unavailable; returned EN"). Present only when a fallback happened.',
-      ),
-    content_format: z
-      .string()
-      .describe('Format of the returned content: "html", "markdown", or "xml".'),
+      .describe('Note explaining language fallback; absent if none occurred.'),
+    content_format: z.string().describe('Returned format: "html", "markdown", or "xml".'),
     outline: z
       .array(
         z
@@ -1128,104 +1296,73 @@ export const eurlex_get_document = tool('eurlex_get_document', {
             kind: z
               .string()
               .describe(
-                'Structural unit kind: "chapter", "section", "article", "annex", or "recital" in an act; "heading" or "operative_part" in case law.',
+                'Unit kind ("chapter", "section", "article", "annex", "recital"; or "heading", "operative_part" in case law).',
               ),
             number: z
               .string()
               .describe(
-                'Numbering token, the same in every language (e.g. "17", "6A", "IV" — Roman numerals in Latin letters, French "premier" as "1"); empty for a lone unnumbered annex. A recital entry covering a run reads as a range, first–last (e.g. "1–173"), unless include_recitals is true. A case-law heading is numbered by its 1-based position, the number select.headings takes; empty for the operative part.',
+                'Language-independent token (e.g. "17", "IV", "1–173", 1-based heading index; empty for unnumbered annex/operative part).',
               ),
             label: z
               .string()
-              .describe(
-                'Human label in English whatever the language and format, e.g. "Article 17", "CHAPTER IV", "Recitals 1–173" — the form selection.matched reports; only an xml article with no number to read keeps its own heading text. A case-law heading keeps its text as served (e.g. "Legal context", "Sur les dépens"); the operative part is "Operative part".',
-              ),
-            title: z.string().optional().describe('Descriptive title where the act supplies one.'),
-            offset: z
-              .number()
-              .int()
-              .describe(
-                'Character offset of the heading in the full body of the requested format — pass as offset in a paged call to read from here.',
-              ),
+              .describe('English label (e.g. "Article 17") or served case-law heading text.'),
+            title: z.string().optional().describe('Heading title; absent if none.'),
+            offset: z.number().int().describe('Char offset in full body for paged reads.'),
           })
-          .describe('One detected heading, addressable by its character offset into the body.'),
+          .describe('Detected heading.'),
       )
       .optional()
       .describe(
-        'Structural outline of the act. Present only when outline is true; an empty array means no structure was detected.',
+        'Structural outline when outline is true (empty if none detected); absent otherwise.',
       ),
     selection: z
       .object({
-        requested: z
-          .array(z.string())
-          .describe(
-            'Section descriptors requested, in English whatever the language, e.g. ["Article 17", "CHAPTER IV"], or ["Heading 2", "Operative part"] for case law.',
-          ),
-        matched: z
-          .array(z.string())
-          .describe(
-            'Labels of the sections located in the body, in document order, as in the outline — in English whatever the language and format, except a case-law heading, which keeps its text as served.',
-          ),
-        missed: z
-          .array(z.string())
-          .describe('Requested section descriptors that could not be located.'),
+        requested: z.array(z.string()).describe('Requested section descriptors.'),
+        matched: z.array(z.string()).describe('Matched section labels in document order.'),
+        missed: z.array(z.string()).describe('Unmatched requested descriptors.'),
         sections_in_content: z
           .number()
           .int()
           .optional()
           .describe(
-            `Present only when the ${MAX_CONTENT_LIMIT}-character cap cut the joined sections: how many selected_sections entries, counted in order, content holds text of. The last of them may be cut short; every later entry is absent from content and is read through its own address.`,
+            `Count of selected_sections present in content when capped at ${MAX_CONTENT_LIMIT} chars (last may be cut); absent if uncapped.`,
           ),
       })
       .optional()
       .describe(
-        `Outcome of a structural selection. Present only when select was used; content holds the matched sections joined in document order, a nested section's text once inside its enclosing section, capped at ${MAX_CONTENT_LIMIT} characters. When the cap cuts the join, a trailing matched section may be partly or wholly absent from content — sections_in_content counts the selected_sections content holds, and selected_sections gives each one's own address.`,
+        `Structural selection summary when select was used (joined slices capped at ${MAX_CONTENT_LIMIT} chars; see selected_sections for per-section addresses); absent otherwise.`,
       ),
     selected_sections: z
       .array(
         z
           .object({
-            label: z
-              .string()
-              .describe(
-                'Section label as in the outline, e.g. "Article 17", or a case-law heading\'s served text.',
-              ),
-            offset: z
-              .number()
-              .int()
-              .describe(
-                'Character offset of the section in the full body of the requested format — pass as offset in a paged call to read it.',
-              ),
-            chars: z
-              .number()
-              .int()
-              .describe(
-                'Characters the section spans in the source body — pass as limit alongside offset to read exactly this section. A section longer than the maximum window is read by paging forward from offset instead.',
-              ),
+            label: z.string().describe('Section label as in outline.'),
+            offset: z.number().int().describe('Section start char offset in full body.'),
+            chars: z.number().int().describe('Section char length in full body.'),
           })
-          .describe('One selected section, addressable on its own through the paging floor.'),
+          .describe('Addressable selected section.'),
       )
       .optional()
       .describe(
-        'Source address of each distinct section the selection located, in document order. Present only when select was used. A section nested inside another selected section keeps its own entry, though its text appears in content only once, inside the enclosing section. A selection is a set of slices, not a contiguous window, so these addresses — not content_offset — are how a caller navigates one; every section stays individually reachable even when the cap cut its text.',
+        'Per-section source addresses in document order when select was used (nested sections keep entries though text appears once); absent otherwise.',
       ),
     structure_detected: z
       .boolean()
       .optional()
       .describe(
-        'Whether any structure was parsed from the body. Present when outline or select was used; false means no detectable chapter/article/annex structure, or for case law no section heading or operative part — read it via offset/limit or content_mode "full".',
+        'Whether structure (or numbered paragraphs for select.paragraphs) was parsed; present when outline or select was used.',
       ),
   }),
 
   enrichment: {
-    truncated: z.boolean().optional().describe('True when the returned body window was capped.'),
-    shown: z.number().int().optional().describe('Number of body characters returned.'),
-    cap: z.number().int().optional().describe('Maximum body characters allowed in the window.'),
+    truncated: z.boolean().optional().describe('True when returned content was capped.'),
+    shown: z.number().int().optional().describe('Body characters returned.'),
+    cap: z.number().int().optional().describe('Applied character window cap.'),
     notice: z
       .string()
       .optional()
       .describe(
-        'How to retrieve the remaining document content and any offset or limit adjustment to preserve a complete character; when CELLAR records rulings annulling the act or declaring it invalid, each one\'s CELEX and the provisions recorded; when select.annexes asked for "ANNEX" on an act whose annexes are numbered, which numbers select one; when work_uri names an expression, manifestation, or item, or is an alias of a work or of one of those, the work it names and any consolidated version served in its place (and any other work CELLAR records the alias for), naming the work served when the work_uri names a copy whose CELEX resolves to another; when a work_uri carries several CELEX numbers, how many it carries and which one was served; when no consolidated version is in effect yet, that the consolidated text served does not apply yet, or that resolve "current_consolidated" served the base act; when resolve "current_consolidated" served a consolidated version in place of a consolidated CELEX that names no work, which version, of which act; when serving current_consolidated_celex and CELLAR records later amending acts after consolidated_as_of (or fails to answer that check), each unmerged amending act\'s CELEX, effective date, and in-force or pending status; when an amending act changed an article setting a date listed in dates_of_effect, that act\'s CELEX and the article, since CELLAR may not have updated the date, with where to confirm it; when corrigenda correct the language served (after any English fallback, or the language requested when no body was served), each one\'s CELEX; and, when CELLAR did not answer the corrigenda read, that the corrigenda were left out.',
+        'Optional runtime note on paging, voiding rulings, deleted Formex provisions, selection ambiguities, alias/consolidation resolution, unmerged amendments, or corrigenda; absent otherwise.',
       ),
     limit_clamp: limitClampEnrichment,
   },
@@ -1242,28 +1379,28 @@ export const eurlex_get_document = tool('eurlex_get_document', {
     {
       reason: 'invalid_identifier_args',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'None of celex_number, eli_uri, or work_uri was provided, or more than one was.',
+      when: 'None or more than one of celex_number, eli_uri, and work_uri was provided.',
       recovery: 'Provide exactly one of celex_number, eli_uri, or work_uri.',
     },
     {
       reason: 'not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The CELEX, ELI, or work URI resolves to no fetchable work — the work is absent from the corpus, the work URI names a CELLAR resource that is no work (a EuroVoc concept or an authority-table entry, whose error names what to pass in its place), or the CELLAR work (for an expression, manifestation, or item URI, or an alias of a work or of one of those, the work it names) carries no CELEX number. A celex_number one numbering convention away from a CELEX CELLAR holds — a consolidated CELEX with no date or a date no version carries, a (nn) suffix missing or extra, a number not zero-padded to four digits, or to three for a Lisbon treaty article — fails with each held CELEX named in the message and in data.held_celex, unless resolve "current_consolidated" serves one.',
+      when: 'Identifier resolves to no fetchable work or work has no CELEX; near-miss CELEX conventions populate data.held_celex.',
       recovery:
         'Verify the identifier with eurlex_lookup_celex; a CELLAR work with no CELEX cannot be fetched as a document.',
     },
     {
       reason: 'content_challenge',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'The primary content response is an AWS WAF bot-challenge interstitial rather than legal text.',
+      when: 'Content response was an AWS WAF challenge or CELLAR HTTP 202 throttle.',
       recovery:
-        'Retry shortly, or use content_mode "metadata_only" while the content host challenge persists.',
+        'Retry shortly (wait about a minute when throttled with HTTP 202), or use content_mode "metadata_only" while the content host challenge persists.',
       thrownBy: 'service',
     },
     {
       reason: 'sparql_error',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'CELLAR rejected a query this call sent to resolve the identifier or read its metadata. The same call fails the same way again.',
+      when: 'CELLAR rejected a metadata/resolution query.',
       recovery:
         'Fetch the act by celex_number in place of eli_uri or work_uri, or confirm the identifier with eurlex_lookup_celex first.',
       thrownBy: 'service',
@@ -1271,15 +1408,24 @@ export const eurlex_get_document = tool('eurlex_get_document', {
     {
       reason: 'sparql_timeout',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: "A query this call sent to CELLAR ran past the time budget the call's queries share (retryable: CELLAR's response time varies, so a later call can finish), or CELLAR refused it as too costly to run (not retryable: the same query is refused again). Neither is retried within the call, apart from one re-send, inside the same budget, of a lookup CELLAR leaves unanswered for 20 s.",
+      when: 'Query exceeded shared time budget (retryable) or CELLAR cost limit (not retryable).',
       recovery:
         "When the error is retryable, call again shortly: whether the call's queries finish inside their time budget turns on CELLAR's response time, not on the request.",
       thrownBy: 'service',
     },
     {
+      reason: 'sparql_unavailable',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'CELLAR outage, network failure, non-JSON body, or HTTP 202 throttle.',
+      recovery:
+        'Retry shortly if CELLAR had a temporary outage; if throttled (HTTP 202), wait about a minute before calling again.',
+      retryable: true,
+      thrownBy: 'service',
+    },
+    {
       reason: 'request_too_large',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A query built from celex_number, eli_uri, or work_uri is over the 8,192 bytes CELLAR accepts in one request, which only a value hundreds of characters longer than any CELEX, ELI, or CELLAR URI reaches. It is refused before it is sent.',
+      when: "Query from celex_number, eli_uri, or work_uri exceeds CELLAR's 8,192 bytes limit.",
       recovery:
         "Pass celex_number, eli_uri, or work_uri as CELLAR writes it: no CELEX, ELI, or work URI is long enough to reach CELLAR's 8,192-byte request limit, so a value this long names no work.",
       thrownBy: 'service',
@@ -1832,6 +1978,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
       legal_basis?: { work_uri: string; celex_number?: string }[];
       eurovoc_subjects?: { concept_uri: string; label?: string }[];
       in_force?: boolean;
+      declared_void_by_set_aside?: SetAsideVoidingRuling[];
       declared_invalid_by?: string[];
       repealed_by?: string[];
       entry_into_force?: string;
@@ -1888,6 +2035,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
     // requested.
     const servedLanguage = body?.language ?? language;
     const servedTitle = (servedLanguage !== 'EN' && metaResult.languageTitle) || metaResult.title;
+    let parsedAdvocateGeneral: string | undefined;
     if (metaResult.title && isCaseLawCelex(servedCelex)) {
       /**
        * A case-law title is CELLAR's "#"-joined segments (#117), decomposed by the
@@ -1897,8 +2045,9 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
        * language. The title becomes the parties (or the court/AG descriptor of a
        * case with none) only when every segment was placed and the descriptor's
        * date is the record's, so nothing the raw string carries is lost; otherwise
-       * the raw English title stays. The court, date, type, and Advocate General
-       * are already fields of their own.
+       * the raw English title stays. The court, date, and type are fields of their
+       * own; `parsed.advocateGeneral` serves as fallback when CELLAR links no AG
+       * agent (#267).
        */
       const parsed = parseCaseLawTitle(metaResult.title, metaResult.date);
       result.title = (parsed.complete && parsed.displayTitle) || metaResult.title;
@@ -1906,6 +2055,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
       if (parsed.referringCourt) result.referring_court = parsed.referringCourt;
       if (parsed.subjectMatter) result.subject_matter = parsed.subjectMatter;
       if (parsed.caseReference) result.case_reference = parsed.caseReference;
+      parsedAdvocateGeneral = parsed.advocateGeneral;
     } else if (servedTitle) {
       result.title = servedTitle;
     }
@@ -1924,6 +2074,8 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
     }
     if (metaResult.agents.advocatesGeneral.length > 0) {
       result.advocates_general = metaResult.agents.advocatesGeneral;
+    } else if (parsedAdvocateGeneral) {
+      result.advocates_general = [parsedAdvocateGeneral];
     }
     if (metaResult.legalBases.length > 0) result.legal_basis = metaResult.legalBases;
     if (metaResult.eurovoc.length > 0) result.eurovoc_subjects = metaResult.eurovoc;
@@ -2032,8 +2184,14 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
     /** Uncapped size of a structural selection, set only when the cap cut it. */
     let selectedCharsBeforeCap: number | undefined;
     let windowNotice: string | undefined;
+    /** Deleting acts overlapping a returned consolidated XML window or selection (#269). */
+    let deletedXmlNotice: string | undefined;
+    /** Other matching headings when a `select` number matched multiple headings (#276). */
+    let duplicateNotice: string | undefined;
     /** The numbered annexes a missed "ANNEX" selector could have meant (#156). */
     let annexNotice: string | undefined;
+    /** Guidance when `select.paragraphs` runs on legislation, an unanchored body, or invalid ranges (#280). */
+    let paragraphNotice: string | undefined;
 
     if (body) {
       if (body.contentOmissions) result.content_omissions = body.contentOmissions;
@@ -2071,7 +2229,13 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
         // xml body carries its own markup and is parsed here.
         const structure = () =>
           body.headings
-            ? { headings: body.headings, boundaries: body.boundaries ?? [] }
+            ? {
+                headings: body.headings,
+                boundaries: body.boundaries ?? [],
+                paragraphs: body.paragraphs,
+                rankedBoundaries: body.rankedBoundaries,
+                deletedSpans: undefined,
+              }
             : readDocumentStructure(servedCelex, full, format, body.language);
 
         if (input.outline) {
@@ -2098,14 +2262,27 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
           // truncated enrichment, and selected_sections carries each section's own
           // source address so every one stays individually reachable through the
           // paging floor (#12).
-          const { headings: located, boundaries } = structure();
-          result.structure_detected = located.length > 0;
+          const {
+            headings: located,
+            boundaries,
+            paragraphs = [],
+            rankedBoundaries,
+            deletedSpans,
+          } = structure();
+          const selectSelectors = input.select as SectionSelectors;
+          const requestedParagraphs = Boolean(
+            selectSelectors.paragraphs?.replaceAll(',', '').trim(),
+          );
+          result.structure_detected =
+            located.length > 0 || (requestedParagraphs && paragraphs.length > 0);
           const selection = extractSections(
             full,
             located,
-            input.select as SectionSelectors,
+            selectSelectors,
             body.language,
             boundaries,
+            rankedBoundaries,
+            paragraphs,
           );
           result.selection = {
             requested: selection.requested,
@@ -2114,12 +2291,30 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
           };
           result.selected_sections = selection.sections;
           result.has_more = false;
+          if (selection.duplicateMatches?.length) {
+            duplicateNotice = duplicateSelectionNotice(selection.duplicateMatches);
+          }
           // "ANNEX" alone names a lone unnumbered annex; on an act whose annexes
           // are numbered it misses, so name the numbers that select one (#156).
           const numberedAnnexes = located.filter((h) => h.kind === 'annex' && h.number);
           if (selection.missed.includes('ANNEX') && numberedAnnexes[0]) {
             const labels = [...new Set(numberedAnnexes.map((h) => h.label))].join(', ');
             annexNotice = `No lone unnumbered annex matches "ANNEX": this act's annexes are numbered (${labels}). Select one by its number, e.g. annexes: "${numberedAnnexes[0].number}".`;
+          }
+          // Explanatory notice when select.paragraphs cannot match (#280): legislation,
+          // unanchored case-law bodies, or inverted/oversized ranges.
+          if (requestedParagraphs) {
+            if (!isCaseLawCelex(servedCelex)) {
+              paragraphNotice =
+                'select.paragraphs applies to case law (sector-6 judgments, orders, and AG opinions), not legislation; use select.articles, select.recitals, or select.chapters, or call with outline: true.';
+            } else if (paragraphs.length === 0) {
+              paragraphNotice =
+                format === 'xml'
+                  ? 'This xml case-law body has no numbered paragraph elements; read it with content_mode "paged" or "full".'
+                  : `This ${format} case-law body has no numbered paragraph anchors; try format "xml" (Formex) or read it with content_mode "paged" or "full".`;
+            } else if (selection.invalidParagraphRanges?.length) {
+              paragraphNotice = `Paragraph ranges must be ascending positive integers spanning at most ${MAX_PARAGRAPH_RANGE} paragraphs (e.g. "14-16"); use content_mode "paged" or "full" for longer spans.`;
+            }
           }
           const windowText = selection.text.slice(
             0,
@@ -2134,13 +2329,28 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
             );
           }
           result.content_chars_returned = windowText.length;
-          if (windowText.length > 0) result.content = windowText;
+          if (windowText.length > 0) {
+            result.content = windowText;
+            if (format === 'xml' && deletedSpans?.length) {
+              const acts = overlappingDeletedActs(
+                deletedSpans,
+                returnedSectionRanges(full, selection.sections, windowText.length),
+              );
+              if (acts !== undefined) deletedXmlNotice = formexDeletedNotice(acts);
+            }
+          }
         } else if (input.content_mode === 'full') {
           const windowText = full.slice(0, codePointBoundary(full, MAX_CONTENT_LIMIT));
           result.content = windowText;
           result.content_offset = 0;
           result.content_chars_returned = windowText.length;
           result.has_more = windowText.length < total;
+          if (format === 'xml' && windowText.length > 0) {
+            const acts = overlappingDeletedActs(parseFormexDeletedSpans(full), [
+              { start: 0, end: windowText.length },
+            ]);
+            if (acts !== undefined) deletedXmlNotice = formexDeletedNotice(acts);
+          }
         } else {
           // Bounded [offset, offset+limit) window over the full body. offset is
           // clamped to the body length so over-paging returns an empty window
@@ -2158,7 +2368,15 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
           result.content_offset = offset;
           result.content_chars_returned = windowText.length;
           result.has_more = offset + windowText.length < total;
-          if (windowText.length > 0) result.content = windowText;
+          if (windowText.length > 0) {
+            result.content = windowText;
+            if (format === 'xml') {
+              const acts = overlappingDeletedActs(parseFormexDeletedSpans(full), [
+                { start: offset, end: offset + windowText.length },
+              ]);
+              if (acts !== undefined) deletedXmlNotice = formexDeletedNotice(acts);
+            }
+          }
         }
       }
     }
@@ -2181,9 +2399,12 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
     const trailingNotice = [
       windowNotice,
       rulingsNotice,
+      deletedXmlNotice,
       omissionNotice,
       gazetteNotice,
+      duplicateNotice,
       annexNotice,
+      paragraphNotice,
       resolvedNotice,
       consolidationNotice,
       ownerNotice,
@@ -2248,6 +2469,15 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
     if (result.declared_void_by) {
       const how = isCaseLawCelex(result.celex_number) ? 'set aside or annulled' : 'annulled';
       lines.push(`**Declared void (${how}) by:** ${escList(result.declared_void_by)}`);
+    }
+    if (result.declared_void_by_set_aside && result.declared_void_by_set_aside.length > 0) {
+      lines.push(
+        `**Annulling rulings set aside on appeal:** ${result.declared_void_by_set_aside
+          .map(
+            ({ ruling, set_aside_by }) => `${esc(ruling)} (set aside by ${escList(set_aside_by)})`,
+          )
+          .join('; ')}`,
+      );
     }
     if (result.declared_invalid_by) {
       lines.push(`**Declared invalid by:** ${escList(result.declared_invalid_by)}`);

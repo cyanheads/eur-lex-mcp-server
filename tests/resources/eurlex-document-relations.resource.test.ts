@@ -5,6 +5,7 @@
 
 import {
   JsonRpcErrorCode,
+  McpError,
   serviceUnavailable,
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
@@ -12,6 +13,7 @@ import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { eurlex_document_relations_resource } from '@/mcp-server/resources/definitions/eurlex-document-relations.resource.js';
 import { escapeSparqlLiteral } from '@/services/cellar-sparql/eli-resolution.js';
+import { BEST_EFFORT_READ_TIMEOUT_MS } from '@/services/cellar-sparql/relation-traversal.js';
 import {
   CELLAR,
   canonicalWork,
@@ -94,11 +96,15 @@ function routeQuery(handlers: {
   adoptedBy?: Row[];
   declaredInvalidBy?: Row[];
   correctedBy?: Row[];
+  baseAct?: string;
 }) {
   return async (q: string): Promise<Row[]> => {
     // Tolerate any unrecognized call shape (e.g. a stray no-arg call from the
     // test harness's async cleanup) — an unmatched query yields no rows.
     if (typeof q !== 'string') return [];
+    if (q.includes('SELECT ?baseCelex WHERE')) {
+      return handlers.baseAct ? [{ baseCelex: { type: 'literal', value: handlers.baseAct } }] : [];
+    }
     if (isResolutionQuery(q)) return resolveRowsFor(q, handlers.resolve);
     if (q.includes('?relatedWork cdm:resource_legal_corrects_resource_legal <')) {
       return handlers.correctedBy ?? [];
@@ -1660,6 +1666,140 @@ describe('eurlex_document_relations_resource', () => {
         ['2024-05-17', '2024-05-17', '2026-10-21'],
       ]);
       expect(relations[0]).not.toHaveProperty('publication_date');
+    });
+  });
+
+  // --- #277: consolidated text base_act_celex ---
+
+  describe('consolidated base_act_celex (#277)', () => {
+    const CONS_GDPR_URI = `${CELLAR}5f2552c2-cc45-11e6-ad7c-01aa75ed71a1`;
+    const CONS_TREATY_URI = `${CELLAR}66ce74de-866e-44e1-9b28-f32e1827bf8c`;
+    const CONS_AGREEMENT_URI = `${CELLAR}7990e7a3-6885-11ea-b735-01aa75ed71a1`;
+    const isBaseQuery = (q: string) => q.includes('SELECT ?baseCelex WHERE');
+
+    it('includes base_act_celex on consolidated texts across sectors (handler and over wire), using BEST_EFFORT_READ_TIMEOUT_MS', async () => {
+      for (const [celex, workUri, baseAct] of [
+        ['02016R0679-20160504', CONS_GDPR_URI, '32016R0679'],
+        ['02003T0000-20040501', CONS_TREATY_URI, '12003T/TXT'],
+        ['02006A0901(01)-20090301', CONS_AGREEMENT_URI, '22006A0901(01)'],
+      ] as const) {
+        mockQuery.mockReset();
+        mockQuery.mockImplementation(
+          routeQuery({ resolve: [makeResolveBinding(workUri)], baseAct }),
+        );
+        const params = eurlex_document_relations_resource.params!.parse({ celexNumber: celex });
+        const result = (await eurlex_document_relations_resource.handler(
+          params,
+          createMockContext({ errors: eurlex_document_relations_resource.errors }),
+        )) as Record<string, unknown>;
+
+        expect(result.base_act_celex).toBe(baseAct);
+        expect(result.relations).toEqual([]);
+        // 1 resolve + 23 relation types + 1 base-act lookup = 25
+        expect(mockQuery).toHaveBeenCalledTimes(25);
+        const baseCall = mockQuery.mock.calls.find((c) => isBaseQuery(c[0] as string));
+        expect(baseCall?.[0]).toContain(
+          `<${workUri}> cdm:act_consolidated_based_on_resource_legal ?baseWork .`,
+        );
+        expect(baseCall?.[2]).toEqual({ timeoutMs: BEST_EFFORT_READ_TIMEOUT_MS });
+      }
+
+      // Wire check for GDPR consolidated text
+      mockQuery.mockReset();
+      mockQuery.mockImplementation(
+        routeQuery({ resolve: [makeResolveBinding(CONS_GDPR_URI)], baseAct: '32016R0679' }),
+      );
+      const { result: read, error } = await readOverWire(
+        'eurlex://document/02016R0679-20160504/relations',
+      );
+      expect(error).toBeUndefined();
+      const wire = JSON.parse(read?.contents[0]?.text ?? '') as Record<string, unknown>;
+      expect(wire.base_act_celex).toBe('32016R0679');
+    });
+
+    it('omits base_act_celex and sends zero extra queries for non-consolidated CELEXes', async () => {
+      mockQuery.mockImplementation(routeQuery({ resolve: [makeResolveBinding(GDPR_WORK_URI)] }));
+      const params = eurlex_document_relations_resource.params!.parse({
+        celexNumber: '32016R0679',
+      });
+      const result = (await eurlex_document_relations_resource.handler(
+        params,
+        createMockContext({ errors: eurlex_document_relations_resource.errors }),
+      )) as Record<string, unknown>;
+
+      expect(result).not.toHaveProperty('base_act_celex');
+      expect(mockQuery).toHaveBeenCalledTimes(24);
+      expect(mockQuery.mock.calls.filter((c) => isBaseQuery(c[0] as string))).toEqual([]);
+    });
+
+    it('omits base_act_celex when missing or lookup degrades, and propagates abort/RequestCancelled/non-McpError', async () => {
+      // Missing base link
+      mockQuery.mockImplementation(routeQuery({ resolve: [makeResolveBinding(CONS_GDPR_URI)] }));
+      const params = eurlex_document_relations_resource.params!.parse({
+        celexNumber: '02016R0679-20160504',
+      });
+      const missing = (await eurlex_document_relations_resource.handler(
+        params,
+        createMockContext({ errors: eurlex_document_relations_resource.errors }),
+      )) as Record<string, unknown>;
+      expect(missing).not.toHaveProperty('base_act_celex');
+
+      // CELLAR failure degrades
+      const baseRoute = routeQuery({ resolve: [makeResolveBinding(CONS_GDPR_URI)] });
+      mockQuery.mockImplementation(async (q: string) => {
+        if (isBaseQuery(q)) throw serviceUnavailable('timeout');
+        return baseRoute(q);
+      });
+      const degraded = (await eurlex_document_relations_resource.handler(
+        params,
+        createMockContext({ errors: eurlex_document_relations_resource.errors }),
+      )) as Record<string, unknown>;
+      expect(degraded).not.toHaveProperty('base_act_celex');
+
+      // Caller abort propagates
+      const controller = new AbortController();
+      mockQuery.mockImplementation(async (q: string) => {
+        if (isBaseQuery(q)) {
+          controller.abort();
+          throw serviceUnavailable('aborted');
+        }
+        return baseRoute(q);
+      });
+      await expect(
+        eurlex_document_relations_resource.handler(
+          params,
+          createMockContext({
+            errors: eurlex_document_relations_resource.errors,
+            signal: controller.signal,
+          }),
+        ),
+      ).rejects.toThrow('aborted');
+
+      // RequestCancelled propagates
+      mockQuery.mockImplementation(async (q: string) => {
+        if (isBaseQuery(q)) {
+          throw new McpError(JsonRpcErrorCode.RequestCancelled, 'cancelled');
+        }
+        return baseRoute(q);
+      });
+      await expect(
+        eurlex_document_relations_resource.handler(
+          params,
+          createMockContext({ errors: eurlex_document_relations_resource.errors }),
+        ),
+      ).rejects.toThrow('cancelled');
+
+      // Non-McpError propagates
+      mockQuery.mockImplementation(async (q: string) => {
+        if (isBaseQuery(q)) throw new TypeError('unexpected');
+        return baseRoute(q);
+      });
+      await expect(
+        eurlex_document_relations_resource.handler(
+          params,
+          createMockContext({ errors: eurlex_document_relations_resource.errors }),
+        ),
+      ).rejects.toThrow('unexpected');
     });
   });
 });

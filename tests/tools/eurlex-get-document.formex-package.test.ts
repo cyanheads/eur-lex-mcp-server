@@ -83,11 +83,33 @@ describe('eurlex_get_document on a zipped Formex package (#108)', () => {
     const { result, text } = await call({ outline: true });
 
     expect(result.content_status).toBe('available');
-    expect(result.outline?.map((h) => h.label)).toEqual(['CHAPTER I', 'Article 1', 'Article 2']);
-    for (const label of ['CHAPTER I', 'Article 1', 'Article 2']) expect(text).toContain(label);
+    expect(result.outline?.map((h) => h.label)).toEqual([
+      'CHAPTER I',
+      'Article 1',
+      'Article 2',
+      'ANNEX I',
+    ]);
+    for (const label of ['CHAPTER I', 'Article 1', 'Article 2', 'ANNEX I']) {
+      expect(text).toContain(label);
+    }
     expect(
       mockFetch.mock.calls.map((c) => (c[1] as { headers: Record<string, string> }).headers.Accept),
     ).toEqual(['application/xml;type=fmx4', ZIP]);
+  });
+
+  it('selects an annex from the zipped Formex package as a complete <ANNEX> element (#273)', async () => {
+    const { result, text } = await call({ select: { annexes: 'I' } });
+
+    expect(result.selection).toEqual({
+      requested: ['ANNEX I'],
+      matched: ['ANNEX I'],
+      missed: [],
+    });
+    expect(result.content?.startsWith('<ANNEX>')).toBe(true);
+    expect(result.content?.endsWith('</ANNEX>')).toBe(true);
+    expect(result.content).toContain('List of Union harmonisation legislation');
+    expect(result.content).not.toContain('</formex-multipart>');
+    expect(text).toContain('ANNEX I — offset');
   });
 
   it('pages the assembled body from the cache with the same total and offsets', async () => {

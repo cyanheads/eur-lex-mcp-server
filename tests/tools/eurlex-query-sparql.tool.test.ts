@@ -563,7 +563,7 @@ describe('eurlex_query_sparql', () => {
     const shape = eurlex_query_sparql.enrichment as Record<string, { description?: string }>;
     expect(shape.truncated?.description).toMatch(/ORDER BY[^.]*OFFSET/);
     expect(shape.notice?.description).toMatch(/truncat/i);
-    expect(shape.notice?.description).toMatch(/untyped string literal/);
+    expect(shape.notice?.description).toMatch(/untyped-literal/i);
     expect(eurlex_query_sparql.input.shape.sparql_query.description).toMatch(/ORDER BY[^.]*OFFSET/);
   });
 

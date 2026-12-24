@@ -12,8 +12,13 @@ import {
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { eurlex_get_document } from '@/mcp-server/tools/definitions/eurlex-get-document.tool.js';
-import { parseActStructure, readActStructure } from '@/services/eurlex-content/act-structure.js';
+import {
+  parseActStructure,
+  readActStructure,
+  readDocumentStructure,
+} from '@/services/eurlex-content/act-structure.js';
 import { EURLEX_LANGUAGES } from '@/services/eurlex-content/eurlex-content-service.js';
+import { convertBody } from '@/services/eurlex-content/html-to-markdown.js';
 import {
   ACTS,
   encodedComment,
@@ -688,8 +693,39 @@ describe('eurlex_get_document', () => {
       'content_challenge',
       'sparql_error',
       'sparql_timeout',
+      'sparql_unavailable',
       'request_too_large',
     ]);
+  });
+
+  it('surfaces sparql_unavailable recovery on wire without misfiring withTimeoutAlternative (#278)', async () => {
+    mockSparqlQuery.mockRejectedValueOnce(
+      serviceUnavailable('CELLAR SPARQL HTTP 502', { reason: 'sparql_unavailable', status: 502 }),
+    );
+    const result = await runToolContract(eurlex_get_document, {
+      eli_uri: 'http://data.europa.eu/eli/reg/2016/679/oj',
+    });
+
+    expect(result.isError).toBe(true);
+    const err = (
+      result.structuredContent as {
+        error: {
+          code: number;
+          data: { reason: string; status: number; retryable: boolean; recovery?: { hint: string } };
+        };
+      }
+    ).error;
+    const expectedRecovery = eurlex_get_document.errors?.find(
+      (e) => e.reason === 'sparql_unavailable',
+    )?.recovery;
+    expect(err.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(err.data).toMatchObject({
+      reason: 'sparql_unavailable',
+      status: 502,
+      retryable: true,
+      recovery: { hint: expectedRecovery },
+    });
+    expect((result.content[0] as { text: string }).text).toContain(expectedRecovery ?? '');
   });
 
   it('returns content_available: false when content fetch fails', async () => {
@@ -2984,18 +3020,23 @@ describe('eurlex_get_document', () => {
       return text.slice(text.indexOf(header));
     };
 
-    it('xml: Annex VIII’s "Section C" and Annex XI’s sections stay out of the outline, on both surfaces', async () => {
+    it('xml: Annex VIII’s "Section C" and Annex XI’s sections stay out of the outline, while annexes themselves are listed (#157, #273)', async () => {
       serve('32024R1689', AI_ACT_FORMEX, 'xml');
       const { result, text } = await call('32024R1689', { format: 'xml', outline: true });
 
-      expect(result.outline?.map((h) => h.label)).toEqual(['CHAPTER XIII', 'Article 113']);
-      expect(outlineText(text, 2)).not.toMatch(/\[section /);
+      expect(result.outline?.map((h) => h.label)).toEqual([
+        'CHAPTER XIII',
+        'Article 113',
+        'ANNEX VIII',
+        'ANNEX XI',
+      ]);
+      expect(outlineText(text, 4)).not.toMatch(/\[section /);
     });
 
-    it('xml: a consolidated appendix’s chapters stay out, and chapters "I" misses, on both surfaces', async () => {
+    it('xml: a consolidated appendix’s chapters stay out, outer ANNEX is listed, and chapters "I" misses, on both surfaces (#157, #273)', async () => {
       serve('02019R0947-20250501', DRONES_CONSOLIDATED_FORMEX, 'xml');
       const outline = await call('02019R0947-20250501', { format: 'xml', outline: true });
-      expect(outline.result.outline?.map((h) => h.label)).toEqual(['Article 23']);
+      expect(outline.result.outline?.map((h) => h.label)).toEqual(['Article 23', 'ANNEX']);
 
       const { result, text } = await call('02019R0947-20250501', {
         format: 'xml',
@@ -3158,16 +3199,32 @@ describe('eurlex_get_document', () => {
       },
     );
 
-    it('xml: annexes are not detected, so "ANNEX" misses with no numbered annex to name', async () => {
+    it('xml: "ANNEX" selects a lone unnumbered annex, and misses with numbered-annex guidance when annexes are numbered (#156, #273)', async () => {
       serve('32019L1937', DIRECTIVE_FORMEX, 'xml');
-      const { result, text, notice } = await call('32019L1937', {
+      const lone = await call('32019L1937', {
         format: 'xml',
         select: { annexes: 'ANNEX' },
       });
 
-      expect(result.selection?.missed).toEqual(['ANNEX']);
-      expect(text).toContain('Not found: ANNEX — no such section in this act');
-      expect(notice).toBeUndefined();
+      expect(lone.result.selection).toEqual({
+        requested: ['ANNEX'],
+        matched: ['ANNEX'],
+        missed: [],
+      });
+      expect(lone.result.content?.startsWith('<ANNEX ')).toBe(true);
+      expect(lone.result.content?.endsWith('</ANNEX>')).toBe(true);
+      expect(lone.notice).toBeUndefined();
+
+      serve('32024R1689', AI_ACT_FORMEX, 'xml');
+      const numbered = await call('32024R1689', {
+        format: 'xml',
+        select: { annexes: 'ANNEX' },
+      });
+      expect(numbered.result.selection?.missed).toEqual(['ANNEX']);
+      expect(numbered.notice).toBe(
+        'No lone unnumbered annex matches "ANNEX": this act\'s annexes are numbered (ANNEX VIII, ANNEX XI). Select one by its number, e.g. annexes: "VIII".',
+      );
+      expect(numbered.text).toContain(numbered.notice as string);
     });
   });
 
@@ -6246,6 +6303,7 @@ describe('eurlex_get_document', () => {
         author_institution: value,
         author_institutions: [value, 'Council of the European Union'],
         advocates_general: [value],
+        declared_void_by_set_aside: [{ ruling: value, set_aside_by: [value] }],
         formation: value,
         referring_court: value,
         subject_matter: value,
@@ -6294,6 +6352,9 @@ describe('eurlex_get_document', () => {
       );
       expect(readCommonMark(lineOf(text, '**Advocates General:** '))).toBe(
         `⟨strong⟩Advocates General:⟨/strong⟩ ${value}`,
+      );
+      expect(readCommonMark(lineOf(text, '**Annulling rulings set aside on appeal:** '))).toBe(
+        `⟨strong⟩Annulling rulings set aside on appeal:⟨/strong⟩ ${value} (set aside by ${value})`,
       );
       expect(readCommonMark(lineOf(text, '**EuroVoc Subjects:** '))).toBe(
         `⟨strong⟩EuroVoc Subjects:⟨/strong⟩ ${value} (http://eurovoc.europa.eu/1234)`,
@@ -6971,14 +7032,174 @@ describe('eurlex_get_document', () => {
     });
 
     it.each<[string, unknown, string[]]>([
-      ['the field beside its variant', { articles: '1', article: '7' }, ['Article 1']],
-      ['two variants of one field', { article: '1', Articles: '7' }, []],
-      ['a key naming no field', { artcles: '7' }, []],
-    ])('keeps dropping %s', async (_label, select, requested) => {
+      ['unknown key sections', { sections: '2' }, ['select.sections']],
+      ['unknown key section', { section: '2' }, ['select.section']],
+      ['known key beside unknown sections', { chapters: 'I', sections: '1' }, ['select.sections']],
+      ['unknown key titles', { titles: '1' }, ['select.titles']],
+      ['misspelled key artcles', { artcles: '7' }, ['select.artcles']],
+      [
+        'blank known key beside unknown sections',
+        { articles: '', sections: '2' },
+        ['select.sections'],
+      ],
+      ['the field beside its variant', { articles: '1', article: '7' }, ['select.article']],
+      [
+        'two variants of one field',
+        { article: '1', Articles: '7' },
+        ['select.article', 'select.Articles'],
+      ],
+      [
+        'two variants of operative_part',
+        { 'operative-part': true, operativePart: false },
+        ['select.operative-part', 'select.operativePart'],
+      ],
+      ['JSON-encoded unknown key sections', '{"sections":"2"}', ['select.sections']],
+      ['JSON-encoded colliding keys', '{"articles":"1","article":"2"}', ['select.article']],
+    ])('rejects %s (#275)', async (_label, select, expectedKeys) => {
       const result = await fetchSelect(select);
 
-      expect(result.isError).toBeFalsy();
-      expect(result.structuredContent).toMatchObject({ selection: { requested } });
+      expect(result.isError).toBe(true);
+      const error = (
+        result.structuredContent as {
+          error: { code: number; message: string; data?: { recovery?: { hint?: string } } };
+        }
+      ).error;
+      expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+      for (const key of expectedKeys) {
+        expect(error.message).toContain(key);
+        expect(error.data?.recovery?.hint).toContain(key);
+        expect(contentText(result)).toContain(key);
+      }
+      const accepted =
+        'select accepts: articles, chapters, recitals, annexes, headings, operative_part, paragraphs.';
+      expect(error.message).toContain(accepted);
+      expect(error.data?.recovery?.hint).toContain(accepted);
+      if (expectedKeys.some((k) => /^select\.sections?$/i.test(k))) {
+        expect(error.message).toContain('outline: true');
+        expect(error.data?.recovery?.hint).toContain('outline: true');
+      }
+      expect(mockFetchContent).not.toHaveBeenCalled();
+    });
+
+    it.each<[string, unknown]>([
+      ['empty object', {}],
+      ['empty string field', { articles: '' }],
+      ['whitespace-only field', { articles: '   ' }],
+      ['comma-only field', { articles: ',' }],
+      ['empty list field', { articles: [] }],
+      ['operative_part false', { operative_part: false }],
+      ['blank string with operative_part false', { articles: '', operative_part: false }],
+    ])('serves a normal page for blank select %s (#275)', async (_label, select) => {
+      const baseline = await fetchSelect(undefined);
+      const blank = await fetchSelect(select);
+
+      expect(blank.isError).toBeFalsy();
+      expect(blank.structuredContent).toEqual(baseline.structuredContent);
+      expect(blank.content).toEqual(baseline.content);
+      expect(blank.structuredContent).not.toHaveProperty('selection');
+      expect(blank.structuredContent).not.toHaveProperty('selected_sections');
+      expect(blank.structuredContent).not.toHaveProperty('structure_detected');
+      expect(
+        (blank.structuredContent as { content_chars_returned?: number }).content_chars_returned,
+      ).toBeGreaterThan(0);
+    });
+
+    it('keeps non-blank selections when paired with blank or false fields (#275)', async () => {
+      const withFalse = await fetchSelect({ articles: '4', operative_part: false });
+      expect(withFalse.isError).toBeFalsy();
+      expect(withFalse.structuredContent).toMatchObject({
+        selection: { requested: ['Article 4'], matched: ['Article 4'], missed: [] },
+      });
+
+      const withEmpty = await fetchSelect({ articles: '', annexes: 'II' });
+      expect(withEmpty.isError).toBeFalsy();
+      expect(withEmpty.structuredContent).toMatchObject({
+        selection: { requested: ['ANNEX II'], matched: ['ANNEX II'], missed: [] },
+      });
+
+      const withBlankParagraphs = await fetchSelect({ articles: '4', paragraphs: '   ' });
+      expect(withBlankParagraphs.isError).toBeFalsy();
+      expect(withBlankParagraphs.structuredContent).toMatchObject({
+        selection: { requested: ['Article 4'], matched: ['Article 4'], missed: [] },
+      });
+      expect((withBlankParagraphs.structuredContent as { notice?: string }).notice).toBeUndefined();
+    });
+
+    it('still rejects invalid boolean values on operative_part instead of treating them as blank (#275)', async () => {
+      const result = await fetchSelect({ operative_part: 'yes' });
+      expect(result.isError).toBe(true);
+      expect((result.structuredContent as { error: { code: number } }).error.code).toBe(
+        JsonRpcErrorCode.InvalidParams,
+      );
+      expect(mockFetchContent).not.toHaveBeenCalled();
+    });
+
+    it.each<[string[], Record<string, string>]>([
+      [['Article 1', 'Article 5'], { articles: '1,5' }],
+      [['Article 7'], { articles: '7' }],
+      [['Článek 4', 'Článek 7'], { articles: '4,7' }],
+      [['Annex II'], { annexes: 'II' }],
+      [['Article 1', '5'], { articles: '1,5' }],
+      [['Article 4', 'Annex II'], { articles: '4', annexes: 'II' }],
+      [['Article 4', 'Annex II', 'Article 7'], { articles: '4,7', annexes: 'II' }],
+      [['Article 1, 5', 'Annex II'], { articles: '1,5', annexes: 'II' }],
+    ])('reads select array %j identically to object %j (#268)', async (list, object) => {
+      const asList = await fetchSelect(list);
+      const asObject = await fetchSelect(object);
+
+      expect(asList.isError).toBeFalsy();
+      expect(asList.structuredContent).toEqual(asObject.structuredContent);
+      expect(asList.content).toEqual(asObject.content);
+    });
+
+    it('reads select ["Annex"] as { annexes: "ANNEX" } (#268)', () => {
+      expect(
+        eurlex_get_document.input.parse({ celex_number: '32023R1114', select: ['Annex'] }).select,
+      ).toEqual({ annexes: 'ANNEX' });
+    });
+
+    it('repairs a JSON-stringified select list and selects the same sections (#268)', async () => {
+      const asJson = await fetchSelect('["Article 1", "Article 5"]');
+      const asList = await fetchSelect(['Article 1', 'Article 5']);
+
+      expect(asJson.isError).toBeFalsy();
+      expect(asJson.structuredContent).toEqual(asList.structuredContent);
+      expect(asJson.content).toEqual(asList.content);
+
+      const emptyJson = await fetchSelect('[]');
+      expect(emptyJson.isError).toBe(true);
+      expect(emptyJson.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.InvalidParams,
+          data: { recovery: { hint: 'Send select as an object, not a string.' } },
+        },
+      });
+    });
+
+    it.each<[string, unknown]>([
+      ['empty array', []],
+      ['single empty string', ['']],
+      ['trailing empty string', ['Article 1', '']],
+      ['comma-only element', ['Article 1', ',']],
+      ['bare number', ['4']],
+      ['section kind', ['Section 2']],
+      ['mixed kinds in one item', ['Article 4, Annex II']],
+      ['bare number after mixed kinds', ['Article 4', 'Annex II', '5']],
+      ['article with trailing title', ['Article 32: Security of processing']],
+      ['operative part', ['Operative part']],
+      ['non-string item', [{ kind: 'article', number: '14' }]],
+    ])('rejects select array %s with expected-object array hint (#268)', async (_label, select) => {
+      const result = await fetchSelect(select);
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.InvalidParams,
+          data: { recovery: { hint: 'Send select as an object, not an array.' } },
+        },
+      });
+      expect(contentText(result)).toContain('Recovery: Send select as an object, not an array.');
+      expect(mockFetchContent).not.toHaveBeenCalled();
     });
 
     it('advertises language and select in tools/list exactly as before', () => {
@@ -7010,13 +7231,14 @@ describe('eurlex_get_document', () => {
         ['annexes', ['description', 'type'], 'string'],
         ['headings', ['description', 'type'], 'string'],
         ['operative_part', ['description', 'type'], 'boolean'],
+        ['paragraphs', ['description', 'type'], 'string'],
       ]);
     });
 
     it(
-      'reads a caller-sized select string in linear time',
+      'reads a caller-sized select string or array in linear time',
       async () => {
-        const span = async (label: string, build: (n: number) => string) => {
+        const span = async (label: string, build: (n: number) => unknown) => {
           const timed = (n: number) => {
             const select = build(n);
             return () => {
@@ -7035,9 +7257,83 @@ describe('eurlex_get_document', () => {
         };
         await span('a line-broken run of words', (n) => `${'§1 x'.repeat(n / 4)}\ny`);
         await span('a run of blank lines', (n) => '  \r\n'.repeat(n / 4));
+        await span('an array with a line-broken run of words', (n) => [
+          'Article 1',
+          `${'§1 x'.repeat(n / 4)}\ny`,
+        ]);
+        await span('an array with repeated blank lines', (n) => [
+          'Article 1',
+          `Annex ${'  \r\n'.repeat(n / 4)}`,
+        ]);
       },
       CPU_TIMED_TEST_TIMEOUT_MS,
     );
+
+    it.each<[unknown, string[]]>([
+      ['Article 21 bis', ['Article 21A']],
+      ['Article 21, 21 bis', ['Article 21', 'Article 21A']],
+      ['21 bis, Article 21 ter', ['Article 21A', 'Article 21B']],
+      [
+        ['Article 21 bis', '21 ter'],
+        ['Article 21A', 'Article 21B'],
+      ],
+      [{ articles: '21 bis' }, ['Article 21A']],
+      [{ articles: '21a' }, ['Article 21A']],
+    ])(
+      'selects FR inserted articles via %j in both structuredContent and content[] (#270)',
+      async (select, expectedMatched) => {
+        const frHtml = [
+          '<html><body>',
+          '<div class="eli-subdivision" id="art_21"><p class="title-article-norm">Article 21</p><p class="norm">Base FR 21.</p></div>',
+          '<div class="eli-subdivision" id="art_21a"><p class="title-article-norm">Article 21 <span class="norm">bis</span></p><p class="norm">Inserted FR 21a.</p></div>',
+          '<div class="eli-subdivision" id="art_21b"><p class="title-article-norm">Article 21 <span class="norm">ter</span></p><p class="norm">Inserted FR 21b.</p></div>',
+          '</body></html>',
+        ].join('\n');
+        const md = convertBody(frHtml).markdown;
+        const { headings, boundaries } = readDocumentStructure(
+          '02013L0036-20260111',
+          md,
+          'markdown',
+          'FR',
+          frHtml,
+        );
+        mockSparqlQuery.mockResolvedValue([makeMetaBinding({ celex: '02013L0036-20260111' })]);
+        mockFetchContent.mockResolvedValue({
+          content: md,
+          contentAvailable: true,
+          format: 'markdown',
+          language: 'FR',
+          headings,
+          boundaries,
+        });
+
+        const result = await runToolContract(eurlex_get_document, {
+          celex_number: '02013L0036-20260111',
+          language: 'FR',
+          format: 'markdown',
+          select,
+        } as z.input<typeof eurlex_get_document.input>);
+
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toMatchObject({
+          selection: { matched: expectedMatched, missed: [] },
+        });
+        const text = contentText(result);
+        expect(text).toContain('Inserted FR 21a.');
+      },
+    );
+
+    it('still rejects kindless multi-word select "21 bis" as a string (#270)', async () => {
+      const result = await fetchSelect('21 bis');
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.InvalidParams,
+          data: { recovery: { hint: 'Send select as an object, not a string.' } },
+        },
+      });
+      expect(mockFetchContent).not.toHaveBeenCalled();
+    });
   });
 
   // --- #194: celex and max_chars, the keys callers guess for celex_number and limit ---
@@ -8534,6 +8830,219 @@ describe('eurlex_get_document selection Body line after a cap cut, and outline g
       expect(bodyLine(response)).toBe(
         `**Body** (paged, outline): structure only — 0 headings indexed over a ${body.length}-character body, 0 body characters returned.`,
       );
+    });
+  });
+
+  describe('Formex DELETED notices, XML annexes, and duplicate select notices (#269, #273, #276)', () => {
+    const serveBody = (
+      celex: string,
+      content: string,
+      format: 'html' | 'markdown' | 'xml',
+      language = 'EN',
+    ) => {
+      mockSparqlQuery.mockImplementation(async (q: string) =>
+        isResolutionQuery(q) ? resolutionRows(q) : [makeMetaBinding({ celex })],
+      );
+      mockFetchContent.mockResolvedValue({
+        content,
+        contentAvailable: true,
+        format,
+        language,
+      });
+    };
+    const run = async (celex: string, args: Record<string, unknown>) => {
+      const response = await runToolContract(eurlex_get_document, { celex_number: celex, ...args });
+      expect(response.isError).toBeFalsy();
+      const text = response.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+      const { notice } = response.structuredContent as { notice?: string };
+      return { result: eurlex_get_document.output.parse(response.structuredContent), text, notice };
+    };
+
+    const DELETED_XML = [
+      '<CONS.ACT><CONS.DOC><ENACTING.TERMS>',
+      '<DIVISION><TITLE><TI><P>CHAPTER I</P></TI><STI><P>PROVISIONS</P></STI></TITLE>',
+      '<ARTICLE IDENTIFIER="027"><TI.ART>Article 27</TI.ART><ALINEA>Live 27.</ALINEA>',
+      '<?CLG.MDFO ID="O1" IDREF="C1" ACTION="DELETED" ACTIVE.DOC="32024L0790"?>',
+      '<PARAG><ALINEA>Deleted para 1.</ALINEA></PARAG>',
+      '<?CLG.MDFC ID="C1" IDREF="O1"?>',
+      '<?CLG.MDFO ID="O2" IDREF="C2" ACTION="DELETED" ACTIVE.DOC="32024L0790"?>',
+      '<PARAG><ALINEA>Deleted para 2.</ALINEA></PARAG>',
+      '<?CLG.MDFC ID="C2" IDREF="O2"?>',
+      '</ARTICLE>',
+      '<ARTICLE IDENTIFIER="058"><TI.ART>Article 58</TI.ART><ALINEA>Live 58.</ALINEA></ARTICLE>',
+      '<?CLG.MDFO ID="O3" IDREF="C3" ACTION="DELETED" ACTIVE.DOC="32019L2177"?>',
+      '<ARTICLE IDENTIFIER="059"><TI.ART>Article 59</TI.ART><ALINEA>Deleted 59.</ALINEA></ARTICLE>',
+      '<?CLG.MDFC ID="C3" IDREF="O3"?>',
+      '</DIVISION>',
+      '</ENACTING.TERMS></CONS.DOC></CONS.ACT>',
+    ].join('');
+
+    it('#269: fires deletion notice on select and paged/full windows overlapping DELETED spans, naming each ACTIVE.DOC once, and stays silent on clean slices', async () => {
+      serveBody('02014L0065-20260606', DELETED_XML, 'xml');
+
+      // Article 27 contains two DELETED spans from 32024L0790 -> named once on both surfaces.
+      const art27 = await run('02014L0065-20260606', { format: 'xml', select: { articles: '27' } });
+      expect(art27.notice).toContain('32024L0790');
+      expect(art27.notice?.match(/32024L0790/g)).toHaveLength(1);
+      expect(art27.text).toContain('32024L0790');
+
+      // Article 58 stops before O3 (32019L2177) -> no deletion notice!
+      const art58 = await run('02014L0065-20260606', { format: 'xml', select: { articles: '58' } });
+      expect(art58.notice).toBeUndefined();
+      expect(art58.result.content).not.toContain('Article 59');
+
+      // Article 59 is deleted -> missed, no deletion notice.
+      const art59 = await run('02014L0065-20260606', { format: 'xml', select: { articles: '59' } });
+      expect(art59.result.selection?.missed).toEqual(['Article 59']);
+      expect(art59.notice).toBeUndefined();
+
+      // Paged window overlapping O3 fires notice naming 32019L2177.
+      const o3 = DELETED_XML.indexOf('<?CLG.MDFO ID="O3"');
+      const paged = await run('02014L0065-20260606', {
+        format: 'xml',
+        offset: o3 - 10,
+        limit: 200,
+      });
+      expect(paged.notice).toContain('32019L2177');
+      expect(paged.notice).not.toContain('32024L0790');
+      expect(paged.text).toContain('32019L2177');
+
+      // Full mode overlaps both 32024L0790 and 32019L2177.
+      const fullRes = await run('02014L0065-20260606', { format: 'xml', content_mode: 'full' });
+      expect(fullRes.notice).toContain('32024L0790');
+      expect(fullRes.notice).toContain('32019L2177');
+
+      // Outline returns no body text -> no deletion notice.
+      const outlineRes = await run('02014L0065-20260606', { format: 'xml', outline: true });
+      expect(outlineRes.notice).toBeUndefined();
+      expect(outlineRes.result.outline?.map((h) => h.label)).toEqual([
+        'CHAPTER I',
+        'Article 27',
+        'Article 58',
+      ]);
+
+      // Paged window ending right at o3 (exclusive) has zero overlap -> only continuation notice, no deletion notice.
+      const art58Start = DELETED_XML.indexOf('<ARTICLE IDENTIFIER="058">');
+      const beforeO3 = await run('02014L0065-20260606', {
+        format: 'xml',
+        offset: art58Start,
+        limit: o3 - art58Start,
+      });
+      expect(beforeO3.notice).toContain(`offset=${o3}`);
+      expect(beforeO3.notice).not.toContain('DELETED');
+      expect(beforeO3.notice).not.toContain('32019L2177');
+      // One byte past o3 overlaps the DELETED span -> composes continuation + deletion notice.
+      const intoO3 = await run('02014L0065-20260606', {
+        format: 'xml',
+        offset: art58Start,
+        limit: o3 - art58Start + 1,
+      });
+      expect(intoO3.notice).toContain('32019L2177');
+      expect(intoO3.notice).toContain(`offset=${o3 + 1}`);
+
+      // DELETED span omitting ACTIVE.DOC still discloses deletion cleanly; REPLACED/INSERTED stay silent.
+      const noDocXml = [
+        '<CONS.ACT><CONS.DOC><ENACTING.TERMS>',
+        '<ARTICLE IDENTIFIER="001"><TI.ART>Article 1</TI.ART>',
+        '<?CLG.MDFO ID="R1" IDREF="CR1" ACTION="REPLACED" ACTIVE.DOC="32024L0001"?><ALINEA>Live replaced.</ALINEA><?CLG.MDFC ID="CR1" IDREF="R1"?>',
+        '</ARTICLE>',
+        '<ARTICLE IDENTIFIER="002"><TI.ART>Article 2</TI.ART><ALINEA>Live 2.</ALINEA>',
+        '<?CLG.MDFO ID="D1" IDREF="CD1" ACTION="DELETED"?><PARAG><ALINEA>Deleted no doc.</ALINEA></PARAG><?CLG.MDFC ID="CD1" IDREF="D1"?>',
+        '</ARTICLE>',
+        '</ENACTING.TERMS></CONS.DOC></CONS.ACT>',
+      ].join('');
+      serveBody('02014L0065-20260606', noDocXml, 'xml');
+      const repOnly = await run('02014L0065-20260606', {
+        format: 'xml',
+        select: { articles: '1' },
+      });
+      expect(repOnly.notice).toBeUndefined();
+      const delNoDoc = await run('02014L0065-20260606', {
+        format: 'xml',
+        select: { articles: '2' },
+      });
+      expect(delNoDoc.notice).toContain('CLG.MDFO ACTION="DELETED"');
+      expect(delNoDoc.notice).not.toContain('(by ');
+      expect(delNoDoc.text).toContain('CLG.MDFO ACTION="DELETED"');
+
+      // Capped select omits deletion notice when the DELETED span falls past the 100k cap.
+      const cappedXml = [
+        '<CONS.ACT><CONS.DOC><ENACTING.TERMS>',
+        `<ARTICLE IDENTIFIER="001"><TI.ART>Article 1</TI.ART><ALINEA>${'a'.repeat(105_000)}</ALINEA>`,
+        '<?CLG.MDFO ID="D2" IDREF="CD2" ACTION="DELETED" ACTIVE.DOC="32024L9999"?><PARAG><ALINEA>Late deleted.</ALINEA></PARAG><?CLG.MDFC ID="CD2" IDREF="D2"?>',
+        '</ARTICLE></ENACTING.TERMS></CONS.DOC></CONS.ACT>',
+      ].join('');
+      serveBody('02014L0065-20260606', cappedXml, 'xml');
+      const capped = await run('02014L0065-20260606', { format: 'xml', select: { articles: '1' } });
+      expect(capped.notice).toContain('100000-character body cap');
+      expect(capped.notice).not.toContain('32024L9999');
+    });
+
+    it('#276: emits duplicate-heading notice on both surfaces (escaped in content[]), handles untitled matches, deduplicates "1,1", works across kinds, composes with truncation, and stays silent on single matches', async () => {
+      const md = [
+        'CHAPTER 1',
+        'THE CUSTOMS UNION',
+        'Article 1',
+        'First article.',
+        'CHAPTER 1',
+        'WORKERS *AND* [STAFF]',
+        'Article 1',
+        'Second article.',
+        'CHAPTER 1',
+        'GENERAL PROVISIONS',
+        'CHAPTER 1',
+        'RULES ON COMPETITION',
+        'CHAPTER 1',
+        'ECONOMIC POLICY',
+        'CHAPTER 1',
+        'DEVELOPMENT COOPERATION',
+        'CHAPTER I',
+        'THE EUROPEAN SYSTEM OF CENTRAL BANKS',
+        'ANNEX I',
+        'First annex I.',
+        'ANNEX I',
+        'Second annex I.',
+      ].join('\n\n');
+      serveBody('12016E/TXT', md, 'markdown');
+
+      const ch = await run('12016E/TXT', { format: 'markdown', select: { chapters: '1,1' } });
+      expect(ch.result.selection).toEqual({
+        requested: ['CHAPTER 1', 'CHAPTER 1'],
+        matched: ['CHAPTER 1', 'CHAPTER 1'],
+        missed: [],
+      });
+      expect(ch.notice).toContain('CHAPTER 1 matches 7 headings');
+      expect(ch.notice?.match(/CHAPTER 1 matches 7 headings/g)).toHaveLength(1);
+      expect(ch.notice).toContain(
+        `"WORKERS *AND* [STAFF]" (offset ${md.indexOf('CHAPTER 1\n\nWORKERS')})`,
+      );
+      expect(ch.notice).toContain(
+        `"RULES ON COMPETITION" (offset ${md.indexOf('CHAPTER 1\n\nRULES')})`,
+      );
+      expect(ch.notice).toContain('and 1 more');
+      expect(ch.notice).toContain('outline: true');
+      // Escaped in content[] blockquote.
+      expect(ch.text).toContain('\\*AND\\*');
+      expect(ch.text).toContain('\\[STAFF\\]');
+
+      // Untitled articles format by offset alone; duplicate annexes also report ambiguity.
+      const artAndAnnex = await run('12016E/TXT', {
+        format: 'markdown',
+        select: { articles: '1', annexes: 'I' },
+      });
+      expect(artAndAnnex.notice).toContain('Article 1 matches 2 headings');
+      expect(artAndAnnex.notice).toContain(`offset ${md.lastIndexOf('Article 1')}`);
+      expect(artAndAnnex.notice).toContain('ANNEX I matches 2 headings');
+      expect(artAndAnnex.notice).not.toContain('undefined');
+
+      // Single-match control emits no duplicate notice.
+      const single = 'CHAPTER I\n\nONLY CHAPTER\n\nArticle 17\n\nRight to erasure.';
+      serveBody('32016R0679', single, 'markdown');
+      const ok = await run('32016R0679', {
+        format: 'markdown',
+        select: { chapters: 'I', articles: '17' },
+      });
+      expect(ok.notice).toBeUndefined();
     });
   });
 });

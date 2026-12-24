@@ -48,6 +48,11 @@ import {
   keywordMatchPattern,
   keywordTitlePhrase,
 } from '@/services/cellar-sparql/keyword-match.js';
+import {
+  fetchLegislativeProceduresBatch,
+  type LegislativeProcedureSummary,
+  PROCEDURE_STATUS_VALUES,
+} from '@/services/cellar-sparql/legislative-procedures.js';
 import { isConsolidatedCelex } from '@/services/cellar-sparql/relation-traversal.js';
 import { AUTHOR_MATCH } from '@/services/cellar-sparql/search-phrase.js';
 import {
@@ -65,6 +70,7 @@ import {
   type PerWorkColumns,
   resolveCelexWorkRows,
 } from '@/services/cellar-sparql/work-resolution.js';
+import { isCaseLawCelex } from '@/services/eurlex-content/act-structure.js';
 
 const RESOURCE_TYPE_BASE = 'http://publications.europa.eu/resource/authority/resource-type/';
 
@@ -287,14 +293,17 @@ const TYPE_COLUMN = 'OPTIONAL { ?work cdm:work_has_resource-type ?type . }';
 
 /**
  * What a row reads from the work its CELEX resolves to, in the page's resolution
- * follow-up (#204): its resource types, English titles, and in-force flag. Titles live
- * on expressions, not works: ?expr cdm:expression_belongs_to_work ?work (inverse of
- * cdm:work_has_expression), in English, carrying cdm:expression_title.
+ * follow-up (#204, #282): its resource types, English titles, in-force flag, and, for
+ * a consolidated text, its base act work URI (`?baseWork` is unconditional so it binds
+ * even when the base act carries no `in_force` flag). Titles live on expressions, not
+ * works: ?expr cdm:expression_belongs_to_work ?work (inverse of cdm:work_has_expression),
+ * in English, carrying cdm:expression_title.
  */
 const SEARCH_WORK_COLUMNS: PerWorkColumns = {
-  variables: ['?type', '?title', ...IN_FORCE_VARIABLES],
+  variables: ['?type', '?title', '?baseWork', ...IN_FORCE_VARIABLES],
   patterns: [
     ...IN_FORCE_PATTERNS,
+    'OPTIONAL { ?work cdm:act_consolidated_based_on_resource_legal ?baseWork . }',
     TYPE_COLUMN,
     `OPTIONAL {
     ?expr cdm:expression_belongs_to_work ?work .
@@ -349,7 +358,7 @@ function narrowerConceptsNotice(count: number | undefined): string | undefined {
 export const eurlex_search_documents = tool('eurlex_search_documents', {
   title: 'Search EU Documents',
   description:
-    'Search EU legislation, treaties, international agreements, preparatory acts, and Commission communications, reports, and staff working documents across the CELLAR corpus by document type, date range, EuroVoc subject, author institution, and in-force status. Keyword matches English titles and CELEX strings only — there is no full-text body search. Corrigenda are excluded by default so primary acts fill the page (set include_corrigenda to include them). Returns a page of CELEX numbers, work URIs, type labels, dates, and titles, newest first, each flagged with is_consolidated and is_corrigendum, and with in_force where CELLAR records it. At least one filter is required.',
+    'Search EU legislation, treaties, international agreements, preparatory acts, and Commission communications, reports, and staff working documents across the CELLAR corpus by document type, date range, EuroVoc subject, author institution, and in-force status. Keyword matches English titles and CELEX strings only — there is no full-text body search. Corrigenda are excluded by default so primary acts fill the page (set include_corrigenda to include them). Returns a page of CELEX numbers, work URIs, type labels, dates, and titles, newest first, each flagged with is_consolidated and is_corrigendum, with in_force where CELLAR records it, and with legislative procedures (reference and status) where the work belongs to one. At least one filter is required.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     keyword: z
@@ -480,106 +489,95 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
       .array(
         z
           .object({
-            work_uri: z.string().describe('CELLAR work URI (stable resource identifier).'),
-            celex_number: z.string().describe('CELEX identifier for the work.'),
-            is_consolidated: z
-              .boolean()
-              .describe(
-                'True when this CELEX is a consolidated version (sector 0, e.g. 02016R0679-20160504) — a point-in-time text that incorporates amendments — rather than a base or amending act.',
-              ),
+            work_uri: z.string().describe('CELLAR work URI.'),
+            celex_number: z.string().describe('CELEX identifier.'),
+            is_consolidated: z.boolean().describe('True for a sector-0 consolidated version.'),
             is_corrigendum: z
               .boolean()
               .describe(
-                'True when this work carries the CORRIGENDUM resource-type — a correction to another act rather than a primary act. Only ever true when include_corrigenda is set, since corrigenda are excluded by default.',
+                'True for a CORRIGENDUM work (excluded unless include_corrigenda is true).',
               ),
             resource_type: z
               .string()
               .optional()
-              .describe(
-                'Human-readable document type label (e.g. "Regulation", "Directive"). Works with several resource-types (e.g. corrigenda) list all, comma-separated. Absent for some older works.',
-              ),
+              .describe('Document type label(s), comma-separated; absent if unrecorded.'),
             date: z
               .string()
               .optional()
               .describe(
-                `Document date in ISO 8601 format (YYYY-MM-DD). Absent when CELLAR records no real document date — none, or the ${UNDATED_PLACEHOLDER} it records for an undated work; such documents sort last.`,
+                `Document date (YYYY-MM-DD); absent if unrecorded or ${UNDATED_PLACEHOLDER} (sorts last).`,
               ),
             in_force: z
               .boolean()
               .optional()
               .describe(
-                'Whether the act is in force, as CELLAR flags it; for a consolidated text, whether its base act is. False covers a repealed or expired act and one not yet in force: eurlex_get_document gives the reason where CELLAR records one. Absent when CELLAR records no flag, as for most works; absent does not mean false. The in_force filter reads the flag on the work itself, so it returns no consolidated text.',
+                'Whether the act (or consolidated base act) is in force; false includes repealed, expired, or not yet in force. Absent when unrecorded; absent does not mean false. The in_force filter returns no consolidated text.',
               ),
-            title: z
-              .string()
+            title: z.string().optional().describe('English title; absent if unrecorded.'),
+            procedures: z
+              .array(
+                z
+                  .object({
+                    reference: z
+                      .string()
+                      .describe(
+                        'Procedure reference (e.g. "2021/0106(COD)"), as CELLAR records it.',
+                      ),
+                    status: z
+                      .enum(PROCEDURE_STATUS_VALUES)
+                      .optional()
+                      .describe(
+                        'Procedure status ("adopted", "withdrawn", "pending", "not_adopted"); absent if unset or conflicting (not "pending").',
+                      ),
+                  })
+                  .describe('Interinstitutional procedure.'),
+              )
               .optional()
               .describe(
-                'English expression title where available; absent for many older works and judgments.',
+                "Legislative procedures (sorted; base act's for consolidated texts). Absent if none or lookup failed; use eurlex_get_document for withdrawal_date and adopted_acts.",
               ),
           })
-          .describe('A single EU legislative work with its CELEX number, type, and date.'),
+          .describe('EU document summary.'),
       )
-      .describe(
-        'Matching EU documents ordered by date descending, then by CELEX number ascending among documents sharing a date, so pages are stable across calls.',
-      ),
-    total: z
-      .number()
-      .describe('Number of documents returned in this page (not a corpus-wide count).'),
-    offset: z.number().describe('Pagination offset used for this response.'),
+      .describe('Matching documents, newest date first then CELEX ascending.'),
+    total: z.number().describe('Documents returned in this page.'),
+    offset: z.number().describe('Applied pagination offset.'),
     has_more: z
       .boolean()
-      .describe(
-        'True only when CELLAR returned an additional valid row beyond this page. False on a page that ends at row 10,000, the last one CELLAR sorts; its notice says whether more may match.',
-      ),
-    next_offset: z
-      .number()
-      .optional()
-      .describe('Offset for the next page. Present only when has_more is true.'),
+      .describe('True if another row follows. False at the 10,000-row sort cap (see notice).'),
+    next_offset: z.number().optional().describe('Next page offset; present when has_more is true.'),
     query_echo: z
       .object({
-        keyword: z.string().optional().describe('Keyword filter applied.'),
-        document_type: z.string().optional().describe('Document type filter applied.'),
+        keyword: z.string().optional().describe('Applied keyword filter.'),
+        document_type: z.string().optional().describe('Applied document_type filter.'),
         include_consolidated: z
           .boolean()
-          .describe(
-            'Effective include_consolidated value after the false default is applied — whether consolidated texts whose basic act belongs to the document_type category were included. Always present, since the default shapes which records can appear; has effect only when document_type is set.',
-          ),
-        include_corrigenda: z
-          .boolean()
-          .describe(
-            'Effective include_corrigenda value after the false default is applied — whether corrigenda were admitted alongside primary acts. Always present, since the default shapes which records can appear.',
-          ),
+          .describe('Effective include_consolidated flag (applies only with document_type).'),
+        include_corrigenda: z.boolean().describe('Effective include_corrigenda flag.'),
         include_narrower: z
           .boolean()
-          .describe(
-            'Effective include_narrower value after the false default is applied — whether works indexed under the narrower concepts of eurovoc_concept were matched too. Always present, since the default shapes which records can appear; has effect only when eurovoc_concept is set.',
-          ),
-        date_from: z.string().optional().describe('Start date filter applied.'),
-        date_to: z.string().optional().describe('End date filter applied.'),
+          .describe('Effective include_narrower flag (applies only with eurovoc_concept).'),
+        date_from: z.string().optional().describe('Applied date_from filter.'),
+        date_to: z.string().optional().describe('Applied date_to filter.'),
         eurovoc_concept: z
           .string()
           .optional()
-          .describe(
-            'EuroVoc concept URI filter applied, in the http://eurovoc.europa.eu/ form it was matched as.',
-          ),
-        author_institution: z.string().optional().describe('Author institution filter applied.'),
-        in_force: z.boolean().optional().describe('In-force filter applied.'),
+          .describe('Applied canonical http://eurovoc.europa.eu/ URI.'),
+        author_institution: z.string().optional().describe('Applied author_institution filter.'),
+        in_force: z.boolean().optional().describe('Applied in_force filter.'),
       })
-      .describe('Echo of filters applied to this search. Useful for diagnosing empty results.'),
+      .describe('Echo of effective search filters.'),
   }),
 
   enrichment: {
-    truncated: z
-      .boolean()
-      .optional()
-      .describe('True when an additional CELLAR row proves more documents exist beyond this page.'),
-    shown: z.number().optional().describe('Number of documents returned in this page.'),
-    cap: z.number().optional().describe('The limit that was applied to this page.'),
+    truncated: z.boolean().optional().describe('True when more documents exist beyond this page.'),
+    shown: z.number().optional().describe('Documents returned in this page.'),
+    cap: z.number().optional().describe('Applied limit.'),
     notice: z
       .string()
       .optional()
       .describe(
-        'Guidance for the next call: on an empty first page, the filters that matched nothing and how to broaden them, or, for eurovoc_concept with document_type JUDG or OPIN_AG, how to search case law by subject with eurlex_get_cases instead; on a page with more rows, the offset to continue from; on a page ending at row 10,000, that no later page can be read and the closed date_from/date_to window that continues past it. For eurovoc_concept without include_narrower, it also says how many narrower concepts (not works) were left out, or that CELLAR did not say in time.',
+        'Optional runtime note on empty results, pagination, narrower EuroVoc concepts, or omitted follow-up data; absent otherwise.',
       ),
     limit_clamp: limitClampEnrichment,
   },
@@ -595,56 +593,56 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
     {
       reason: 'offset_past_window',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'offset is 10,000 or more, past the last row CELLAR sorts for one search.',
+      when: 'offset >= 10,000 (CELLAR sort ceiling).',
       recovery:
         'Narrow the search below 10,000 matches — search a date_from/date_to window ending at the date of the last document reached (results run newest first), or use a more specific keyword — then page from offset 0.',
     },
     {
       reason: 'no_filters',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'No effective narrowing filter was supplied — an unfiltered search would scan the entire corpus.',
+      when: 'No narrowing filter was provided.',
       recovery:
         'Supply at least one filter: keyword, document_type, date_from/date_to, eurovoc_concept, author_institution, or in_force.',
     },
     {
       reason: 'narrower_without_concept',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'include_narrower is true and eurovoc_concept is not set, so there is no concept to widen.',
+      when: 'include_narrower is true without eurovoc_concept.',
       recovery:
         'Set eurovoc_concept to the EuroVoc concept URI to widen (eurlex_browse_subjects finds one by keyword), or omit include_narrower.',
     },
     {
       reason: 'invalid_date_range',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'date_from or date_to is not a real calendar date, or date_from falls after date_to.',
+      when: 'Invalid calendar date or date_from > date_to.',
       recovery:
         'Supply each date as a real calendar day in YYYY-MM-DD form, with date_from on or before date_to.',
     },
     {
       reason: 'invalid_author_institution',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'author_institution holds no letters or digits, so it can name no institution.',
+      when: 'author_institution has no letters or digits.',
       recovery:
         'Pass an institution name such as "European Parliament", "Council", or "European Commission", or omit author_institution.',
     },
     {
       reason: 'invalid_keyword',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'keyword holds no letters or digits, so no title and no CELEX can match it.',
+      when: 'keyword has no letters or digits.',
       recovery:
         'Pass a title word or phrase (e.g. "data protection") or a CELEX number (e.g. 32016R0679), or omit keyword.',
     },
     {
       reason: 'invalid_search_phrase',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'CELLAR rejected a keyword or author_institution phrase as too long or found no searchable words in it.',
+      when: 'CELLAR rejected keyword or author_institution phrase as too long or unsearchable.',
       recovery: 'Shorten the phrase or use searchable words.',
       thrownBy: 'service',
     },
     {
       reason: 'sparql_error',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'CELLAR rejected the search it was sent: a filter combination its query planner cannot compile. The same call fails the same way again.',
+      when: 'CELLAR rejected the search query.',
       recovery:
         'Drop one of the combined filters (author_institution, keyword, eurovoc_concept, document_type), then search again.',
       thrownBy: 'service',
@@ -652,15 +650,24 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
     {
       reason: 'sparql_timeout',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: "The search ran past its time budget (retryable: CELLAR's response time varies, so a later search can finish), or CELLAR refused it as too costly to run (not retryable: the same search is refused again). Neither is retried within the call, apart from one re-send, inside the same budget, of a lookup CELLAR leaves unanswered for 20 s.",
+      when: 'Search exceeded time budget (retryable) or CELLAR cost limit (not retryable).',
       recovery:
         'Narrow the search with a closer date_from/date_to range or a more specific keyword, then search again. A partial CELEX keyword that opens with type letters needs more of its number (R0679, not R0): its lookups take as long whatever else the search sets.',
       thrownBy: 'service',
     },
     {
+      reason: 'sparql_unavailable',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'CELLAR outage, network failure, non-JSON body, or HTTP 202 throttle.',
+      recovery:
+        'Retry shortly if CELLAR had a temporary outage; if throttled (HTTP 202), wait about a minute before calling again.',
+      retryable: true,
+      thrownBy: 'service',
+    },
+    {
       reason: 'request_too_large',
       code: JsonRpcErrorCode.ValidationError,
-      when: "A search query is over the 8,192 bytes CELLAR accepts in one request, so it is refused before it is sent. It carries keyword, author_institution, and eurovoc_concept beside the other filters, document_type's types among them, so how long a keyword fits depends on what else the search sets. A partial CELEX keyword that opens with type letters (R0) is completed into one term per sector, year, and type code that holds it, so a short one can reach too many to fit.",
+      when: "Search query exceeds CELLAR's 8,192 bytes limit (e.g. overlong filters or short type-letter CELEX fragment).",
       recovery:
         'Shorten keyword, author_institution, or eurovoc_concept to the words, name, or concept URI itself, or drop a filter the search can do without. Give a partial CELEX keyword that opens with type letters more of its number (R0679, not R0), or pass the whole CELEX. CELLAR refuses a request over 8,192 bytes.',
       thrownBy: 'service',
@@ -1082,7 +1089,7 @@ ${projection('?date')} WHERE {
       ctx,
       SEARCH_WORK_COLUMNS,
     );
-    const documents = page.map((b) => {
+    const rowEntries = page.map((b) => {
       const celexNumber = CellarSparqlService.bindingValue(b, 'celex') ?? '';
       const resolved = resolvedWorks.get(celexNumber);
       /**
@@ -1109,6 +1116,7 @@ ${projection('?date')} WHERE {
         date?: string;
         in_force?: boolean;
         title?: string;
+        procedures?: LegislativeProcedureSummary[];
       } = {
         work_uri:
           resolved?.work ??
@@ -1128,8 +1136,32 @@ ${projection('?date')} WHERE {
       const inForce = resolved && readInForce(resolved.workRows);
       if (inForce !== undefined) doc.in_force = inForce;
       if (title) doc.title = title;
-      return doc;
+      // #282: sector-6 case law belongs to no legislative procedure; a consolidated
+      // text reports its base act's procedures via ?baseWork when CELLAR links one.
+      const baseWork = resolved ? columnValues(resolved.workRows, 'baseWork')[0] : undefined;
+      const procedureWork = isCaseLawCelex(celexNumber) ? undefined : baseWork || doc.work_uri;
+      return { doc, procedureWork };
     });
+
+    const procedureWorks = rowEntries
+      .map((entry) => entry.procedureWork)
+      .filter((work): work is string => Boolean(work));
+    const proceduresRead =
+      procedureWorks.length > 0
+        ? await fetchLegislativeProceduresBatch(svc, procedureWorks, ctx)
+        : undefined;
+    if (proceduresRead?.kind === 'read') {
+      for (const { doc, procedureWork } of rowEntries) {
+        if (!procedureWork) continue;
+        const procedures = proceduresRead.proceduresByWork.get(procedureWork);
+        if (procedures && procedures.length > 0) doc.procedures = procedures;
+      }
+    }
+    const proceduresNotice =
+      proceduresRead?.kind === 'unread'
+        ? 'Legislative procedures could not be read from CELLAR, so procedures is left out of these rows; retry, or inspect an act with eurlex_get_document.'
+        : undefined;
+    const documents = rowEntries.map((entry) => entry.doc);
 
     /**
      * What an exact-concept search left out (#258), after the page's own guidance: the
@@ -1151,7 +1183,7 @@ ${projection('?date')} WHERE {
       : atWindowEnd
         ? `This page ends at row 10,000, the last row CELLAR sorts for one search, so no later page can be read and more documents may match. ${windowEndRoute('documents', documents.at(-1)?.date, dateFrom)}`
         : emptyPageNotice;
-    const notice = [pageGuidance, leftOut].filter(Boolean).join(' ');
+    const notice = [pageGuidance, leftOut, proceduresNotice].filter(Boolean).join(' ');
     if (hasMore) {
       ctx.enrich.truncated({ shown: documents.length, cap: pageLimit, guidance: notice });
     } else if (notice) {
@@ -1187,6 +1219,10 @@ ${projection('?date')} WHERE {
       if (doc.date) lines.push(`**Date:** ${escapeMarkdownInline(doc.date)}`);
       if (doc.in_force !== undefined) lines.push(`**In Force:** ${doc.in_force}`);
       if (doc.resource_type) lines.push(`**Type:** ${escapeMarkdownInline(doc.resource_type)}`);
+      for (const procedure of doc.procedures ?? []) {
+        const status = procedure.status ? ` — status: ${procedure.status}` : '';
+        lines.push(`**Procedure:** ${escapeMarkdownInline(procedure.reference)}${status}`);
+      }
       lines.push(`**Consolidated:** ${doc.is_consolidated}`);
       lines.push(`**Corrigendum:** ${doc.is_corrigendum}`);
       lines.push(`**Work URI:** ${escapeMarkdownInline(doc.work_uri)}`);

@@ -6069,7 +6069,7 @@ describe('eurlex_get_cases joined-case resolution (#219)', () => {
     const hasMore = eurlex_get_cases.output.shape.has_more.description ?? '';
     expect(hasMore).toContain('English-title fallback');
     const enrichment = eurlex_get_cases.enrichment as Record<string, z.ZodType>;
-    expect(enrichment.notice?.description ?? '').toMatch(/English-title fallback[^;]*cut/);
+    expect(enrichment.notice?.description ?? '').toMatch(/title fallbacks/);
   });
 
   it('discloses an unchecked guarded title fallback on an otherwise empty page', async () => {

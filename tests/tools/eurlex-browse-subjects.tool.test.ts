@@ -1599,7 +1599,7 @@ describe('eurlex_browse_subjects bif:contains fallback (#218)', () => {
     const hasMore = eurlex_browse_subjects.output.shape.has_more.description ?? '';
     expect(hasMore).toContain('text-index fallback page');
     const enrichment = eurlex_browse_subjects.enrichment as Record<string, z.ZodType>;
-    expect(enrichment.notice?.description ?? '').toMatch(/fallback answers instead.*cut/);
+    expect(enrichment.notice?.description ?? '').toMatch(/fallback truncation/);
   });
 
   it('keeps bif:contains alive when substring fails fast with SP031 sparql_timeout', async () => {

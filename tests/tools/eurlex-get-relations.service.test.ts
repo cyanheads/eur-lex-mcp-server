@@ -1494,3 +1494,205 @@ it('ends the call when the caller aborts during the facts follow-up, never servi
   await expect(served).rejects.toThrow();
   expect(controller.signal.aborted).toBe(true);
 });
+
+it('runs consolidated base-act lookup concurrently with traversal through the actual service, degrades on CELLAR error, and propagates abort (#277)', async () => {
+  initService();
+  const consWork = `${CELLAR}5f2552c2-cc45-11e6-ad7c-01aa75ed71a1`;
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let failBase = false;
+  let abortBase: AbortController | undefined;
+  const bodies: string[] = [];
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (_url: string, init: RequestInit) => {
+      const body = String(init.body);
+      bodies.push(body);
+      maxInFlight = Math.max(maxInFlight, ++inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      inFlight--;
+      if (body.includes('SELECT ?baseCelex WHERE')) {
+        if (abortBase) {
+          abortBase.abort();
+          throw new DOMException('This operation was aborted', 'AbortError');
+        }
+        if (failBase) return new Response('Virtuoso 37000 Error SP030: rejected', { status: 400 });
+        return new Response(
+          JSON.stringify({
+            head: { vars: ['baseCelex'] },
+            results: { bindings: [{ baseCelex: { type: 'literal', value: '32016R0679' } }] },
+          }),
+        );
+      }
+      if (isResolutionQuery(body)) {
+        return new Response(
+          JSON.stringify({
+            head: { vars: ['celexNumber', 'work'] },
+            results: {
+              bindings: requestedCelex(body).map((c) => ({
+                celexNumber: { type: 'literal', value: c },
+                work: { type: 'uri', value: consWork },
+              })),
+            },
+          }),
+        );
+      }
+      return new Response(JSON.stringify({ head: { vars: [] }, results: { bindings: [] } }));
+    }),
+  );
+
+  // 1. Happy path: concurrent with traversal (maxInFlight >= 2, 3 total upstream requests)
+  const ok = await runToolContract(eurlex_get_relations, {
+    celex_number: '02016R0679-20160504',
+    relation_types: ['interpreted_by'],
+  });
+  expect(ok.isError).not.toBe(true);
+  expect(maxInFlight).toBeGreaterThanOrEqual(2);
+  expect(bodies).toHaveLength(3);
+  for (const body of bodies) {
+    expect(Buffer.byteLength(body, 'utf8')).toBeLessThanOrEqual(CELLAR_REQUEST_LIMIT_BYTES);
+  }
+  expect((ok.structuredContent as { notice?: string }).notice).toContain('32016R0679');
+
+  // 2. CELLAR 500 on base-act lookup degrades cleanly
+  failBase = true;
+  const degraded = await runToolContract(eurlex_get_relations, {
+    celex_number: '02016R0679-20160504',
+    relation_types: ['interpreted_by'],
+  });
+  expect(degraded.isError).not.toBe(true);
+  expect((degraded.structuredContent as { notice?: string }).notice).toContain(
+    'CELLAR did not return its base-act CELEX',
+  );
+
+  // 3. Caller abort during base-act lookup rejects
+  failBase = false;
+  abortBase = new AbortController();
+  await expect(
+    eurlex_get_relations.handler(
+      eurlex_get_relations.input.parse({
+        celex_number: '02016R0679-20160504',
+        relation_types: ['interpreted_by'],
+      }),
+      createMockContext({ errors: eurlex_get_relations.errors, signal: abortBase.signal }),
+    ),
+  ).rejects.toThrow();
+  expect(abortBase.signal.aborted).toBe(true);
+});
+
+it('runs unannotated interpreting rulings count concurrently with traversal through the actual service, degrades on CELLAR error, and propagates abort (#281)', async () => {
+  initService();
+  const gdprWork = `${CELLAR}3e485e15-11bd-11e6-ba9a-01aa75ed71a1`;
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let unannotatedValue = '14';
+  let failCount = false;
+  let abortCount: AbortController | undefined;
+  const bodies: string[] = [];
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (_url: string, init: RequestInit) => {
+      const body = String(init.body);
+      bodies.push(body);
+      maxInFlight = Math.max(maxInFlight, ++inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      inFlight--;
+      if (body.includes('AS ?unannotated')) {
+        if (abortCount) {
+          abortCount.abort();
+          throw new DOMException('This operation was aborted', 'AbortError');
+        }
+        if (failCount) return new Response('Virtuoso error', { status: 400 });
+        return new Response(
+          JSON.stringify({
+            head: { vars: ['unannotated'] },
+            results: {
+              bindings: [
+                {
+                  unannotated: {
+                    type: 'literal',
+                    datatype: 'http://www.w3.org/2001/XMLSchema#integer',
+                    value: unannotatedValue,
+                  },
+                },
+              ],
+            },
+          }),
+        );
+      }
+      if (isResolutionQuery(body)) {
+        return new Response(
+          JSON.stringify({
+            head: { vars: ['celexNumber', 'work'] },
+            results: {
+              bindings: requestedCelex(body).map((c) => ({
+                celexNumber: { type: 'literal', value: c },
+                work: { type: 'uri', value: gdprWork },
+              })),
+            },
+          }),
+        );
+      }
+      return new Response(JSON.stringify({ head: { vars: [] }, results: { bindings: [] } }));
+    }),
+  );
+
+  // 1. Concurrent with traversal (maxInFlight >= 2, 1 resolve + 1 traversal + 1 count = 3)
+  const ok = await runToolContract(eurlex_get_relations, {
+    celex_number: '32016R0679',
+    relation_types: ['interpreted_by'],
+    article: '170',
+  });
+  expect(ok.isError).not.toBe(true);
+  expect(maxInFlight).toBeGreaterThanOrEqual(2);
+  expect(bodies).toHaveLength(3);
+  for (const body of bodies) {
+    expect(Buffer.byteLength(body, 'utf8')).toBeLessThanOrEqual(CELLAR_REQUEST_LIMIT_BYTES);
+  }
+  const countBody = bodies.find((b) => b.includes('AS ?unannotated'));
+  expect(countBody).toContain(
+    'FILTER NOT EXISTS { ?relatedWork cdm:resource_legal_id_celex ?ownCelex',
+  );
+  expect(countBody).toContain('reference_to_modified_location');
+  expect((ok.structuredContent as { notice?: string }).notice).toContain('14 interpreting rulings');
+
+  // 2. Count === 0
+  unannotatedValue = '0';
+  const zero = await runToolContract(eurlex_get_relations, {
+    celex_number: '32016R0679',
+    relation_types: ['interpreted_by'],
+    article: '170',
+  });
+  expect((zero.structuredContent as { notice?: string }).notice).toContain(
+    'no interpreting ruling was left out for lacking a provision',
+  );
+
+  // 3. CELLAR error on count degrades to present wording
+  failCount = true;
+  const degraded = await runToolContract(eurlex_get_relations, {
+    celex_number: '32016R0679',
+    relation_types: ['interpreted_by'],
+    article: '170',
+  });
+  expect(degraded.isError).not.toBe(true);
+  expect((degraded.structuredContent as { notice?: string }).notice).toBe(
+    'No interpreted_by rulings with a recorded provision in Article 170 were found for 32016R0679; rulings CELLAR records no provision for are left out. Name another article, or drop article to list every interpreting ruling.',
+  );
+
+  // 4. Caller abort during count query rejects
+  failCount = false;
+  abortCount = new AbortController();
+  await expect(
+    eurlex_get_relations.handler(
+      eurlex_get_relations.input.parse({
+        celex_number: '32016R0679',
+        relation_types: ['interpreted_by'],
+        article: '170',
+      }),
+      createMockContext({ errors: eurlex_get_relations.errors, signal: abortCount.signal }),
+    ),
+  ).rejects.toThrow();
+  expect(abortCount.signal.aborted).toBe(true);
+});
