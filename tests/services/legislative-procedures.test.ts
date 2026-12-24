@@ -5,9 +5,19 @@
  * @module tests/services/legislative-procedures.test
  */
 
+import { JsonRpcErrorCode, McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it, vi } from 'vitest';
-import { fetchLegislativeProcedures } from '@/services/cellar-sparql/legislative-procedures.js';
+import type { CellarSparqlService } from '@/services/cellar-sparql/cellar-sparql-service.js';
+import {
+  fetchLegislativeProcedures,
+  fetchLegislativeProceduresBatch,
+} from '@/services/cellar-sparql/legislative-procedures.js';
+import { BEST_EFFORT_READ_TIMEOUT_MS } from '@/services/cellar-sparql/relation-traversal.js';
+import {
+  CELLAR_REQUEST_LIMIT_BYTES,
+  sparqlRequestBytes,
+} from '@/services/cellar-sparql/sparql-request-body.js';
 
 type Row = Record<string, { type: string; value: string }>;
 
@@ -246,5 +256,188 @@ describe('fetchLegislativeProcedures', () => {
       row(flagged('2012/0011/COD', 'adopted')),
     ]);
     expect(procedures).toEqual([{ reference: '2012/0011(COD)', status: 'adopted' }]);
+  });
+});
+
+describe('fetchLegislativeProceduresBatch', () => {
+  const WORK_EPRIVACY =
+    'http://publications.europa.eu/resource/cellar/b54bd5d0-d809-11e6-ad7c-01aa75ed71a1';
+  const WORK_MULTI =
+    'http://publications.europa.eu/resource/cellar/f846b904-104b-11ee-b12e-01aa75ed71a1';
+  const WORK_GDPR =
+    'http://publications.europa.eu/resource/cellar/3e485e15-11bd-11e6-ba9a-01aa75ed71a1';
+  const WORK_NONE =
+    'http://publications.europa.eu/resource/cellar/7b33d160-973d-4e05-aa52-9272aa2006cc';
+
+  function batchRow(actWork: string, dossier: Dossier): Row {
+    return {
+      actWork: { type: 'uri', value: actWork },
+      ...row(dossier),
+    };
+  }
+
+  it('sends no query for an empty list or when every URI fails isSafeSparqlIri', async () => {
+    const query = vi.fn(async () => [] as Row[]);
+    const ctx = createMockContext();
+
+    await expect(fetchLegislativeProceduresBatch({ query }, [], ctx)).resolves.toEqual({
+      kind: 'read',
+      proceduresByWork: new Map(),
+    });
+    await expect(
+      fetchLegislativeProceduresBatch(
+        { query },
+        ['', 'not a uri', 'http://example.org/a> { ?s ?p ?o } <http://x'],
+        ctx,
+      ),
+    ).resolves.toEqual({
+      kind: 'read',
+      proceduresByWork: new Map(),
+    });
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it('wraps VALUES ?actWork and the 3-arm UNION in a SELECT DISTINCT subselect, forwards BEST_EFFORT_READ_TIMEOUT_MS, and deduplicates/filters URIs', async () => {
+    const query = vi.fn<CellarSparqlService['query']>(async () => []);
+    const ctx = createMockContext();
+
+    await fetchLegislativeProceduresBatch(
+      { query },
+      [WORK_EPRIVACY, 'http://bad uri>', WORK_GDPR, WORK_EPRIVACY],
+      ctx,
+    );
+
+    expect(query).toHaveBeenCalledTimes(1);
+    const [sparql, passedCtx, options] = query.mock.calls[0] ?? [];
+    expect(passedCtx).toBe(ctx);
+    expect(options).toEqual({ timeoutMs: BEST_EFFORT_READ_TIMEOUT_MS });
+    expect(sparql).toContain('SELECT DISTINCT ?actWork ?procedure WHERE {');
+    expect(sparql).toContain(`VALUES ?actWork { <${WORK_EPRIVACY}> <${WORK_GDPR}> }`);
+    expect(sparql).toContain('{ ?actWork cdm:work_part_of_dossier ?procedure . }');
+    expect(sparql).toContain('{ ?procedure cdm:dossier_produces_resource_legal ?actWork . }');
+    expect(sparql).toContain('{ ?procedure cdm:dossier_initiated_by_act_preparatory ?actWork . }');
+    expect(sparql).toContain('GROUP BY ?actWork ?procedure ?procedureRef');
+    expect(sparql).not.toContain('bad uri');
+    expect(sparql).not.toMatch(/withdrawalDate|adoptedActs|file-status|dossier_date_adopted|LIMIT/);
+  });
+
+  it('maps each work to sorted { reference, status? } summaries, applying the single-flag status rule and skipping incomplete rows', async () => {
+    const query = vi.fn(async () => [
+      batchRow(WORK_MULTI, flagged('2021/0430/CNS', 'withdrawn')),
+      batchRow(WORK_MULTI, flagged('2018/0135/CNS', 'adopted')),
+      batchRow(WORK_EPRIVACY, {
+        ref: '2017/0003/COD',
+        adopted: '0',
+        withdrawn: '1',
+        pending: '0',
+        notAdopted: '0',
+      }),
+      // Conflicting flags: status omitted, reference kept.
+      batchRow(WORK_GDPR, { ref: '2012/0011/COD', adopted: 'true', withdrawn: 'true' }),
+      // Non-standard reference shape kept verbatim, no flags recorded -> no status.
+      batchRow(WORK_GDPR, { ref: '2008/0073/' }),
+      // Incomplete rows skipped.
+      { actWork: { type: 'uri', value: WORK_NONE } },
+      { procedureRef: { type: 'literal', value: '2020/0001/COD' } },
+    ]);
+
+    const readResult = await fetchLegislativeProceduresBatch(
+      { query },
+      [WORK_EPRIVACY, WORK_MULTI, WORK_GDPR, WORK_NONE],
+      createMockContext(),
+    );
+
+    expect(readResult.kind).toBe('read');
+    if (readResult.kind !== 'read') return;
+    expect(readResult.proceduresByWork.get(WORK_MULTI)).toEqual([
+      { reference: '2018/0135(CNS)', status: 'adopted' },
+      { reference: '2021/0430(CNS)', status: 'withdrawn' },
+    ]);
+    expect(readResult.proceduresByWork.get(WORK_EPRIVACY)).toEqual([
+      { reference: '2017/0003(COD)', status: 'withdrawn' },
+    ]);
+    expect(readResult.proceduresByWork.get(WORK_GDPR)).toEqual([
+      { reference: '2008/0073/' },
+      { reference: '2012/0011(COD)' },
+    ]);
+    expect(readResult.proceduresByWork.has(WORK_NONE)).toBe(false);
+    // Search-row summaries never carry withdrawal_date or adopted_acts.
+    for (const list of readResult.proceduresByWork.values()) {
+      for (const proc of list) {
+        expect(proc).not.toHaveProperty('withdrawal_date');
+        expect(proc).not.toHaveProperty('adopted_acts');
+      }
+    }
+  });
+
+  it('splits 100 CELLAR work URIs across chunks under CELLAR_REQUEST_LIMIT_BYTES and merges results', async () => {
+    const works = Array.from(
+      { length: 100 },
+      (_, i) =>
+        `http://publications.europa.eu/resource/cellar/${String(i).padStart(8, '0')}-11bd-11e6-ba9a-01aa75ed71a1`,
+    );
+    const query = vi.fn(async (sparql: string) => {
+      expect(sparqlRequestBytes(sparql)).toBeLessThanOrEqual(CELLAR_REQUEST_LIMIT_BYTES);
+      const uris = [
+        ...sparql.matchAll(/<(http:\/\/publications\.europa\.eu\/resource\/cellar\/[^>]+)>/g),
+      ].map((m) => m[1] ?? '');
+      return uris.map((uri, idx) =>
+        batchRow(uri, flagged(`2024/${String(idx + 1).padStart(4, '0')}/COD`, 'pending')),
+      );
+    });
+
+    const readResult = await fetchLegislativeProceduresBatch({ query }, works, createMockContext());
+
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(readResult.kind).toBe('read');
+    if (readResult.kind !== 'read') return;
+    expect(readResult.proceduresByWork.size).toBe(100);
+    expect(readResult.proceduresByWork.get(works[0]!)).toEqual([
+      { reference: '2024/0001(COD)', status: 'pending' },
+    ]);
+    expect(readResult.proceduresByWork.get(works[99]!)).toBeDefined();
+  });
+
+  it('degrades to { kind: "unread" } with a warning on a degradable CELLAR error', async () => {
+    const query = vi.fn(async () => {
+      throw serviceUnavailable('CELLAR SPARQL query timed out', { reason: 'sparql_timeout' });
+    });
+    const ctx = createMockContext();
+    const warn = vi.spyOn(ctx.log, 'warning');
+
+    const readResult = await fetchLegislativeProceduresBatch({ query }, [WORK_EPRIVACY], ctx);
+
+    expect(readResult).toEqual({ kind: 'unread' });
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it('propagates caller cancellation, RequestCancelled, and non-McpError failures', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const abortedCtx = createMockContext({ signal: controller.signal });
+    const timeoutQuery = vi.fn(async () => {
+      throw serviceUnavailable('timed out', { reason: 'sparql_timeout' });
+    });
+    await expect(
+      fetchLegislativeProceduresBatch({ query: timeoutQuery }, [WORK_EPRIVACY], abortedCtx),
+    ).rejects.toThrow('timed out');
+
+    const cancelledQuery = vi.fn(async () => {
+      throw new McpError(JsonRpcErrorCode.RequestCancelled, 'Request cancelled');
+    });
+    await expect(
+      fetchLegislativeProceduresBatch(
+        { query: cancelledQuery },
+        [WORK_EPRIVACY],
+        createMockContext(),
+      ),
+    ).rejects.toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+
+    const bugQuery = vi.fn(async () => {
+      throw new TypeError('unexpected internal bug');
+    });
+    await expect(
+      fetchLegislativeProceduresBatch({ query: bugQuery }, [WORK_EPRIVACY], createMockContext()),
+    ).rejects.toThrow(TypeError);
   });
 });

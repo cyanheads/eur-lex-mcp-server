@@ -76,9 +76,15 @@ export interface FixtureAct {
   /**
    * Each ruling whose `case-law_declares_void_resource_legal` (`void`) or
    * `case-law_declares_void_by_preliminary_ruling_resource_legal` (`invalid`) names this
-   * act (#256), with the provisions its axioms record.
+   * act (#256), with the provisions its axioms record and any appellate rulings that set
+   * the annulling ruling aside (#265).
    */
-  struckDownBy?: { edge: 'invalid' | 'void'; celex: string; provisions?: string[] }[];
+  struckDownBy?: {
+    edge: 'invalid' | 'void';
+    celex: string;
+    provisions?: string[];
+    setAsideBy?: string[];
+  }[];
   title: string;
   /** `cdm:directive_date_transposition` values. */
   transposition?: string[];
@@ -189,6 +195,11 @@ export const WORK = {
   privacyShield: `${CELLAR}c183d956-57a6-11e6-89bd-01aa75ed71a1`,
   footwear: `${CELLAR}2ec2fcdc-5680-11e3-a8cb-01aa75ed71a1`,
   competitionNotice: `${CELLAR}cbeafdc0-9a59-11e5-b3b7-01aa75ed71a1`,
+  excessProfit: `${CELLAR}14f06582-8439-11e6-b076-01aa75ed71a1`,
+  stateAid2000: `${CELLAR}fbdafea3-c1db-46ab-9926-1b2ce8168499`,
+  spanishGoodwill: `${CELLAR}dc25261b-3bb8-4bf8-8ec1-b40ba61ed6a3`,
+  mixedVoidedReg: `${CELLAR}fixture-32013R0501`,
+  mixedMultiSetAsideDec: `${CELLAR}fixture-32014D0200`,
 } as const;
 
 /** The Official Journal reference facts of an act (#169), as CELLAR held them on 2026-10-24. */
@@ -734,6 +745,82 @@ export const ACTS: Record<string, FixtureAct> = {
     { ...proposal(WORK.competitionNotice, '2015-06-24'), type: `${RT}NOTICE` },
     [{ edge: 'void', celex: '62015TJ0522', provisions: ['A02P1LF', 'A02P1LG'] }],
   ),
+  /** #265: annulled by 62016TJ0131 (no provision), set aside on appeal by 62019CJ0337. */
+  '32016D1699': withRulings(
+    withReasons(base(WORK.excessProfit, '2016-01-11', '1', ['COM'], 3, 1, 'DEC'), {
+      entryIntoForce: ['2016-01-12'],
+      endOfValidity: [OPEN_ENDED],
+    }),
+    [{ edge: 'void', celex: '62016TJ0131', setAsideBy: ['62019CJ0337'] }],
+  ),
+  /** Synthetic consolidation of 32016D1699 to verify base-act inheritance of set-aside rulings. */
+  '02016D1699-20190214': consolidation(
+    `${CELLAR}fixture-02016D1699-2019`,
+    WORK.excessProfit,
+    '2019-02-14',
+  ),
+  /** #265: annulled in provisions A02, A03 by 62000TJ0308, set aside by two appellate CELEX records. */
+  '32000D0797': withRulings(
+    withReasons(base(WORK.stateAid2000, '2000-07-12', '1', ['COM'], 3, 1, 'DEC'), {
+      entryIntoForce: ['2000-07-12'],
+      endOfValidity: [OPEN_ENDED],
+    }),
+    [
+      {
+        edge: 'void',
+        celex: '62000TJ0308',
+        provisions: ['A03', 'A02'],
+        setAsideBy: ['62004CJ0408', '62004CA0408'],
+      },
+    ],
+  ),
+  /** #265: annulled in provisions A01P1, A04 by two GC judgments both set aside by one CJEU ruling. */
+  '32011D0282': withRulings(
+    withReasons(base(WORK.spanishGoodwill, '2011-01-12', '1', ['COM'], 3, 1, 'DEC'), {
+      entryIntoForce: ['2011-01-13'],
+      endOfValidity: [OPEN_ENDED],
+    }),
+    [
+      {
+        edge: 'void',
+        celex: '62011TJ0399',
+        provisions: ['A04', 'A01P1'],
+        setAsideBy: ['62015CJ0020'],
+      },
+      {
+        edge: 'void',
+        celex: '62010TJ0219',
+        provisions: ['A01P1', 'A04'],
+        setAsideBy: ['62015CJ0020'],
+      },
+    ],
+  ),
+  /** #265: mixed act — one annulling ruling set aside on appeal, one standing. */
+  '32013R0501': withRulings(
+    withReasons(base(WORK.mixedVoidedReg, '2013-05-29', '0', ['CONSIL'], 3, 1, 'REG_IMPL'), {
+      entryIntoForce: ['2013-06-06'],
+      endOfValidity: ['2013-06-05'],
+    }),
+    [
+      { edge: 'void', celex: '62013TJ0412', setAsideBy: ['62015CJ0247'] },
+      { edge: 'void', celex: '62013TJ0413' },
+    ],
+  ),
+  /** #265: mixed act with multi-CELEX set-aside where one appellate ruling also annulled directly. */
+  '32014D0200': withRulings(
+    withReasons(base(WORK.mixedMultiSetAsideDec, '2013-07-17', '1', ['COM'], 3, 1, 'DEC'), {
+      entryIntoForce: ['2013-07-18'],
+      endOfValidity: [OPEN_ENDED],
+    }),
+    [
+      {
+        edge: 'void',
+        celex: '62013TJ0515',
+        setAsideBy: ['62020CJ0649', '62016CJ0128'],
+      },
+      { edge: 'void', celex: '62020CJ0649' },
+    ],
+  ),
 };
 
 /** A procedure dossier: one carrying `procedure_code_interinstitutional_reference_procedure` (#180). */
@@ -1066,9 +1153,11 @@ function coreRow(sparql: string): Row {
 }
 
 /**
- * The rulings column (#256): a line for each ruling and provision of every edge the query
- * reads, written `field ruling provision` as the query's `CONCAT` does, and an empty
- * string when none binds. A query that carries no such edge gets no column.
+ * The rulings columns (#256, #265): a line for each ruling and provision of every edge
+ * the query reads, written `field ruling provision` as the query's `CONCAT` does, plus
+ * `ruling setAside` lines in `voidingSetAside` when the query reads set-aside edges on
+ * annulling rulings. An empty string when none binds; a query that carries no such edge
+ * gets no column.
  */
 function rulingColumns(sparql: string): Row {
   const edges = [
@@ -1088,7 +1177,21 @@ function rulingColumns(sparql: string): Row {
         provisions.map((provision) => `${field} ${celex} ${provision}`),
       );
   });
-  return { voidingRulings: literal(lines.join('\n')) };
+  const columns: Row = { voidingRulings: literal(lines.join('\n')) };
+  if (
+    sparql.includes('AS ?voidingSetAside)') &&
+    sparql.includes('?setAsideRuling cdm:case-law_declares_void_resource_legal ?ruling')
+  ) {
+    const voidWork =
+      /\?ruling cdm:case-law_declares_void_resource_legal <([^>]+)>/.exec(sparql)?.[1] ?? '';
+    const setAsideLines = (byUri.get(voidWork)?.act.struckDownBy ?? [])
+      .filter((ruling) => ruling.edge === 'void')
+      .flatMap(({ celex, setAsideBy = [] }) =>
+        setAsideBy.map((appellate) => `${celex} ${appellate}`),
+      );
+    columns.voidingSetAside = literal(setAsideLines.join('\n'));
+  }
+  return columns;
 }
 
 const FD_335 = 'http://publications.europa.eu/resource/authority/fd_335/';

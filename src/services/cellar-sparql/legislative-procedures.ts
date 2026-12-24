@@ -1,13 +1,18 @@
 /**
  * @fileoverview The interinstitutional procedures an act belongs to — each one's
  * reference, its status (adopted, withdrawn, pending, not adopted), its withdrawal
- * date, and the acts it produced. Shared by eurlex_get_document and the
- * eurlex://document/{celexNumber} resource so both surfaces read them identically.
+ * date, and the acts it produced. Shared by eurlex_get_document, the
+ * eurlex://document/{celexNumber} resource, and eurlex_search_documents so every
+ * surface reads the same three dossier predicates, reference grammar, and status rule.
  * @module services/cellar-sparql/legislative-procedures
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { CellarSparqlService } from './cellar-sparql-service.js';
+import { isSafeSparqlIri } from './eli-resolution.js';
+import { BEST_EFFORT_READ_TIMEOUT_MS, isDegradableCellarError } from './relation-traversal.js';
+import { queryRequestChunks } from './request-chunks.js';
+import type { SparqlBinding } from './types.js';
 
 /** A procedure's status, from the one CELLAR flag set true on its dossier. */
 export const PROCEDURE_STATUS_VALUES = ['adopted', 'withdrawn', 'pending', 'not_adopted'] as const;
@@ -15,16 +20,25 @@ export const PROCEDURE_STATUS_VALUES = ['adopted', 'withdrawn', 'pending', 'not_
 /** One procedure status. */
 export type ProcedureStatus = (typeof PROCEDURE_STATUS_VALUES)[number];
 
-/** One interinstitutional procedure; each optional field is absent when CELLAR records none. */
-export interface LegislativeProcedure {
-  /** CELEX of each act the procedure produced, sorted. */
-  adopted_acts?: string[];
+/** Summary of one interinstitutional procedure on a search row: reference and status only. */
+export interface LegislativeProcedureSummary {
   /** The reference in its cited form, `2021/0106(COD)`, or verbatim in any other shape. */
   reference: string;
   status?: ProcedureStatus;
+}
+
+/** One interinstitutional procedure; each optional field is absent when CELLAR records none. */
+export interface LegislativeProcedure extends LegislativeProcedureSummary {
+  /** CELEX of each act the procedure produced, sorted. */
+  adopted_acts?: string[];
   /** `cdm:dossier_date_withdrawn`, on a procedure flagged withdrawn. */
   withdrawal_date?: string;
 }
+
+/** Outcome of reading a page of works' procedures best-effort: a map by work URI, or unread on CELLAR failure. */
+export type LegislativeProceduresBatchRead =
+  | { kind: 'read'; proceduresByWork: Map<string, LegislativeProcedureSummary[]> }
+  | { kind: 'unread' };
 
 /** The variable each status flag aggregates into, and the status it sets. */
 const STATUS_FLAGS = [
@@ -49,6 +63,35 @@ const STORED_REFERENCE = /^(\d{4})\/([0-9A-Z]+)\/([A-Z]+)$/;
 function citedReference(stored: string): string {
   const match = STORED_REFERENCE.exec(stored);
   return match ? `${match[1]}/${match[2]}(${match[3]})` : stored;
+}
+
+/**
+ * Read the four dossier status flags from one grouped row: `status` is set only when
+ * exactly one flag is true (absent when none or several are true), and `isWithdrawn`
+ * records whether the withdrawn flag itself is true.
+ */
+function readStatusFlags(binding: SparqlBinding): {
+  isWithdrawn: boolean;
+  status?: ProcedureStatus;
+} {
+  const flagged = STATUS_FLAGS.filter(
+    ([variable]) =>
+      CellarSparqlService.parseBoolean(CellarSparqlService.bindingValue(binding, variable)) ===
+      true,
+  );
+  const status = flagged.length === 1 ? flagged[0]?.[1] : undefined;
+  return {
+    isWithdrawn: flagged.some(([variable]) => variable === 'withdrawn'),
+    ...(status ? { status } : {}),
+  };
+}
+
+/** Deterministic code-unit order by cited procedure reference. */
+function compareByReference(
+  a: LegislativeProcedureSummary,
+  b: LegislativeProcedureSummary,
+): number {
+  return a.reference < b.reference ? -1 : a.reference > b.reference ? 1 : 0;
 }
 
 /**
@@ -105,12 +148,8 @@ WHERE {
   for (const b of await svc.query(query, ctx)) {
     const stored = CellarSparqlService.bindingValue(b, 'procedureRef');
     if (!stored) continue;
-    const flagged = STATUS_FLAGS.filter(
-      ([variable]) =>
-        CellarSparqlService.parseBoolean(CellarSparqlService.bindingValue(b, variable)) === true,
-    );
-    const status = flagged.length === 1 ? flagged[0]?.[1] : undefined;
-    const withdrawalDate = flagged.some(([variable]) => variable === 'withdrawn')
+    const { status, isWithdrawn } = readStatusFlags(b);
+    const withdrawalDate = isWithdrawn
       ? CellarSparqlService.bindingValue(b, 'withdrawalDate')?.slice(0, 10)
       : undefined;
     const adoptedActs = [
@@ -125,7 +164,94 @@ WHERE {
       ...(adoptedActs.length > 0 ? { adopted_acts: adoptedActs } : {}),
     });
   }
-  return procedures.sort((a, b) =>
-    a.reference < b.reference ? -1 : a.reference > b.reference ? 1 : 0,
-  );
+  return procedures.sort(compareByReference);
+}
+
+/**
+ * Batched procedure-summary query for a chunk of act work IRIs (#282).
+ *
+ * `VALUES ?actWork` and the 3-arm `UNION` sit inside a `SELECT DISTINCT ?actWork ?procedure`
+ * subselect: on Virtuoso, flat `VALUES` + 3-arm `UNION` + `OPTIONAL` + `GROUP BY`
+ * silently drops works (such as `52017PC0010`) when non-procedure works share the same
+ * `VALUES` block, whereas the subselect returns every matching pair reliably.
+ */
+function batchedProceduresQuery(actWorks: readonly string[]): string {
+  const values = actWorks.map((uri) => `<${uri}>`).join(' ');
+  return `
+SELECT ?actWork ?procedureRef
+  (MAX(STR(?adoptedFlag)) AS ?adopted)
+  (MAX(STR(?withdrawnFlag)) AS ?withdrawn)
+  (MAX(STR(?pendingFlag)) AS ?pending)
+  (MAX(STR(?notAdoptedFlag)) AS ?notAdopted)
+WHERE {
+  {
+    SELECT DISTINCT ?actWork ?procedure WHERE {
+      VALUES ?actWork { ${values} }
+      { ?actWork cdm:work_part_of_dossier ?procedure . }
+      UNION
+      { ?procedure cdm:dossier_produces_resource_legal ?actWork . }
+      UNION
+      { ?procedure cdm:dossier_initiated_by_act_preparatory ?actWork . }
+    }
+  }
+  ?procedure cdm:procedure_code_interinstitutional_reference_procedure ?procedureRef .
+  OPTIONAL { ?procedure cdm:dossier_adopted-proposal ?adoptedFlag . }
+  OPTIONAL { ?procedure cdm:dossier_withdrawn-proposal ?withdrawnFlag . }
+  OPTIONAL { ?procedure cdm:dossier_pending-proposal ?pendingFlag . }
+  OPTIONAL { ?procedure cdm:dossier_not-adopted-proposal ?notAdoptedFlag . }
+} GROUP BY ?actWork ?procedure ?procedureRef`;
+}
+
+/**
+ * Read the interinstitutional procedure summaries (`{ reference, status? }`, sorted by
+ * reference) for a page of act works (#282), split across as few requests as CELLAR's
+ * 8,192-byte limit allows ({@link queryRequestChunks}). Only URIs passing
+ * {@link isSafeSparqlIri} are sent, deduplicated in order; no valid URI sends no query.
+ *
+ * Best-effort: bounded by {@link BEST_EFFORT_READ_TIMEOUT_MS}, a degradable CELLAR
+ * failure logs a warning and returns `{ kind: 'unread' }` so the caller still serves
+ * the page and discloses the omission in `notice`. Caller cancellation, `RequestCancelled`,
+ * and non-`McpError` failures propagate.
+ */
+export async function fetchLegislativeProceduresBatch(
+  svc: Pick<CellarSparqlService, 'query'>,
+  actWorks: readonly string[],
+  ctx: Context,
+): Promise<LegislativeProceduresBatchRead> {
+  const safeWorks = [...new Set(actWorks.filter(isSafeSparqlIri))];
+  if (safeWorks.length === 0) return { kind: 'read', proceduresByWork: new Map() };
+
+  let bindings: SparqlBinding[];
+  try {
+    bindings = await queryRequestChunks(svc, safeWorks, batchedProceduresQuery, ctx, {
+      timeoutMs: BEST_EFFORT_READ_TIMEOUT_MS,
+    });
+  } catch (error) {
+    if (!isDegradableCellarError(error, ctx.signal)) throw error;
+    ctx.log.warning('Batched legislative procedures read failed; serving rows without them', {
+      workCount: safeWorks.length,
+      error: error.message,
+    });
+    return { kind: 'unread' };
+  }
+
+  const proceduresByWork = new Map<string, LegislativeProcedureSummary[]>();
+  for (const b of bindings) {
+    const actWork = CellarSparqlService.bindingValue(b, 'actWork');
+    const stored = CellarSparqlService.bindingValue(b, 'procedureRef');
+    if (!actWork || !stored) continue;
+    const { status } = readStatusFlags(b);
+    let list = proceduresByWork.get(actWork);
+    if (!list) {
+      list = [];
+      proceduresByWork.set(actWork, list);
+    }
+    list.push({
+      reference: citedReference(stored),
+      ...(status ? { status } : {}),
+    });
+  }
+  for (const list of proceduresByWork.values()) list.sort(compareByReference);
+
+  return { kind: 'read', proceduresByWork };
 }

@@ -625,7 +625,7 @@ export class CellarSparqlService {
           // best-effort read degrades on it rather than failing the call.
           throw serviceUnavailable(
             'CELLAR SPARQL request failed before a complete response arrived',
-            undefined,
+            { reason: 'sparql_unavailable' },
             { cause: error },
           );
         } finally {
@@ -643,9 +643,28 @@ export class CellarSparqlService {
           const failure = virtuosoFailure(text, generatedQuery);
           if (failure?.deterministic) throw failure.error;
           throw serviceUnavailable(`CELLAR SPARQL HTTP ${response.status}`, {
+            reason: 'sparql_unavailable',
             status: response.status,
             ...(response.status === 501 ? { retryable: false } : {}),
           });
+        }
+
+        // CELLAR's AWS WAF throttles request bursts with an empty HTTP 202 for 30–60 s
+        // (#278). Check before JSON parsing so it fails on attempt 1 with a wait hint
+        // rather than retrying 4 times as a JSON parse failure; a non-empty 202 carrying
+        // valid SPARQL results still resolves normally.
+        if (response.status === 202 && text.trim().length === 0) {
+          throw serviceUnavailable(
+            'CELLAR SPARQL is temporarily throttling requests (empty HTTP 202).',
+            {
+              reason: 'sparql_unavailable',
+              status: 202,
+              retryable: true,
+              recovery: {
+                hint: 'CELLAR is temporarily throttling requests (HTTP 202). Wait about a minute and call again.',
+              },
+            },
+          );
         }
 
         // A results body is the answer, even when a literal in it quotes Virtuoso
@@ -658,9 +677,12 @@ export class CellarSparqlService {
         if (/^\s*<(!DOCTYPE\s+html|html[\s>])/i.test(text)) {
           throw serviceUnavailable(
             'CELLAR returned HTML instead of SPARQL results — possibly rate-limited.',
+            { reason: 'sparql_unavailable' },
           );
         }
-        throw serviceUnavailable('Failed to parse CELLAR SPARQL response as JSON');
+        throw serviceUnavailable('Failed to parse CELLAR SPARQL response as JSON', {
+          reason: 'sparql_unavailable',
+        });
       },
       {
         operation: 'CellarSparqlService.query',
@@ -671,15 +693,18 @@ export class CellarSparqlService {
          * One attempt per query for every `sparql_timeout`: a retryable one is the
          * caller's to retry, never this ladder's (#78). One for an HTTP 403 too: it is
          * CELLAR's load balancer refusing the request, and no refusal seen there has
-         * cleared on a re-send seconds later (#206). It stays an outage with no reason,
-         * since its page names no cause. A stalled first request is sent again (#193);
-         * other outages keep the default.
+         * cleared on a re-send seconds later (#206). One for an empty HTTP 202 throttle:
+         * CELLAR's WAF holds the throttle for 30–60 s, so retrying inside the call only
+         * extends it (#278). A stalled first request is sent again (#193); other outages
+         * keep the default.
          */
         isTransient: (error) =>
           error instanceof StalledRequest ||
           (!(
             error instanceof McpError &&
-            (error.data?.reason === 'sparql_timeout' || error.data?.status === 403)
+            (error.data?.reason === 'sparql_timeout' ||
+              error.data?.status === 403 ||
+              error.data?.status === 202)
           ) &&
             defaultIsTransient(error)),
       },

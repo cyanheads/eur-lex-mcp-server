@@ -787,6 +787,82 @@ export interface ConsolidationBase {
   workUri: string;
 }
 
+/**
+ * Outcome of reading a consolidated work's base-act CELEX through
+ * {@link CONSOLIDATION_BASE_PREDICATE} (#277): found, absent (no link or no CELEX on
+ * the base work), or unread because CELLAR failed.
+ */
+export type ConsolidationBaseCelexRead =
+  { baseCelex: string; kind: 'found' } | { kind: 'none' } | { kind: 'unread' };
+
+/**
+ * Resolve a consolidated work's base-act CELEX via {@link CONSOLIDATION_BASE_PREDICATE}
+ * without scanning consolidated versions (#277). Best-effort: bounded by
+ * {@link BEST_EFFORT_READ_TIMEOUT_MS}; CELLAR failures log a warning and return
+ * `{ kind: 'unread' }`, while caller abort, `RequestCancelled`, and non-CELLAR errors
+ * propagate.
+ */
+export async function findConsolidationBaseCelex(
+  svc: Pick<CellarSparqlService, 'query'>,
+  workUri: string,
+  ctx: Context,
+): Promise<ConsolidationBaseCelexRead> {
+  if (!isSafeSparqlIri(workUri)) return { kind: 'none' };
+  const query = `SELECT ?baseCelex WHERE {
+  <${workUri}> ${CONSOLIDATION_BASE_PREDICATE} ?baseWork .
+  ?baseWork cdm:resource_legal_id_celex ?baseCelex .
+} ORDER BY ?baseCelex LIMIT 1`;
+  let bindings: SparqlBinding[];
+  try {
+    bindings = await svc.query(query, ctx, { timeoutMs: BEST_EFFORT_READ_TIMEOUT_MS });
+  } catch (error) {
+    if (!isDegradableCellarError(error, ctx.signal)) throw error;
+    ctx.log.warning('Consolidated base-act lookup failed; continuing without base_act_celex', {
+      workUri,
+      error: error.message,
+    });
+    return { kind: 'unread' };
+  }
+  const baseCelex = CellarSparqlService.bindingValue(bindings[0], 'baseCelex');
+  return baseCelex ? { kind: 'found', baseCelex } : { kind: 'none' };
+}
+
+/**
+ * Count canonical interpreting rulings of `workUri` for which CELLAR records no
+ * `reference_to_modified_location` axiom (#281), excluding `do_not_index` copies via
+ * {@link copyExclusion}. Best-effort: bounded by {@link BEST_EFFORT_READ_TIMEOUT_MS};
+ * returns `undefined` on a degradable CELLAR error or missing/non-integer count, while
+ * caller abort, `RequestCancelled`, and non-CELLAR errors propagate.
+ */
+export async function countUnannotatedInterpretingRulings(
+  svc: Pick<CellarSparqlService, 'query'>,
+  workUri: string,
+  ctx: Context,
+): Promise<number | undefined> {
+  if (!isSafeSparqlIri(workUri)) return;
+  const { predicate } = RELATION_SPECS.interpreted_by;
+  const query = `SELECT (COUNT(DISTINCT ?relatedWork) AS ?unannotated) WHERE {
+  ?relatedWork ${predicate} <${workUri}> .
+  ${copyExclusion('?relatedWork')}
+  FILTER NOT EXISTS { ${locationAxiom('?axiom', '?relatedWork', predicate, `<${workUri}>`, '?location')} }
+}`;
+  let bindings: SparqlBinding[];
+  try {
+    bindings = await svc.query(query, ctx, { timeoutMs: BEST_EFFORT_READ_TIMEOUT_MS });
+  } catch (error) {
+    if (!isDegradableCellarError(error, ctx.signal)) throw error;
+    ctx.log.warning('Unannotated interpreting rulings count failed; continuing without count', {
+      workUri,
+      error: error.message,
+    });
+    return;
+  }
+  const raw = CellarSparqlService.bindingValue(bindings[0], 'unannotated');
+  if (raw === undefined || !/^\d+$/.test(raw)) return;
+  const count = Number(raw);
+  return Number.isSafeInteger(count) ? count : undefined;
+}
+
 /** Where a CELEX stands among its act's consolidated versions. */
 export interface ConsolidationContext {
   /**

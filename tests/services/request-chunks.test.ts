@@ -243,4 +243,25 @@ describe('queryRequestChunks', () => {
       expect(call[2]).toEqual({ resendStalled: false });
     }
   });
+
+  it('forwards timeoutMs (and combined QueryOptions) to svc.query for every chunk (#282)', async () => {
+    const svc = { query: vi.fn<CellarSparqlService['query']>(async () => []) };
+    const ctx = createMockContext();
+
+    await queryRequestChunks(svc, loneKeys(2), queryFor, ctx, { timeoutMs: 10_000 });
+    expect(svc.query).toHaveBeenCalledTimes(2);
+    for (const call of svc.query.mock.calls) {
+      expect(call[2]).toEqual({ timeoutMs: 10_000 });
+    }
+
+    svc.query.mockClear();
+    await queryRequestChunks(svc, loneKeys(2), queryFor, ctx, {
+      timeoutMs: 10_000,
+      resendStalled: false,
+    });
+    expect(svc.query).toHaveBeenCalledTimes(2);
+    for (const call of svc.query.mock.calls) {
+      expect(call[2]).toEqual({ timeoutMs: 10_000, resendStalled: false });
+    }
+  });
 });

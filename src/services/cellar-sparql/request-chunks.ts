@@ -1,8 +1,8 @@
 /**
  * @fileoverview Splits a keyed CELLAR lookup across as few requests as CELLAR's
  * request limit allows, and sends them: the keyword's whole-CELEX family and
- * type-letter fragment lookups, the relation provisions follow-up, and the case-law
- * facts reader.
+ * type-letter fragment lookups, the relation provisions follow-up, the case-law
+ * facts reader, and the batched legislative-procedures reader.
  * @module services/cellar-sparql/request-chunks
  */
 
@@ -79,7 +79,7 @@ export async function queryRequestChunks<T>(
   items: readonly T[],
   queryFor: (chunk: readonly T[]) => string,
   ctx: Context,
-  options?: Pick<QueryOptions, 'resendStalled'>,
+  options?: QueryOptions,
 ): Promise<SparqlBinding[]> {
   const chunks = requestChunks(items, queryFor);
   const rows: SparqlBinding[] = [];
