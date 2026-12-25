@@ -15,6 +15,7 @@ import { eurlex_get_document } from '@/mcp-server/tools/definitions/eurlex-get-d
 import { initEurLexContentService } from '@/services/eurlex-content/eurlex-content-service.js';
 import { FORMEX_PACKAGE_MAX_BYTES } from '@/services/eurlex-content/formex-package.js';
 import { isResolutionQuery, resolutionRows } from '../fixtures/cellar-works.js';
+import { AG_OPINION_FORMEX_LEVEL1, JUDGMENT_FORMEX_LEVEL1 } from '../fixtures/eurlex-case-law.js';
 import {
   actByActPackage,
   buildZip,
@@ -206,5 +207,95 @@ describe('eurlex_get_document on a zipped Formex package (#108)', () => {
     expect(text.split('\n').at(-1)).toBe(
       '*No xml body exists for this work in the requested language. It is held in EN, but not as xml there: format "html" or "markdown" may serve it.*',
     );
+  });
+
+  it('serves a single-file manifest-less case-law judgment zip unwrapped with outline, paragraphs, and operative_part (#284)', async () => {
+    packageEntries = [
+      {
+        name: 'ECR_62021CJ0340_EN_01.xml',
+        content: JUDGMENT_FORMEX_LEVEL1,
+        method: 'deflated',
+        dataDescriptor: true,
+      },
+    ];
+
+    const outlined = await call({ celex_number: '62021CJ0340', outline: true });
+    expect(outlined.result.content_status).toBe('available');
+    expect(outlined.result.outline?.map((h) => h.label)).toEqual([
+      'Legal context',
+      'The dispute in the main proceedings and the questions referred for a preliminary ruling',
+      'Consideration of the questions referred',
+      'Costs',
+      'Operative part',
+    ]);
+    expect(outlined.text).toContain('Legal context');
+    expect(outlined.text).toContain('Operative part');
+
+    const full = await call({ celex_number: '62021CJ0340', content_mode: 'full' });
+    expect(full.result.content).toBe(JUDGMENT_FORMEX_LEVEL1);
+    expect(full.result.content).not.toContain('<formex-multipart');
+
+    const selected = await call({
+      celex_number: '62021CJ0340',
+      select: { paragraphs: '1,14', operative_part: true },
+    });
+    expect(selected.result.selection).toEqual({
+      requested: ['Paragraph 1', 'Paragraph 14', 'Operative part'],
+      matched: ['Paragraph 1', 'Paragraph 14', 'Operative part'],
+      missed: [],
+    });
+    expect(selected.result.content).toContain('unauthorised access');
+    expect(selected.result.content).toContain('On those grounds, the Court (Third Chamber)');
+    expect(selected.text).toContain('Returned: Paragraph 1, Paragraph 14, Operative part.');
+
+    // Served from cache across all three calls: only fmx4 404 + zip 200 on the first call.
+    expect(
+      mockFetch.mock.calls.map((c) => (c[1] as { headers: Record<string, string> }).headers.Accept),
+    ).toEqual(['application/xml;type=fmx4', ZIP]);
+  });
+
+  it('serves a single-file manifest-less AG opinion zip unwrapped with level-1 outline and paragraph selection (#284)', async () => {
+    packageEntries = [
+      {
+        name: 'ECR_62021CC0340_EN_01.xml',
+        content: AG_OPINION_FORMEX_LEVEL1,
+        method: 'deflated',
+        dataDescriptor: true,
+      },
+    ];
+
+    const outlined = await call({ celex_number: '62021CC0340', outline: true });
+    expect(outlined.result.content_status).toBe('available');
+    expect(outlined.result.outline?.map((h) => h.label)).toEqual([
+      'I. Legal framework',
+      'II. Facts, main proceedings and questions referred for a preliminary ruling',
+      'III. Legal analysis',
+      'IV. Conclusion',
+    ]);
+    expect(outlined.text).toContain('I. Legal framework');
+    expect(outlined.text).toContain('IV. Conclusion');
+
+    const selected = await call({
+      celex_number: '62021CC0340',
+      select: { paragraphs: '1,84' },
+    });
+    expect(selected.result.selection).toEqual({
+      requested: ['Paragraph 1', 'Paragraph 84'],
+      matched: ['Paragraph 1', 'Paragraph 84'],
+      missed: [],
+    });
+    expect(selected.result.content).toContain('personal data breach');
+    expect(selected.result.content).toContain('I propose that the Court answer');
+    expect(selected.text).toContain('Returned: Paragraph 1, Paragraph 84.');
+  });
+
+  it('closes a manifest-less TOC-only single-file zip as multipart_incomplete on both surfaces (#284)', async () => {
+    packageEntries = [{ name: 'L_202401689EN.toc.fmx.xml', content: '<PUBLICATION/>' }];
+
+    const { result, text } = await call({ celex_number: '62021CJ0340' });
+
+    expect(result.content_status).toBe('unavailable');
+    expect(result.content_unavailability_reason).toBe('multipart_incomplete');
+    expect(text).toContain('**Content unavailable because:** multipart_incomplete');
   });
 });

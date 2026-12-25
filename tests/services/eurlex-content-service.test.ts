@@ -1123,6 +1123,67 @@ ${strip(PACKAGE_ANNEX)}
         fetchXml('EN', createMockContext({ signal: controller.signal })),
       ).rejects.toThrow();
     });
+
+    it('serves a single-file manifest-less zipped Formex package unwrapped, cached, in 2 requests (#284)', async () => {
+      const xml =
+        '<?xml version="1.0" encoding="UTF-8"?><JUDGMENT><CONTENTS.JUDGMENT><NP.ECR IDENTIFIER="NP0001"><NO.P>1</NO.P><TXT>Single-file case-law judgment body from zip.</TXT></NP.ECR></CONTENTS.JUDGMENT></JUDGMENT>';
+      mockFetch.mockImplementation(
+        routeFormex(
+          zipOf([
+            {
+              name: 'ECR_62021CJ0340_EN_01.xml',
+              content: xml,
+              method: 'deflated',
+              dataDescriptor: true,
+            },
+          ]),
+        ),
+      );
+      const service = makeService();
+
+      const first = await service.fetchContent('62021CJ0340', 'EN', 'xml', createMockContext());
+      const second = await service.fetchContent('62021CJ0340', 'EN', 'xml', createMockContext());
+
+      expect(first.contentAvailable).toBe(true);
+      expect(first.content).toBe(xml);
+      expect(first.content).not.toContain('<formex-multipart');
+      expect(first.content).not.toContain('package manifest');
+      expect(mockFetch.mock.calls.map((call) => headersOf(call).Accept)).toEqual([FMX4, ZIP]);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(second).toEqual(first);
+    });
+
+    it.each<[string, ZipFixtureEntry[]]>([
+      ['an empty zip', []],
+      ['a single non-XML entry', [{ name: 'readme.txt', content: 'notes' }]],
+      [
+        'a single *.toc.fmx.xml entry',
+        [{ name: 'L_202401689EN.toc.fmx.xml', content: PACKAGE_TOC }],
+      ],
+      [
+        'a single whitespace-only .xml entry',
+        [{ name: 'ECR_62021CJ0340_EN_01.xml', content: '  \n' }],
+      ],
+      [
+        'two .xml entries with no manifest',
+        [
+          { name: 'ECR_62021CJ0340_EN_01.xml', content: '<JUDGMENT/>' },
+          { name: 'ECR_62021CJ0340_EN_02.xml', content: '<JUDGMENT/>' },
+        ],
+      ],
+    ])('yields multipart_incomplete for manifest-less %s (#284)', async (_case, entries) => {
+      mockFetch.mockImplementation(routeFormex(zipOf(entries)));
+
+      const result = await makeService().fetchContent(
+        '62021CJ0340',
+        'EN',
+        'xml',
+        createMockContext(),
+      );
+
+      expect(result.contentAvailable).toBe(false);
+      expect(result.unavailabilityReason).toBe('multipart_incomplete');
+    });
   });
 
   // --- Markdown: fetch HTML over the wire, convert server-side (issue #13) ---

@@ -7,7 +7,9 @@
  * older packages) whose `<REF.PHYS FILE>` elements name the act and its annexes
  * in publication order, plus, in act-by-act packages, an OJ-issue table of
  * contents no `REF.PHYS` names. Parts are returned in manifest order: the
- * archive's entry order is not publication order.
+ * archive's entry order is not publication order. Single-file case-law packages
+ * ship without a manifest, holding one `.xml` entry (e.g.
+ * `ECR_62021CJ0340_EN_01.xml`), which is returned as a one-element array (#284).
  *
  * The archive is untrusted input, read with a central-directory reader over
  * `node:zlib` so the same code runs on Bun and Node. Anything malformed or
@@ -41,6 +43,12 @@ const ENCRYPTED_FLAG = 0x0001;
 
 /** The manifest entry: a `<DOC>` notice naming the parts. */
 const MANIFEST_NAME = /\.doc(?:\.fmx)?\.xml$/i;
+
+/** An OJ-issue table of contents entry, never a standalone document body (#284). */
+const TOC_NAME = /\.toc(?:\.fmx)?\.xml$/i;
+
+/** Any XML entry in a manifest-less single-file package (#284). */
+const XML_NAME = /\.xml$/i;
 
 interface ZipEntry {
   compressedSize: number;
@@ -143,20 +151,18 @@ function inflate(data: Uint8Array, size: number): Uint8Array | null {
 }
 
 /**
- * Read a zipped Formex package into its parts, in manifest order: the `<DOC>`
- * manifest first, then each file its `<REF.PHYS FILE>` elements name. Null when
- * the bytes are not a readable archive, it holds no single manifest, the manifest
- * names no file, a named file is absent or unreadable, or the parts read would
- * inflate past {@link FORMEX_PACKAGE_MAX_BYTES} in all.
+ * Read a zipped Formex package into its parts: either in manifest order — the
+ * `<DOC>` manifest first, then each file its `<REF.PHYS FILE>` elements name —
+ * or, when an archive has no manifest and exactly one non-TOC `.xml` entry that
+ * decodes to non-empty text, as `[xml]` (#284). Null when the bytes are not a
+ * readable archive, it holds neither a single manifest nor a single non-TOC XML
+ * file, the manifest names no file, a named file is absent or unreadable, or the
+ * parts read would inflate past {@link FORMEX_PACKAGE_MAX_BYTES} in all.
  */
 export function readFormexPackage(bytes: Uint8Array): string[] | null {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const entries = readDirectory(bytes, view);
   if (!entries) return null;
-
-  const manifests = [...entries.keys()].filter((name) => MANIFEST_NAME.test(name));
-  if (manifests.length !== 1) return null;
-  const manifestName = manifests[0] as string;
 
   let inflated = 0;
   const read = (name: string): string | null => {
@@ -167,6 +173,17 @@ export function readFormexPackage(bytes: Uint8Array): string[] | null {
     inflated += data.length;
     return decoder.decode(data);
   };
+
+  const manifests = [...entries.keys()].filter((name) => MANIFEST_NAME.test(name));
+  if (manifests.length === 0) {
+    if (entries.size !== 1) return null;
+    const [soleName] = entries.keys();
+    if (!soleName || !XML_NAME.test(soleName) || TOC_NAME.test(soleName)) return null;
+    const xml = read(soleName);
+    return xml !== null && xml.trim().length > 0 ? [xml] : null;
+  }
+  if (manifests.length !== 1) return null;
+  const manifestName = manifests[0] as string;
 
   const manifest = read(manifestName);
   if (manifest === null) return null;

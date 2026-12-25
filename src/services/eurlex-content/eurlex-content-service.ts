@@ -17,10 +17,12 @@
  *    path follows those sibling references and concatenates the parts into one
  *    document (see {@link EurLexContentService.assembleFormexParts}). Acts CELLAR
  *    holds only as a zipped Formex package answer that variant with 404; the XML
- *    path then requests `application/zip;mtype=fmx4` and assembles the package's
- *    `<DOC>` manifest and the parts it names, in manifest order, into the same
- *    wrapper (#108, see `formex-package.ts`). Both assemblies are best-effort and
- *    fall back to unavailable (`multipart_incomplete`) if any part cannot be read.
+ *    path then requests `application/zip;mtype=fmx4` and either serves a
+ *    manifest-less single-file XML package verbatim (#284) or assembles a
+ *    manifest-bearing package's `<DOC>` manifest and the parts it names, in
+ *    manifest order, into the same wrapper (#108, see `formex-package.ts`). Both
+ *    assemblies are best-effort and fall back to unavailable
+ *    (`multipart_incomplete`) if any part cannot be read.
  *  - `Accept-Language`: CELLAR requires an ISO 639-2/T (three-letter) code and
  *    400s on a missing one or on a bibliographic 639-2/B code (`ger`, `fre`);
  *    EUR-Lex two-letter codes are mapped before the request.
@@ -741,9 +743,11 @@ export class EurLexContentService {
         throw contentChallenge(celexNumber, outcome.throttled);
       case 'package': {
         const parts = readFormexPackage(outcome.bytes);
-        return parts
-          ? { kind: 'content', text: combineFormexParts(parts, 'package') }
-          : { kind: 'unavailable', reason: 'multipart_incomplete' };
+        if (!parts) return { kind: 'unavailable', reason: 'multipart_incomplete' };
+        return {
+          kind: 'content',
+          text: parts.length === 1 ? (parts[0] as string) : combineFormexParts(parts, 'package'),
+        };
       }
       case 'no_representation':
       case 'upstream_failure':

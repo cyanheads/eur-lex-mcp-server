@@ -122,6 +122,119 @@ describe('readFormexPackage', () => {
     expect(parts?.[1]).toBe(greek);
   });
 
+  describe('single-file manifest-less packages (#284)', () => {
+    const CASE_XML =
+      '<?xml version="1.0" encoding="UTF-8"?><JUDGMENT><CONTENTS.JUDGMENT><NP.ECR IDENTIFIER="NP0001"><NO.P>1</NO.P><TXT>Single-file case-law XML.</TXT></NP.ECR></CONTENTS.JUDGMENT></JUDGMENT>';
+
+    it('extracts a sole .xml entry (deflated with data descriptor, stored, uppercase .XML, or nested safe path)', () => {
+      expect(
+        readFormexPackage(
+          buildZip([
+            {
+              name: 'ECR_62021CJ0340_EN_01.xml',
+              content: CASE_XML,
+              method: 'deflated',
+              dataDescriptor: true,
+            },
+          ]),
+        ),
+      ).toEqual([CASE_XML]);
+
+      expect(
+        readFormexPackage(
+          buildZip([{ name: 'ECR_62021CC0340_EN_01.xml', content: CASE_XML, method: 'stored' }]),
+        ),
+      ).toEqual([CASE_XML]);
+
+      expect(
+        readFormexPackage(buildZip([{ name: 'sub/ECR_62022CJ0239_EN_01.XML', content: CASE_XML }])),
+      ).toEqual([CASE_XML]);
+    });
+
+    it.each<[string, ZipFixtureEntry[]]>([
+      ['an empty archive', []],
+      ['a single non-XML entry (readme.txt)', [{ name: 'readme.txt', content: '<ACT>x</ACT>' }]],
+      ['a single directory entry (dir/)', [{ name: 'dir/', content: '' }]],
+      [
+        'a single *.toc.fmx.xml entry',
+        [{ name: 'L_202401689EN.toc.fmx.xml', content: '<PUBLICATION/>' }],
+      ],
+      ['a single *.toc.xml entry', [{ name: 'L_202401689EN.toc.xml', content: '<PUBLICATION/>' }]],
+      ['a single empty .xml entry', [{ name: 'ECR_62021CJ0340_EN_01.xml', content: '' }]],
+      [
+        'a single whitespace-only .xml entry',
+        [{ name: 'ECR_62021CJ0340_EN_01.xml', content: '   \r\n\t  ' }],
+      ],
+      [
+        'two .xml entries with no manifest',
+        [
+          { name: 'ECR_62021CJ0340_EN_01.xml', content: CASE_XML },
+          { name: 'ECR_62021CJ0340_EN_02.xml', content: CASE_XML },
+        ],
+      ],
+      [
+        'one .xml entry plus a companion file with no manifest',
+        [
+          { name: 'ECR_62021CJ0340_EN_01.xml', content: CASE_XML },
+          { name: 'readme.txt', content: 'notes' },
+        ],
+      ],
+      [
+        'a single-file .xml over FORMEX_PACKAGE_MAX_BYTES',
+        [
+          {
+            name: 'ECR_62021CJ0340_EN_01.xml',
+            content: CASE_XML,
+            declaredSize: FORMEX_PACKAGE_MAX_BYTES + 1,
+          },
+        ],
+      ],
+      [
+        'a single-file .xml whose deflated output differs from declared size',
+        [{ name: 'ECR_62021CJ0340_EN_01.xml', content: CASE_XML, declaredSize: 10 }],
+      ],
+      [
+        'a single-file .xml whose CRC-32 fails (deflated)',
+        [{ name: 'ECR_62021CJ0340_EN_01.xml', content: CASE_XML, declaredCrc: 0xdead_beef }],
+      ],
+      [
+        'a single-file .xml whose CRC-32 fails (stored)',
+        [
+          {
+            name: 'ECR_62021CJ0340_EN_01.xml',
+            content: CASE_XML,
+            method: 'stored',
+            declaredCrc: 0xdead_beef,
+          },
+        ],
+      ],
+      ...[
+        '../evil.xml',
+        '/etc/evil.xml',
+        'a\\..\\evil.xml',
+        'C:/evil.xml',
+        'parts/../../evil.xml',
+      ].map((name): [string, ZipFixtureEntry[]] => [
+        `a single-file traversal name (${name})`,
+        [{ name, content: CASE_XML }],
+      ]),
+    ])('rejects %s', (_case, entries) => {
+      expect(readFormexPackage(buildZip(entries))).toBeNull();
+    });
+
+    it('rejects encrypted, unsupported-method, and truncated single-file .xml archives', () => {
+      const base = buildZip([
+        { name: 'ECR_62021CJ0340_EN_01.xml', content: CASE_XML, dataDescriptor: true },
+      ]);
+      expect(readFormexPackage(patchCentral(base.slice(), 0, 10, 12))).toBeNull();
+      expect(readFormexPackage(patchCentral(base.slice(), 0, 8, 0x0801))).toBeNull();
+      for (let length = 0; length < base.length; length++) {
+        expect(readFormexPackage(base.subarray(0, length))).toBeNull();
+      }
+      expect(readFormexPackage(base)).toEqual([CASE_XML]);
+    });
+  });
+
   describe('reads as no package', () => {
     it.each<[string, ZipFixtureEntry[]]>([
       ['no manifest', actByActPackage({ [MANIFEST]: { name: 'readme.txt', content: 'x' } })],
