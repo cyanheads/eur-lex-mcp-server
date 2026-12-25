@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.21.7](changelog/0.21.x/0.21.7.md) — 2026-12-25
+
+Extracts manifest-less single-file zipped Formex packages, restores missed case-law headings and amended article titles, drops false annex-index and cross-reference headings, and normalizes separated, Greek Milesian, and Bulgarian division suffixes.
+
 ## [0.21.6](changelog/0.21.x/0.21.6.md) — 2026-12-23
 
 Fixes act-structure headings, titles, XML annexes, and deleted Formex spans; adds case-law paragraph selection, Recommendation citations, search procedure summaries, set-aside ruling reporting, and typed SPARQL outage handling; and cuts tools/list schema size by 28.5%.
