@@ -25,6 +25,8 @@ import {
 import { AI_ACT_HEADINGS, actHtml } from '../fixtures/eurlex-act-headings.js';
 import {
   AG_OPINION_COJ,
+  AG_OPINION_COJ_NUMBERED,
+  GC_JUDGMENT_WORD_NUMBERED,
   JUDGMENT_CONVEX_DE,
   JUDGMENT_CONVEX_EN,
   JUDGMENT_CONVEX_FR,
@@ -129,7 +131,9 @@ const BODIES: Record<string, Record<string, string>> = {
   },
   '62019CJ0311': { 'eng xml': FORMEX_NP_ECR_JUDGMENT },
   '62021CC0340': { 'eng html': HEADINGLESS_AG_OPINION },
+  '62023CC0427': { 'eng html': AG_OPINION_COJ_NUMBERED },
   '62023CO0141': { 'eng html': ORDER_WORD },
+  '62023TJ0297': { 'eng html': GC_JUDGMENT_WORD_NUMBERED },
   '62023CC0135': { 'eng html': AG_OPINION_COJ },
   '61962CJ0026': { 'eng html': LEGACY_JUDGMENT, 'eng xml': FORMEX_LEGACY_JUDGMENT },
   '62024CJ0001': {
@@ -973,6 +977,89 @@ describe('eurlex_get_document on case law (#117)', () => {
           missed: ['Heading 1'],
         });
         expect(sc.notice).toBeUndefined();
+      }
+    });
+
+    it('outlines and selects C21Titrenumerote1 Word-export headings in html and markdown without paragraph spillover (#285)', async () => {
+      const expected = [
+        'I. Background to the dispute and events subsequent to the lodging of the action',
+        'II. Forms of order sought',
+        'III. Law',
+        'IV. Costs',
+        'Operative part',
+      ];
+      for (const format of ['html', 'markdown'] as const) {
+        const outlined = await call({ celex_number: '62023TJ0297', format, outline: true });
+        expect(outlined.result.structure_detected).toBe(true);
+        expect(outlined.result.outline?.map((h) => h.label)).toEqual(expected);
+        for (const label of expected) expect(outlined.text).toContain(label);
+
+        const heading2 = await call({
+          celex_number: '62023TJ0297',
+          format,
+          select: { headings: '2' },
+        });
+        expect(heading2.result.selection).toEqual({
+          requested: ['Heading 2'],
+          matched: ['II. Forms of order sought'],
+          missed: [],
+        });
+        expect(heading2.result.content).toContain('Forms of order sought');
+        expect(heading2.text).toContain('Returned: II. Forms of order sought.');
+
+        const p32 = await call({
+          celex_number: '62023TJ0297',
+          format,
+          select: { paragraphs: '32' },
+        });
+        expect(p32.result.selection?.matched).toEqual(['Paragraph 32']);
+        expect(p32.result.content).not.toContain('Forms of order sought');
+      }
+    });
+
+    it('outlines and selects outside-table Roman coj-normal headings in html and markdown without captions or paragraph spillover (#285)', async () => {
+      const expected = [
+        'I. Legal framework',
+        'II. Facts, main proceedings and questions referred for a preliminary ruling',
+        'III. Legal analysis',
+        'IV. Conclusion',
+      ];
+      for (const format of ['html', 'markdown'] as const) {
+        const outlined = await call({ celex_number: '62023CC0427', format, outline: true });
+        expect(outlined.result.structure_detected).toBe(true);
+        expect(outlined.result.outline?.map((h) => h.label)).toEqual(expected);
+        for (const label of expected) expect(outlined.text).toContain(label);
+        expect(outlined.text).not.toContain('Case C');
+        expect(outlined.text).not.toContain('Preliminary observations');
+
+        const heading2 = await call({
+          celex_number: '62023CC0427',
+          format,
+          select: { headings: '2' },
+        });
+        expect(heading2.result.selection).toEqual({
+          requested: ['Heading 2'],
+          matched: [expected[1]],
+          missed: [],
+        });
+        expect(heading2.result.content).toContain('unauthorised access');
+        expect(heading2.text).toContain(`Returned: ${expected[1]}.`);
+
+        const p5 = await call({
+          celex_number: '62023CC0427',
+          format,
+          select: { paragraphs: '5' },
+        });
+        expect(p5.result.selection?.matched).toEqual(['Paragraph 5']);
+        expect(p5.result.content).not.toContain('Facts, main proceedings');
+
+        const p84 = await call({
+          celex_number: '62023CC0427',
+          format,
+          select: { paragraphs: '84' },
+        });
+        expect(p84.result.selection?.matched).toEqual(['Paragraph 84']);
+        expect(p84.result.content).not.toContain('Original language: Italian');
       }
     });
   });

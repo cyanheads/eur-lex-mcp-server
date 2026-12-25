@@ -1303,3 +1303,140 @@ export const AG_OPINION_LEGACY = `<?xml version="1.0" encoding="UTF-8"?>
       </div>
    </body>
 </html>`;
+
+/**
+ * `62023TJ0297` EN, trimmed from the live Word-export General Court judgment
+ * (`text/html`): top-level headings use `C21Titrenumerote1`, subheadings use
+ * `C22Titrenumerote2`–`C25Titrenumerote5`, paragraphs use `<A NAME="pointN">`,
+ * and paragraph 32 immediately precedes `II. Forms of order sought` (#285).
+ */
+export const GC_JUDGMENT_WORD_NUMBERED = `<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN"><html>
+<head>
+<meta http-equiv="content-type" content="text/html; charset=UTF-8">
+<title>62023TJ0297</title>
+</head>
+<body>
+<P class="C71Indicateur">JUDGMENT OF THE GENERAL COURT (First Chamber, Extended Composition)</P>
+<P class="C19Centre">2 April 2025</P>
+<P class="C75Debutdesmotifs">Judgment</P>
+<P class="C01PointnumeroteAltN"><A NAME="point1">1</A>\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0By his action, the applicant seeks annulment of the contested acts.</P>
+<P class="C21Titrenumerote1">I.\u00a0\u00a0\u00a0\u00a0<B>Background to the dispute and events subsequent to the lodging of the action</B></P>
+<P class="C22Titrenumerote2">A.\u00a0\u00a0\u00a0\u00a0<B>Initial inclusion of the applicant’s name on the lists at issue</B></P>
+<P class="C01PointnumeroteAltN"><A NAME="point32">32</A>\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0On 15\u00a0September 2023, the Council replied to the applicant’s letters.</P>
+<P class="C21Titrenumerote1">II.\u00a0\u00a0\u00a0\u00a0<B>Forms of order sought</B></P>
+<P class="C01PointnumeroteAltN"><A NAME="point33">33</A>\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0The applicant claims that the Court should annul the contested acts.</P>
+<P class="C21Titrenumerote1">III.\u00a0\u00a0\u00a0\u00a0<B>Law</B></P>
+<P class="C22Titrenumerote2">A.\u00a0\u00a0\u00a0\u00a0<B>The action for annulment</B></P>
+<P class="C23Titrenumerote3">1.\u00a0\u00a0\u00a0\u00a0<I><B>The second plea, alleging infringement of the obligation to state reasons</B></I></P>
+<P class="C24Titrenumerote4">(a)\u00a0\u00a0\u00a0\u00a0<I><B>The first part of the seventh plea</B></I></P>
+<P class="C25Titrenumerote5">(1)\u00a0\u00a0\u00a0\u00a0<I><B>Assessment of the evidence</B></I></P>
+<P class="C01PointnumeroteAltN"><A NAME="point200">200</A>\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0The action must therefore be dismissed.</P>
+<P class="C21Titrenumerote1">IV.\u00a0\u00a0\u00a0\u00a0<B>Costs</B></P>
+<P class="C01PointnumeroteAltN"><A NAME="point222">222</A>\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0The applicant must be ordered to pay the costs.</P>
+<P class="C41DispositifIntroduction">On those grounds,</P>
+<P class="C19Centre">THE GENERAL COURT (First Chamber, Extended Composition)</P>
+<P class="C02AlineaAltA">hereby:</P>
+<P class="C08Dispositif">1.\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0<B>Dismisses the action;</B></P>
+</body>
+</html>`;
+
+/**
+ * `62021CC0340` EN, trimmed from the live `coj-` AG opinion (`application/xhtml+xml`):
+ * case captions use `coj-subtitle`, top-level headings are outside-table
+ * `<p class="coj-normal">` opening with bold Roman numeral + bold title spans,
+ * subheadings nest `coj-italic` inside `coj-bold`, paragraph 5 precedes `II.`,
+ * and paragraph 84 precedes `<hr class="coj-note"/>` footnotes (#285).
+ */
+export const AG_OPINION_COJ_NUMBERED = `<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<body>
+   <p class="coj-sum-title-1"><a id="conclusion">\u00a0</a>OPINION OF ADVOCATE GENERAL</p>
+   <p class="coj-sum-title-1">PITRUZZELLA</p>
+   <p class="coj-sum-title-1">delivered on 27\u00a0April 2023</p>
+   <p class="coj-subtitle">Case C\u2011340/21</p>
+   <p class="coj-subtitle">VB</p>
+   <p class="coj-subtitle">v</p>
+   <p class="coj-subtitle">Natsionalna agentsia za prihodite</p>
+   <p class="coj-subtitle"><span class="coj-normal">(Request for a preliminary ruling from the Varhoven administrativen sad (Supreme Administrative Court, Bulgaria))</span></p>
+   <p class="coj-normal">
+      <span class="coj-bold">I.</span>\u00a0<span class="coj-bold">Legal framework</span>
+   </p>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/><col width="95%"/>
+      <tr>
+         <td valign="top"><p class="coj-count" id="point1">1.</p></td>
+         <td valign="top"><p class="coj-normal">Article\u00a04, entitled \u2018Definitions\u2019, of Regulation 2016/679 defines personal data breach.</p></td>
+      </tr>
+   </table>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/><col width="95%"/>
+      <tr>
+         <td valign="top"><p class="coj-count" id="point5">5.</p></td>
+         <td valign="top"><p class="coj-normal">Article\u00a082 of that regulation provides a right to compensation and liability.</p></td>
+      </tr>
+   </table>
+   <p class="coj-normal">
+      <span class="coj-bold">II.</span>\u00a0<span class="coj-bold">Facts, main proceedings and questions referred for a preliminary ruling</span>
+   </p>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/><col width="95%"/>
+      <tr>
+         <td valign="top"><p class="coj-count" id="point6">6.</p></td>
+         <td valign="top"><p class="coj-normal">In July 2019, unauthorised access to the agency\u2019s information system occurred.</p></td>
+      </tr>
+   </table>
+   <p class="coj-normal">
+      <span class="coj-bold">III.</span>\u00a0<span class="coj-bold">Legal analysis</span>
+   </p>
+   <p class="coj-normal">
+      <span class="coj-bold"><span class="coj-italic">A.</span></span>\u00a0<span class="coj-bold"><span class="coj-italic">Preliminary observations</span></span>
+   </p>
+   <p class="coj-normal">
+      <span class="coj-bold"><span class="coj-italic">C.</span></span>\u00a0<span class="coj-bold"><span class="coj-italic">The second question referred for a preliminary ruling</span></span>
+   </p>
+   <p class="coj-normal">
+      <span class="coj-bold"><span class="coj-italic">D.</span></span>\u00a0<span class="coj-bold"><span class="coj-italic">The third question referred for a preliminary ruling</span></span>
+   </p>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/><col width="95%"/>
+      <tr>
+         <td valign="top"><p class="coj-count" id="point40">40.</p></td>
+         <td valign="top"><p class="coj-normal">The controller bears the burden of demonstrating appropriateness.</p></td>
+      </tr>
+   </table>
+   <p class="coj-normal">
+      <span class="coj-bold">IV.</span>\u00a0<span class="coj-bold">Conclusion</span>
+   </p>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/><col width="95%"/>
+      <tr>
+         <td valign="top"><p class="coj-count" id="point84">84.</p></td>
+         <td valign="top">
+            <p class="coj-normal">In the light of the above considerations, I propose that the Court answer the questions referred as follows:</p>
+            <p class="coj-normal">Articles\u00a05, 24, 32 and\u00a082 of Regulation 2016/679 must be interpreted as follows.</p>
+         </td>
+      </tr>
+   </table>
+   <hr class="coj-note"/>
+   <p class="coj-note">(<span class="coj-note"><a id="t-1" href="#c-1">1</a></span>) Original language: Italian.</p>
+   <p class="coj-note">(<span class="coj-note"><a id="t-2" href="#c-2">2</a></span>) Footnote body excluded from paragraph 84.</p>
+</body>
+</html>`;
+
+/**
+ * `62021CJ0340` EN, trimmed from the live single-file Formex 05.58 judgment zip:
+ * top-level sections are `<GR.SEQ LEVEL="1">` (starting with a leading `Judgment`
+ * before `NP0001`), with subheadings at `<GR.SEQ LEVEL="2">`, paragraphs in
+ * `<NP.ECR>`, and the ruling in `<JURISDICTION>`.
+ */
+export const JUDGMENT_FORMEX_LEVEL1 = `<?xml version="1.0" encoding="UTF-8"?>
+<JUDGMENT><CONTENTS.JUDGMENT><GR.SEQ LEVEL="1"><TITLE><TI><P><HT TYPE="BOLD">Judgment</HT></P></TI></TITLE><NP.ECR IDENTIFIER="NP0001"><NO.P>1</NO.P><TXT>This request for a preliminary ruling concerns Articles 5(2), 24, 32 and 82 of Regulation (EU) 2016/679.</TXT></NP.ECR></GR.SEQ><GR.SEQ LEVEL="1"><TITLE><TI><P><HT TYPE="BOLD">Legal context</HT></P></TI></TITLE><NP.ECR IDENTIFIER="NP0002"><NO.P>2</NO.P><TXT>Recitals 10, 11, 74 and 85 of the GDPR are relevant.</TXT></NP.ECR></GR.SEQ><GR.SEQ LEVEL="1"><TITLE><TI><P><HT TYPE="BOLD">The dispute in the main proceedings and the questions referred for a preliminary ruling</HT></P></TI></TITLE><NP.ECR IDENTIFIER="NP0014"><NO.P>14</NO.P><TXT>On 15 July 2019, media reported unauthorised access to the agency\u2019s database.</TXT></NP.ECR></GR.SEQ><GR.SEQ LEVEL="1"><TITLE><TI><P><HT TYPE="BOLD">Consideration of the questions referred</HT></P></TI></TITLE><GR.SEQ LEVEL="2"><TITLE><TI><P><HT TYPE="BOLD"><HT TYPE="ITALIC">The first question</HT></HT></P></TI></TITLE><NP.ECR IDENTIFIER="NP0022"><NO.P>22</NO.P><TXT>By its first question, the referring court asks about Articles 24 and 32.</TXT></NP.ECR></GR.SEQ></GR.SEQ><GR.SEQ LEVEL="1"><TITLE><TI><P><HT TYPE="BOLD">Costs</HT></P></TI></TITLE><NP.ECR IDENTIFIER="NP0087"><NO.P>87</NO.P><TXT>Since these proceedings are a step in the action pending before the referring court, costs are for that court.</TXT></NP.ECR></GR.SEQ><JURISDICTION><INTRO>On those grounds, the Court (Third Chamber) hereby rules:</INTRO><LIST TYPE="ARAB"><ITEM><NP><NO.P>1.</NO.P><TXT>Articles 24 and 32 of Regulation 2016/679 must be interpreted as follows.</TXT></NP></ITEM></LIST></JURISDICTION></CONTENTS.JUDGMENT></JUDGMENT>`;
+
+/**
+ * `62021CC0340` EN, trimmed from the live single-file Formex 05.58 AG opinion zip:
+ * top-level sections are `<GR.SEQ LEVEL="1">` with `<TI><NP><NO.P>` Roman numerals,
+ * subheadings are `<GR.SEQ LEVEL="2">`, paragraphs are `<NP.ECR>`, and there is no
+ * `<JURISDICTION>`.
+ */
+export const AG_OPINION_FORMEX_LEVEL1 = `<?xml version="1.0" encoding="UTF-8"?>
+<CONCLUSION><CONTENTS.CONCLUSION><GR.SEQ LEVEL="1"><TITLE><TI><NP><NO.P><HT TYPE="BOLD">I.</HT></NO.P><TXT><HT TYPE="BOLD">Legal framework</HT></TXT></NP></TI></TITLE><NP.ECR IDENTIFIER="NP0001"><NO.P>1.</NO.P><TXT>Article 4 of Regulation 2016/679 defines personal data breach.</TXT></NP.ECR></GR.SEQ><GR.SEQ LEVEL="1"><TITLE><TI><NP><NO.P><HT TYPE="BOLD">II.</HT></NO.P><TXT><HT TYPE="BOLD">Facts, main proceedings and questions referred for a preliminary ruling</HT></TXT></NP></TI></TITLE><NP.ECR IDENTIFIER="NP0006"><NO.P>6.</NO.P><TXT>Unauthorised access to the agency\u2019s database occurred in July 2019.</TXT></NP.ECR></GR.SEQ><GR.SEQ LEVEL="1"><TITLE><TI><NP><NO.P><HT TYPE="BOLD">III.</HT></NO.P><TXT><HT TYPE="BOLD">Legal analysis</HT></TXT></NP></TI></TITLE><GR.SEQ LEVEL="2"><TITLE><TI><NP><NO.P><HT TYPE="BOLD"><HT TYPE="ITALIC">A.</HT></HT></NO.P><TXT><HT TYPE="BOLD"><HT TYPE="ITALIC">Preliminary observations</HT></HT></TXT></NP></TI></TITLE><NP.ECR IDENTIFIER="NP0014"><NO.P>14.</NO.P><TXT>The GDPR establishes a comprehensive accountability regime.</TXT></NP.ECR></GR.SEQ></GR.SEQ><GR.SEQ LEVEL="1"><TITLE><TI><NP><NO.P><HT TYPE="BOLD">IV.</HT></NO.P><TXT><HT TYPE="BOLD">Conclusion</HT></TXT></NP></TI></TITLE><NP.ECR IDENTIFIER="NP0084"><NO.P>84.</NO.P><TXT>In the light of the above considerations, I propose that the Court answer as follows.</TXT></NP.ECR></GR.SEQ></CONTENTS.CONCLUSION></CONCLUSION>`;

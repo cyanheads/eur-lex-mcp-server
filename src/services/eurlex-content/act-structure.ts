@@ -502,36 +502,60 @@ const LATIN_SUFFIX_EXACT_RE = new RegExp(`^${LATIN_SUFFIX}$`, 'i');
 /** Case-sensitive stem for a division number (digits or uppercase Roman, optional leading `-`). */
 const DIVISION_STEM_RE = /^-?(?:\d+|[IVXLCDMΙΧ]+)$/u;
 
-/** Case-sensitive compact division number (digits or uppercase Roman + up to 2 attached letters). */
-const DIVISION_COMPACT_RE = /^-?(?:\d+|[IVXLCDMΙΧ]+)[A-Za-zΑ-Ωα-ωА-Яа-я]{0,2}$/u;
+/** One letter allowed as a division insertion suffix (Latin, Greek incl. stigma, Cyrillic). */
+const DIVISION_LETTER = '[A-Za-zΑ-Ωα-ωϚϛА-Яа-я]';
+
+const SINGLE_DIVISION_LETTER_RE = new RegExp(`^${DIVISION_LETTER}$`, 'u');
+
+/** Single uppercase letter annex number (`ANNEX A`, `ΠΑΡΑΡΤΗΜΑ Α`, `ΠΑΡΑΡΤΗΜΑ ΣΤ`, `ПРИЛОЖЕНИЕ А`, #288). */
+const SINGLE_UPPER_LETTER_RE = /^(?:[A-ZΑ-ΩϚА-Щ]|ΣΤ)$/u;
+
+/** Standard canonical Roman numeral (1–3999) for guarding hyphenated Roman ranges like `I-V`. */
+const CANONICAL_ROMAN_RE = /^M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})$/;
 
 /**
- * A standalone chapter/section number on its own line in a two-line heading (#272):
- * `I.`, `1.`, `1a.`, `IIIA`, or Markdown-escaped `1\.`. Case-sensitive so lowercase words
- * never match as Roman numerals.
+ * Case-sensitive division number without whitespace: digits or uppercase Roman with
+ * optional leading `-`, followed by either 0–2 attached letters or a tight `-`/`.`
+ * separator (or Markdown-escaped `\.`) and one letter (`IIIA`, `1-A`, `1.a`, `III.A`, `-I`).
  */
-const STANDALONE_DIVISION_NUMBER_RE =
-  /^(-?(?:\d+|[IVXLCDMΙΧ]+)[A-Za-zΑ-Ωα-ωА-Яа-я]{0,2})(?:\\?\.)?$/u;
+const DIVISION_COMPACT_RE = new RegExp(
+  `^-?(?:\\d+|[IVXLCDMΙΧ]+)(?:${DIVISION_LETTER}{0,2}|(?:\\\\?\\.|-)${DIVISION_LETTER})$`,
+  'u',
+);
 
 /**
- * Case-sensitive check on a chapter/section number captured under `/i`: keeps Arabic
- * digits and UPPERCASE Roman numerals with optional 1–2 letter or Latin adverbial suffix
- * (`5a`, `1A`, `1 BIS`, `1Α`, `1А`, `IIIA`, `-I`), while rejecting lowercase words like
+ * A standalone chapter/section number on its own line in a two-line heading (#272, #290):
+ * `I.`, `1.`, `1a.`, `1-a.`, `1.a.`, `1 a.`, `IIIA`, or Markdown-escaped `1\.`.
+ * Case-sensitive so lowercase words never match as Roman numerals.
+ */
+const STANDALONE_DIVISION_NUMBER_RE = new RegExp(
+  `^(-?(?:\\d+|[IVXLCDMΙΧ]+)(?:${DIVISION_LETTER}{0,2}|(?:\\\\?\\.|-|\\s+)${DIVISION_LETTER}))(?:\\\\?\\.)?$`,
+  'u',
+);
+
+/**
+ * Case-sensitive check on a chapter/section/annex number captured under `/i`: keeps Arabic
+ * digits and UPPERCASE Roman numerals with optional 1–2 attached letters, tight `-`/`.`
+ * plus one letter, or space plus one letter or Latin adverbial suffix (`5a`, `1A`, `1-A`,
+ * `1.a`, `III A`, `1 BIS`, `1Α`, `1А`, `IIIA`, `-I`), while rejecting lowercase words like
  * `"in"`, `"de"`, `"la"`, `"is"` that `/i` would otherwise match against Roman letters.
  */
 function isValidDivisionNumber(raw: string): boolean {
-  const space = raw.indexOf(' ');
-  if (space !== -1) {
+  const ws = raw.search(/\s/);
+  if (ws !== -1) {
+    const stem = raw.slice(0, ws);
+    const tail = raw.slice(ws).trim();
     return (
-      DIVISION_STEM_RE.test(raw.slice(0, space)) && LATIN_SUFFIX_EXACT_RE.test(raw.slice(space + 1))
+      DIVISION_STEM_RE.test(stem) &&
+      (SINGLE_DIVISION_LETTER_RE.test(tail) || LATIN_SUFFIX_EXACT_RE.test(tail))
     );
   }
   return DIVISION_COMPACT_RE.test(raw);
 }
 
-/** Normalize a chapter, section, or annex number token: uppercase, Greek Ι/Χ → I/X, no spaces. */
+/** Normalize a chapter, section, or annex number token to canonical Latin form (#290). */
 function normalizeDivisionNumber(raw: string): string {
-  return neutralNumber(raw).replace(/\s+/g, '');
+  return neutralNumber(raw.replaceAll('\\.', '.')).replace(/\s+/g, '');
 }
 
 /** Where the number sits in a form, and the keyword around it. */
@@ -552,13 +576,15 @@ const GREEK_TONOS: Record<string, string> = {
 
 /**
  * A keyword as a pattern source. Greek capitals drop the accent their lower case
- * carries (`ΤΜΗΜΑ` / `Τμήμα`), and Formex writes some headings in title case, so
- * each unaccented Greek capital vowel also admits its accented form.
+ * carries (`ΤΜΗΜΑ` / `Τμήμα`), Formex writes some headings in title case, and Dutch
+ * OJ HTML uses the Unicode ligature `Ĳ` (`BĲLAGE III`), so each unaccented Greek
+ * capital vowel admits its accented form and `IJ` admits `Ĳ`.
  */
 function keywordSource(keyword: string): string {
   return keyword
     .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    .replace(/[ΑΕΗΙΟΥΩ]/g, (vowel) => `[${vowel}${GREEK_TONOS[vowel]}]`);
+    .replace(/[ΑΕΗΙΟΥΩ]/g, (vowel) => `[${vowel}${GREEK_TONOS[vowel]}]`)
+    .replaceAll('IJ', '(?:IJ|Ĳ)');
 }
 
 /**
@@ -611,15 +637,16 @@ function isCapitalized(text: string): boolean {
 
 /**
  * ANNEX also stands alone unnumbered, accepts lettered numbers (`IA`, `IIIA`, `1a`,
- * Greek `ΙΑ`/`IΙΙΑ`, #271), and accepts a delimited inline title ("ANNEX I — Requirements").
- * A keyword-first number must end at a space or the line end, so trailing text without a
- * delimiter is never misread as a shorter number.
+ * separated `III A` / `III-A` / `III.A`, Greek `ΙΑ`/`IΙΙΑ`, #271, #290), and accepts
+ * a delimited inline title ("ANNEX I — Requirements"). A keyword-first number must
+ * end at a space or the line end, so trailing text without a delimiter is never
+ * misread as a shorter number.
  */
 function annexPattern(form: string, caseInsensitive = false): RegExp {
   const { keyword, numberFirst } = splitForm(form);
   const word = keywordSource(keyword);
   const latinAny = `(?:${LATIN_SUFFIX}|${LATIN_SUFFIX.toUpperCase()})`;
-  const number = `((?:${ROMAN}|\\d+)(?:[A-Za-zΑ-Ωα-ωА-Яа-я]{1,2}|\\s+${latinAny})?|[A-Z])${PERIOD}`;
+  const number = `((?:${ROMAN}|\\d+)(?:${DIVISION_LETTER}{1,2}|(?:\\\\?\\.|-|\\s+)${DIVISION_LETTER}|\\s+${latinAny})?|(?:[A-ZΑ-ΩϚА-Щ]|ΣΤ))${PERIOD}`;
   const title = '(?:\\s*[-–—:.]\\s*(.*))?';
   return new RegExp(
     numberFirst
@@ -632,13 +659,13 @@ function annexPattern(form: string, caseInsensitive = false): RegExp {
 /**
  * The Formex chapter/section keyword and number matched against the flattened visible
  * text of a `<TITLE><TI>` element (`<P>` or `<NP>` with `<HT>` wrappers stripped, #90,
- * #271, #272). Case-insensitive for title-case sections ("Section 1", "1. szakasz");
+ * #271, #272, #290). Case-insensitive for title-case sections ("Section 1", "1. szakasz");
  * {@link isValidDivisionNumber} enforces uppercase Roman numerals afterwards.
  */
 function formexHeadingPattern(forms: HeadingForms): RegExp {
   const branch = (form: string, group: 'chapter' | 'section') => {
     const { keyword, numberFirst } = splitForm(form);
-    const number = `(?<${group}>-?(?:${ROMAN}|\\d+)(?:[A-Za-zΑ-Ωα-ωА-Яа-я]{1,2}|\\s+${LATIN_SUFFIX})?)`;
+    const number = `(?<${group}>-?(?:${ROMAN}|\\d+)(?:${DIVISION_LETTER}{1,2}|(?:\\.|-|\\s+)${DIVISION_LETTER}|\\s+${LATIN_SUFFIX})?)`;
     const word = keywordSource(keyword);
     // A number-first keyword must end there ("I. FEJEZETBEN" is prose, not CHAPTER I),
     // and a keyword-first number must not run into a longer word.
@@ -654,6 +681,19 @@ function formexHeadingPattern(forms: HeadingForms): RegExp {
 
 const vocabularies = new Map<EurLexLanguage, Vocabulary>();
 
+/**
+ * Chapter/section number pattern for {@link titledPattern}. Keyword-first languages
+ * permit a space-separated one-letter suffix only at end of line (no inline title),
+ * so `CHAPTER I A` parses as `CHAPTER IA` while `CHAPTER I A NEW APPROACH` stays
+ * `CHAPTER I` titled `A NEW APPROACH` (#290).
+ */
+function divisionNumberSource(numberFirst: boolean): string {
+  const spacedSingle = numberFirst
+    ? `\\s+${DIVISION_LETTER}`
+    : `\\s+${DIVISION_LETTER}(?=${PERIOD}\\s*$)`;
+  return `(-?(?:${ROMAN}|\\d+)(?:${DIVISION_LETTER}{1,2}|(?:\\\\?\\.|-)${DIVISION_LETTER}|\\s+${LATIN_SUFFIX}|${spacedSingle})?)${PERIOD}`;
+}
+
 /** The compiled heading patterns of a language, built on first use. */
 function vocabularyFor(language: EurLexLanguage): Vocabulary {
   const cached = vocabularies.get(language);
@@ -663,13 +703,12 @@ function vocabularyFor(language: EurLexLanguage): Vocabulary {
   const articleSplit = splitForm(forms.article);
   const chapterSplit = splitForm(forms.chapter);
   const sectionSplit = splitForm(forms.section);
-  // Up to 2 attached letters (325az, 369za, 21α, 21а), dot-attached (21.a excluding ordinal .o),
-  // spaced in number-first languages (21 a artikla), or Portuguese ordinal with optional -A / A.
-  const articleSuffix = articleSplit.numberFirst
-    ? `(?:[a-zA-Zα-ωΑ-Ωа-яА-Я]{1,2}|\\\\?\\.(?![oº](?:\\s|$))[a-z]{1,2}|\\s+[a-z]{1,2})`
-    : `(?:[a-zA-Zα-ωΑ-Ωа-яА-Я]{1,2}|\\\\?\\.(?![oº](?:\\s|$))[a-z]{1,2})`;
+  // Up to 2 attached letters (325az, 369za, 21α, 21а), 3-char Greek στ (325ιστ),
+  // dot-attached (21.a excluding ordinal .o), spaced in number-first languages (21 a artikla)
+  // or Bulgarian single Cyrillic letter (Член 519 д), or Portuguese ordinal with optional -A / A.
+  const spacedArticleSuffix = articleSplit.numberFirst ? '[a-z]{1,2}' : '[а-яА-Я]';
+  const articleSuffix = `(?:[α-ωΑ-Ω](?:στ|ΣΤ)|${DIVISION_LETTER}{1,2}|\\\\?\\.(?![oº](?:\\s|$))[a-z]{1,2}|\\s+${spacedArticleSuffix})`;
   const ordinalSuffix = `(?:\\\\?\\.(?:\\s*[oº])(?:(?:\\s*\\\\?-\\s*|\\s+)([A-Za-z]{1,2}))?)`;
-  const divisionNum = `(-?(?:${ROMAN}|\\d+)(?:[A-Za-zΑ-Ωα-ωА-Яа-я]{1,2}|\\s+${LATIN_SUFFIX})?)${PERIOD}`;
   const words = (['article', 'chapter', 'section', 'annex'] as const)
     .map((kind) => keywordSource(splitForm(forms[kind]).keyword))
     .join('|');
@@ -688,8 +727,8 @@ function vocabularyFor(language: EurLexLanguage): Vocabulary {
         forms.article,
         `(\\d+(?:${articleSuffix})?${one})(?:${ordinalSuffix}|\\\\?\\.)?`,
       ),
-      chapter: titledPattern(forms.chapter, divisionNum),
-      section: titledPattern(forms.section, divisionNum),
+      chapter: titledPattern(forms.chapter, divisionNumberSource(chapterSplit.numberFirst)),
+      section: titledPattern(forms.section, divisionNumberSource(sectionSplit.numberFirst)),
       annex: annexPattern(forms.annex),
     },
   };
@@ -697,12 +736,233 @@ function vocabularyFor(language: EurLexLanguage): Vocabulary {
   return vocabulary;
 }
 
+const GREEK_MILESIAN_HUNDREDS = new Map<string, number>([
+  ['Ρ', 100],
+  ['Σ', 200],
+  ['Τ', 300],
+  ['Υ', 400],
+  ['Φ', 500],
+  ['Χ', 600],
+  ['Ψ', 700],
+  ['Ω', 800],
+  ['Ϡ', 900],
+]);
+
+const GREEK_MILESIAN_TENS = new Map<string, number>([
+  ['Ι', 10],
+  ['Κ', 20],
+  ['Λ', 30],
+  ['Μ', 40],
+  ['Ν', 50],
+  ['Ξ', 60],
+  ['Ο', 70],
+  ['Π', 80],
+  ['Ϟ', 90],
+  ['Ϙ', 90],
+]);
+
+const GREEK_MILESIAN_UNITS = new Map<string, number>([
+  ['Α', 1],
+  ['Β', 2],
+  ['Γ', 3],
+  ['Δ', 4],
+  ['Ε', 5],
+  ['Ϛ', 6],
+  ['Ϝ', 6],
+  ['Ζ', 7],
+  ['Η', 8],
+  ['Θ', 9],
+]);
+
+/** Convert a positive integer to bijective base-26 uppercase Latin (`1`→`A`, `26`→`Z`, `27`→`AA`). */
+function intToBijectiveBase26(n: number): string {
+  let rem = n;
+  let out = '';
+  while (rem > 0) {
+    rem -= 1;
+    out = String.fromCharCode(65 + (rem % 26)) + out;
+    rem = Math.floor(rem / 26);
+  }
+  return out;
+}
+
 /**
- * A numbering token in its language-neutral form: upper case, with the Greek
- * capitals Ι and Χ read as the Roman I and X they stand in for.
+ * Decode an uppercase modern Greek Milesian numeral suffix (`Α`–`Ε`→`A`–`E`, `ΣΤ`/`Ϛ`→`F`,
+ * `Ζ`→`G`, `Ι`→`J`, `ΙΑ`→`K`, `ΚΣΤ`→`Z`, `ΝΒ`→`AZ`, `ΞΗ`→`BP`) to bijective base-26 Latin,
+ * or return `null` when not a valid strict descending H→T→U Milesian numeral. O(1) (len ≤ 4).
+ */
+function greekMilesianToLatin(upper: string): string | null {
+  if (upper.length === 0 || upper.length > 4) return null;
+  let i = 0;
+  let total = 0;
+  if (i < upper.length && !(upper[i] === 'Σ' && upper[i + 1] === 'Τ')) {
+    const hundreds = GREEK_MILESIAN_HUNDREDS.get(upper[i] ?? '');
+    if (hundreds !== undefined) {
+      total += hundreds;
+      i++;
+    }
+  }
+  if (i < upper.length) {
+    const tens = GREEK_MILESIAN_TENS.get(upper[i] ?? '');
+    if (tens !== undefined) {
+      total += tens;
+      i++;
+    }
+  }
+  if (upper.slice(i) === 'ΣΤ') {
+    total += 6;
+    i += 2;
+  } else if (i < upper.length) {
+    const units = GREEK_MILESIAN_UNITS.get(upper[i] ?? '');
+    if (units !== undefined) {
+      total += units;
+      i++;
+    }
+  }
+  return i === upper.length && total > 0 ? intToBijectiveBase26(total) : null;
+}
+
+/**
+ * Map a 1–2 letter uppercase Bulgarian Cyrillic suffix (`А`–`Щ` = U+0410–U+0429, consecutive
+ * in Bulgarian alphabetical order) positionally to uppercase Latin (`A`–`Z`, `AA`–`ZZ`),
+ * or return `null` when outside `А`–`Щ` or longer than 2 letters. O(1).
+ */
+function bulgarianSuffixToLatin(upper: string): string | null {
+  if (upper.length === 0 || upper.length > 2) return null;
+  let out = '';
+  for (let i = 0; i < upper.length; i++) {
+    const code = upper.charCodeAt(i);
+    if (code < 0x0410 || code > 0x0429) return null;
+    out += String.fromCharCode(65 + (code - 0x0410));
+  }
+  return out;
+}
+
+/** True for ASCII Roman numeral letters (I, V, X, L, C, D, M) and Greek capitals Ι/Χ. */
+function isRomanCharCode(code: number): boolean {
+  return (
+    code === 73 || // I
+    code === 86 || // V
+    code === 88 || // X
+    code === 76 || // L
+    code === 67 || // C
+    code === 68 || // D
+    code === 77 || // M
+    code === 0x0399 || // Ι
+    code === 0x03a7 // Χ
+  );
+}
+
+/** True for whitespace code units that may separate a stem from a suffix. */
+function isWhitespaceCode(code: number): boolean {
+  return (
+    code === 32 ||
+    code === 9 ||
+    code === 10 ||
+    code === 13 ||
+    code === 0x00a0 ||
+    code === 0x2009 ||
+    code === 0x202f
+  );
+}
+
+/** Replace Greek capitals Ι and Χ with the Latin Roman letters I and X they stand in for. */
+function foldGreekRoman(text: string): string {
+  return text.replace(/[ΙΧ]/g, (letter) => (letter === 'Ι' ? 'I' : 'X'));
+}
+
+/**
+ * A numbering token in its language-neutral Latin form (#290): upper case, Greek
+ * capitals Ι and Χ in Roman stems read as I and X (leaving pure Greek Roman numerals
+ * `Ι`, `ΙΙ`, `ΙV`, `ΙΧ`, `ΧΙ`, `-Ι` untouched as Roman), stem–suffix `-`/`.`/whitespace
+ * collapsed before a one-letter or native suffix (preserving leading `-`, Latin
+ * adverbials like `1 BIS`, and Portuguese `.o` ordinals), Bulgarian Cyrillic suffixes
+ * mapped positionally (`А`–`Щ`→`A`–`Z`), and Greek suffixes decoded via Milesian
+ * numerals to bijective base-26 (`Α`–`Ε`→`A`–`E`, `ΣΤ`/`Ϛ`→`F`, `Ζ`→`G`…`ΞΗ`→`BP`).
+ * Runs in a single linear pass with no backtracking.
  */
 function neutralNumber(token: string): string {
-  return token.toUpperCase().replace(/[ΙΧ]/g, (letter) => (letter === 'Ι' ? 'I' : 'X'));
+  const upper = token.toUpperCase();
+  const len = upper.length;
+  if (len === 0) return '';
+
+  let pos = 0;
+  const hasLeadingSign = upper.charCodeAt(0) === 45; // '-'
+  if (hasLeadingSign) pos = 1;
+
+  const stemStart = pos;
+  const firstCode = pos < len ? upper.charCodeAt(pos) : -1;
+  let isRomanStem = false;
+  if (firstCode >= 48 && firstCode <= 57) {
+    while (pos < len) {
+      const c = upper.charCodeAt(pos);
+      if (c < 48 || c > 57) break;
+      pos++;
+    }
+  } else if (isRomanCharCode(firstCode)) {
+    isRomanStem = true;
+    while (pos < len && isRomanCharCode(upper.charCodeAt(pos))) {
+      pos++;
+    }
+  } else {
+    if (upper.length === 1 || upper === 'ΣΤ') {
+      const greek = greekMilesianToLatin(upper);
+      if (greek !== null) return greek;
+      const bulgarian = bulgarianSuffixToLatin(upper);
+      if (bulgarian !== null) return bulgarian;
+    }
+    return foldGreekRoman(upper);
+  }
+
+  const rawStem = upper.slice(stemStart, pos);
+  const stem = (hasLeadingSign ? '-' : '') + (isRomanStem ? foldGreekRoman(rawStem) : rawStem);
+
+  if (pos === len) return stem;
+
+  let sepEnd = pos;
+  const sepCode = upper.charCodeAt(sepEnd);
+  const hasSep = sepCode === 45 || sepCode === 46 || isWhitespaceCode(sepCode);
+  if (hasSep) {
+    if (isWhitespaceCode(sepCode)) {
+      while (sepEnd < len && isWhitespaceCode(upper.charCodeAt(sepEnd))) sepEnd++;
+    } else {
+      sepEnd++;
+    }
+  }
+
+  const suffix = upper.slice(sepEnd);
+  if (suffix.length > 0) {
+    // Keep hyphenated Roman pairs that form a canonical Roman numeral ("I-V", "I-X",
+    // "V-I", "I-I", "X-I", "Ι-V", "V-Ι", "Ι-Χ") uncollapsed so unsupported Roman ranges
+    // miss cleanly instead of resolving to a single chapter/annex ("IV", "IX", "VI", "II", "XI"),
+    // while preserving real hyphenated lettered insertions like "I-A", "I-C", "III-A".
+    if (
+      isRomanStem &&
+      hasSep &&
+      sepCode === 45 &&
+      !hasLeadingSign &&
+      suffix.length === 1 &&
+      CANONICAL_ROMAN_RE.test(`${stem}${foldGreekRoman(suffix)}`)
+    ) {
+      return `${stem}-${foldGreekRoman(suffix)}`;
+    }
+
+    const greek = greekMilesianToLatin(suffix);
+    if (greek !== null) return `${stem}${greek}`;
+
+    const bulgarian = bulgarianSuffixToLatin(suffix);
+    if (bulgarian !== null) return `${stem}${bulgarian}`;
+
+    if (hasSep && suffix.length === 1) {
+      const sc = suffix.charCodeAt(0);
+      // Keep Arabic ".o" / ".O" uncollapsed so Portuguese ordinals ("Artigo 21.o")
+      // stay distinct from Article 21O and neutralNumber remains idempotent under foldNumber.
+      const isPortugueseOrdinal = !isRomanStem && sepCode === 46 && sc === 79;
+      if (sc >= 65 && sc <= 90 && !isPortugueseOrdinal) return `${stem}${suffix}`;
+    }
+  }
+
+  return `${stem}${foldGreekRoman(upper.slice(pos))}`;
 }
 
 // --- HTML / Markdown: rendered-text line matching ---
@@ -869,12 +1129,16 @@ function classifyStructural(
 /**
  * A structural heading line, flagged `foreign` when it is not one of the act's own
  * headings: its text sits inside an HTML `<table>` or a consolidated quoted
- * heading paragraph (`title-*-quoted`, #106), or it is a chapter, section, or
- * article heading inside an annex (#157). `classed` marks an HTML article heading
- * carrying a CONVEX article-heading class whose act marks subtitles explicitly (#274).
- * `headingEndLine` is the last line belonging to the heading itself (past a multi-line
- * `<p>` or a two-line number+keyword heading, #270/#272); `headingKeys` holds the
- * canonical Markdown-alignment key(s) of the heading's line(s).
+ * heading paragraph (`title-*-quoted`, #106), it is a chapter, section, or article
+ * heading inside an annex (#157), or it is an unclassed fallback article in an act
+ * that already marks articles via `art_*` subdivisions or heading classes (#289).
+ * `classed` marks an HTML article heading carrying a CONVEX article-heading class
+ * whose act marks subtitles explicitly (#274). `subdivisionCloseOffset` records an
+ * `art_*` subdivision's closing `</div>` offset so `eli-title` acceptance stays
+ * inside the article (#287). `headingEndLine` is the last line belonging to the
+ * heading itself (past a multi-line `<p>` or a two-line number+keyword heading,
+ * #270/#272); `headingKeys` holds the canonical Markdown-alignment key(s) of the
+ * heading's line(s).
  */
 type HeadingLine = ActHeading & {
   classed: boolean;
@@ -883,6 +1147,7 @@ type HeadingLine = ActHeading & {
   headingKeys: readonly string[];
   inlineTitle: boolean;
   lineIndex: number;
+  subdivisionCloseOffset?: number;
 };
 
 /**
@@ -902,6 +1167,12 @@ const HTML_ID_ATTR_RE = /\bid\s*=\s*(?:"([^"]*)"|'([^']*)')/i;
 /** Last dot-separated segment of a CELLAR subdivision div ID (`art_21a`, `cpt_1BIS`, `sct_2A`, `anx_IIIA`). */
 const SUBDIVISION_SEGMENT_RE = /^(art|cpt|sct|anx)_(.+)$/i;
 
+/**
+ * Article-scoped `eli-title` div ID (`art_62.tit_1`, `tis_I.art_51a.tit_1`),
+ * excluding chapter, section, title, and annex `eli-title` divs (#287).
+ */
+const ARTICLE_ELI_TITLE_ID_RE = /(?:^|\.)art_[^.]+\.tit_/i;
+
 const SUBDIVISION_KIND: Readonly<Record<string, NumberedKind>> = {
   art: 'article',
   cpt: 'chapter',
@@ -916,43 +1187,75 @@ interface HtmlSubdivision {
   rawNum: string;
 }
 
+interface DivFrame {
+  isArtEliTitle: boolean;
+  isArtSub: boolean;
+  subIdx: number;
+}
+
 /**
  * Collect every HTML subdivision `<div id="…">` whose last dot-separated segment is
- * `art_*`, `cpt_*`, `sct_*`, or `anx_*` (#270, #271, #272), paired with its matching
- * `</div>` offset in one linear pass. Skips sub-divs (`*.tit_1`, `*.par_1`, `*.sbs_1`,
- * `*.app_1`). Emits duplicates in document order (e.g. `tis_VII.cpt_3.sct_I`).
+ * `art_*`, `cpt_*`, `sct_*`, or `anx_*` (#270, #271, #272) paired with its matching
+ * `</div>` offset, alongside article-scoped `<div class="eli-title">` nesting events
+ * (#287), in one linear pass. Skips sub-divs (`*.tit_1`, `*.par_1`, `*.sbs_1`,
+ * `*.app_1`) from `subdivisions`. Emits duplicates in document order (e.g. `tis_VII.cpt_3.sct_I`).
  */
-function htmlSubdivisions(html: string): HtmlSubdivision[] {
+function htmlSubdivisions(html: string): {
+  articleEliTitleEvents: NestingEvent[];
+  subdivisions: HtmlSubdivision[];
+} {
   const subdivisions: HtmlSubdivision[] = [];
-  const divStack: (number | -1)[] = [];
+  const articleEliTitleEvents: NestingEvent[] = [];
+  const divStack: DivFrame[] = [];
+  let artDepth = 0;
   for (const m of html.matchAll(DIV_TAG_RE)) {
     if (m[1]) {
-      const idx = divStack.pop();
-      if (idx !== undefined && idx >= 0) {
-        const sub = subdivisions[idx];
-        if (sub) sub.closeOffset = m.index;
+      const frame = divStack.pop();
+      if (frame) {
+        if (frame.subIdx >= 0) {
+          const sub = subdivisions[frame.subIdx];
+          if (sub) sub.closeOffset = m.index;
+        }
+        if (frame.isArtSub) artDepth--;
+        if (frame.isArtEliTitle) articleEliTitleEvents.push({ at: m.index, delta: -1 });
       }
       continue;
     }
     if (m[0].endsWith('/>')) continue;
-    const idMatch = HTML_ID_ATTR_RE.exec(m[2] ?? '');
+    const attrs = m[2] ?? '';
+    const idMatch = HTML_ID_ATTR_RE.exec(attrs);
     const id = idMatch?.[1] ?? idMatch?.[2] ?? '';
     const lastSeg = id ? id.slice(id.lastIndexOf('.') + 1) : '';
     const segMatch = lastSeg ? SUBDIVISION_SEGMENT_RE.exec(lastSeg) : null;
     const kind = segMatch ? SUBDIVISION_KIND[(segMatch[1] ?? '').toLowerCase()] : undefined;
+    let subIdx = -1;
+    let isArtSub = false;
     if (kind && segMatch?.[2]) {
-      divStack.push(subdivisions.length);
+      subIdx = subdivisions.length;
       subdivisions.push({
         divOffset: m.index,
         closeOffset: html.length,
         kind,
         rawNum: segMatch[2],
       });
-    } else {
-      divStack.push(-1);
+      if (kind === 'article') {
+        isArtSub = true;
+        artDepth++;
+      }
     }
+    let isArtEliTitle = false;
+    if (
+      artDepth > 0 &&
+      attrs.includes('eli-title') &&
+      parseClassList(attrs).includes('eli-title') &&
+      (!id || ARTICLE_ELI_TITLE_ID_RE.test(id))
+    ) {
+      isArtEliTitle = true;
+      articleEliTitleEvents.push({ at: m.index, delta: 1 });
+    }
+    divStack.push({ isArtEliTitle, isArtSub, subIdx });
   }
-  return subdivisions;
+  return { articleEliTitleEvents, subdivisions };
 }
 
 /**
@@ -1173,8 +1476,10 @@ function firstVisibleOffset(raw: string): number {
 
 /**
  * Collect the full visible text of the `<p>` (or bare line) starting at `startLine`,
- * stopping before `limitOffset` or when the `<p>` closes. Returns the text and last
- * visible line index belonging to that paragraph.
+ * stopping before `limitOffset` or when the `<p>` closes. Multi-line paragraphs join
+ * their raw HTML before stripping tags so inline elements broken across lines (e.g.
+ * `<a href="…"\n title="…">`) decode cleanly instead of leaking raw markup. Returns
+ * the decoded text and the last line index wholly inside that paragraph.
  */
 function readHtmlParagraph(
   lines: readonly RawLine[],
@@ -1186,18 +1491,28 @@ function readHtmlParagraph(
   const first = lines[startLine];
   if (!first) return { endLine: startLine, text: '' };
   if (!isInParagraph) return { endLine: startLine, text: first.visible };
-  const parts: string[] = [first.visible];
-  let endLine = startLine;
   const bound = Math.min(pEndAt, limitOffset);
+  const firstEnd = first.offset + first.raw.length;
+  const nextLine = lines[startLine + 1];
+  if (firstEnd <= bound && (!nextLine || nextLine.offset >= bound)) {
+    return { endLine: startLine, text: first.visible };
+  }
+  const rawParts: string[] = [
+    firstEnd > bound ? first.raw.slice(0, Math.max(0, bound - first.offset)) : first.raw,
+  ];
+  let endLine = startLine;
   for (let k = startLine + 1; k < lines.length; k++) {
     const ln = lines[k];
     if (!ln || ln.offset >= bound) break;
-    if (ln.visible) {
-      parts.push(ln.visible);
-      endLine = k;
+    const lnEnd = ln.offset + ln.raw.length;
+    if (lnEnd > bound) {
+      rawParts.push(ln.raw.slice(0, bound - ln.offset));
+      break;
     }
+    rawParts.push(ln.raw);
+    endLine = k;
   }
-  return { endLine, text: parts.join(' ') };
+  return { endLine, text: visibleText(rawParts.join(' ')) };
 }
 
 /**
@@ -1289,6 +1604,34 @@ function textHeadingLines(
 }
 
 /**
+ * Strip trailing parenthesized footnote references (`(1)`, `( 1 )`, `(*)`, `(1) (2)`)
+ * from an annex heading line in linear time, leaving every other line unchanged.
+ */
+function stripTrailingFootnote(text: string): string {
+  let end = text.length;
+  while (end > 0) {
+    let cur = end;
+    while (cur > 0 && isWhitespaceCode(text.charCodeAt(cur - 1))) cur--;
+    if (cur === 0 || text.charCodeAt(cur - 1) !== 41) break; // ')'
+    let i = cur - 1;
+    while (i > 0 && isWhitespaceCode(text.charCodeAt(i - 1))) i--;
+    const tokenEnd = i;
+    if (i > 0 && text.charCodeAt(i - 1) === 42) {
+      while (i > 0 && text.charCodeAt(i - 1) === 42) i--; // '*'
+    } else {
+      while (i > 0 && text.charCodeAt(i - 1) >= 48 && text.charCodeAt(i - 1) <= 57) i--;
+    }
+    if (i === tokenEnd) break;
+    while (i > 0 && isWhitespaceCode(text.charCodeAt(i - 1))) i--;
+    if (i === 0 || text.charCodeAt(i - 1) !== 40) break; // '('
+    i--;
+    while (i > 0 && isWhitespaceCode(text.charCodeAt(i - 1))) i--;
+    end = i;
+  }
+  return end === text.length ? text : text.slice(0, end);
+}
+
+/**
  * Every structural (non-recital) heading in an HTML body, in document order:
  * subdivision `<div id="…">` elements first (`art_*`, `cpt_*`, `sct_*`, `anx_*`,
  * #270/#271/#272), then text-pattern fallback on unconsumed lines (for bodies or
@@ -1300,118 +1643,136 @@ function htmlHeadingLines(
   vocabulary: Vocabulary,
   tableEvents: readonly NestingEvent[],
   pEvents: readonly ParagraphEvent[],
+  subdivisions: readonly HtmlSubdivision[],
 ): HeadingLine[] {
   const annexStart = content.search(ANNEX_CONTAINER_RE);
   const nextVisible = nextNonEmptyLines(lines);
-  const subdivisions = htmlSubdivisions(content);
-  if (subdivisions.length === 0) {
-    return textHeadingLines(lines, nextVisible, vocabulary, undefined, {
-      annexStart,
-      pEvents,
-      tableEvents,
-    });
-  }
-
-  const tableDepth = nestingDepthFrom(tableEvents);
-  const pInfo = paragraphInfoFrom(pEvents);
-  const consumed = new Uint8Array(lines.length);
   const idHeadings: HeadingLine[] = [];
+  let consumed: Uint8Array | undefined;
 
-  let lineCursor = 0;
-  for (let s = 0; s < subdivisions.length; s++) {
-    const sub = subdivisions[s] as HtmlSubdivision;
-    const intervalEnd = Math.min(sub.closeOffset, subdivisions[s + 1]?.divOffset ?? content.length);
-    while (lineCursor < lines.length && (lines[lineCursor]?.offset ?? 0) < sub.divOffset) {
-      lineCursor++;
-    }
-    // Locate the first non-empty, non-modref line inside this subdivision before any child subdivision.
-    let startLine = -1;
-    let startInfo: ParagraphInfo = OUTSIDE_PARAGRAPH;
-    let startAt = 0;
-    for (let li = lineCursor; li < lines.length; li++) {
-      const ln = lines[li];
-      if (!ln || ln.offset >= intervalEnd) break;
-      if (!ln.visible) continue;
-      const at = ln.offset + firstVisibleOffset(ln.raw);
-      const info = pInfo(at);
-      if (info.classes.includes('modref')) continue;
-      startLine = li;
-      startInfo = info;
-      startAt = at;
-      break;
-    }
-    if (startLine === -1) continue;
+  if (subdivisions.length > 0) {
+    const tableDepth = nestingDepthFrom(tableEvents);
+    const pInfo = paragraphInfoFrom(pEvents);
+    consumed = new Uint8Array(lines.length);
+    const englishVocabulary = vocabularyFor('EN');
 
-    const p1 = readHtmlParagraph(lines, startLine, startInfo.endAt, intervalEnd, startInfo.id > 0);
-    let headingEndLine = p1.endLine;
-    let headingKeys: readonly string[] = [headingMatchKey(p1.text)];
+    let lineCursor = 0;
+    for (let s = 0; s < subdivisions.length; s++) {
+      const sub = subdivisions[s] as HtmlSubdivision;
+      const intervalEnd = Math.min(
+        sub.closeOffset,
+        subdivisions[s + 1]?.divOffset ?? content.length,
+      );
+      while (lineCursor < lines.length && (lines[lineCursor]?.offset ?? 0) < sub.divOffset) {
+        lineCursor++;
+      }
+      // Locate the first non-empty, non-modref line inside this subdivision before any child subdivision.
+      let startLine = -1;
+      let startInfo: ParagraphInfo = OUTSIDE_PARAGRAPH;
+      let startAt = 0;
+      for (let li = lineCursor; li < lines.length; li++) {
+        const ln = lines[li];
+        if (!ln || ln.offset >= intervalEnd) break;
+        if (!ln.visible) continue;
+        const at = ln.offset + firstVisibleOffset(ln.raw);
+        const info = pInfo(at);
+        if (info.classes.includes('modref')) continue;
+        startLine = li;
+        startInfo = info;
+        startAt = at;
+        break;
+      }
+      if (startLine === -1) continue;
 
-    // Two-line number + keyword chapter/section heading (#272): advance past the keyword `<p>`.
-    let isTwoLine = false;
-    if (
-      (sub.kind === 'chapter' || sub.kind === 'section') &&
-      STANDALONE_DIVISION_NUMBER_RE.test(p1.text)
-    ) {
-      const kwStart = nextVisible[p1.endLine] ?? -1;
-      const kwLn = kwStart === -1 ? undefined : lines[kwStart];
-      if (kwLn && kwLn.offset < intervalEnd) {
-        const kwAt = kwLn.offset + firstVisibleOffset(kwLn.raw);
-        const kwInfo = pInfo(kwAt);
-        const p2 = readHtmlParagraph(lines, kwStart, kwInfo.endAt, intervalEnd, kwInfo.id > 0);
-        const kwWord = sub.kind === 'chapter' ? vocabulary.chapterWord : vocabulary.sectionWord;
-        if (kwWord.test(p2.text)) {
-          headingEndLine = p2.endLine;
-          headingKeys = [headingMatchKey(p1.text), headingMatchKey(p2.text)];
-          isTwoLine = true;
+      const p1 = readHtmlParagraph(
+        lines,
+        startLine,
+        startInfo.endAt,
+        intervalEnd,
+        startInfo.id > 0,
+      );
+      let headingEndLine = p1.endLine;
+      let headingKeys: readonly string[] = [headingMatchKey(p1.text)];
+
+      // Two-line number + keyword chapter/section heading (#272): advance past the keyword `<p>`.
+      let isTwoLine = false;
+      if (
+        (sub.kind === 'chapter' || sub.kind === 'section') &&
+        STANDALONE_DIVISION_NUMBER_RE.test(p1.text)
+      ) {
+        const kwStart = nextVisible[p1.endLine] ?? -1;
+        const kwLn = kwStart === -1 ? undefined : lines[kwStart];
+        if (kwLn && kwLn.offset < intervalEnd) {
+          const kwAt = kwLn.offset + firstVisibleOffset(kwLn.raw);
+          const kwInfo = pInfo(kwAt);
+          const p2 = readHtmlParagraph(lines, kwStart, kwInfo.endAt, intervalEnd, kwInfo.id > 0);
+          const kwWord = sub.kind === 'chapter' ? vocabulary.chapterWord : vocabulary.sectionWord;
+          if (kwWord.test(p2.text)) {
+            headingEndLine = p2.endLine;
+            headingKeys = [headingMatchKey(p1.text), headingMatchKey(p2.text)];
+            isTwoLine = true;
+          }
         }
       }
-    }
 
-    for (let k = startLine; k <= headingEndLine; k++) consumed[k] = 1;
-    lineCursor = headingEndLine + 1;
-
-    let number = normalizeDivisionNumber(sub.rawNum);
-    let title: string | undefined;
-    let inlineTitle = false;
-    if (sub.kind === 'annex') {
-      const am = vocabulary.lines.annex.exec(p1.text);
-      if (am) {
-        number = am[1] ? normalizeDivisionNumber(am[1]) : '';
+      let number = normalizeDivisionNumber(sub.rawNum);
+      let title: string | undefined;
+      let inlineTitle = false;
+      if (sub.kind === 'annex') {
+        // Require a singular annex heading (#288), rejecting plural index containers (`anx_ES`/`anx_S`/`anx_N`),
+        // while tolerating trailing footnote markers such as `(1)` or `(*)` on the heading paragraph.
+        const annexHead = stripTrailingFootnote(p1.text);
+        const am =
+          vocabulary.formexAnnex.exec(annexHead) ??
+          (vocabulary === englishVocabulary ? null : englishVocabulary.formexAnnex.exec(annexHead));
+        const rawAnnexNum = am?.[1] ?? '';
+        if (
+          !am ||
+          (rawAnnexNum &&
+            !isValidDivisionNumber(rawAnnexNum) &&
+            !SINGLE_UPPER_LETTER_RE.test(rawAnnexNum))
+        ) {
+          continue;
+        }
+        number = rawAnnexNum ? normalizeDivisionNumber(rawAnnexNum) : '';
         const inline = am[2]?.trim();
         if (inline) {
           title = inline;
           inlineTitle = true;
         }
-      } else if (vocabulary.annexWord.test(p1.text)) {
-        number = '';
+      } else if (!isTwoLine && (sub.kind === 'chapter' || sub.kind === 'section')) {
+        const cm = vocabulary.lines[sub.kind].exec(p1.text);
+        const inline = cm?.[2];
+        if (cm && isValidDivisionNumber(cm[1] ?? '') && inline && isCapitalized(inline)) {
+          title = inline;
+          inlineTitle = true;
+        }
       }
-    } else if (!isTwoLine && (sub.kind === 'chapter' || sub.kind === 'section')) {
-      const cm = vocabulary.lines[sub.kind].exec(p1.text);
-      const inline = cm?.[2];
-      if (cm && isValidDivisionNumber(cm[1] ?? '') && inline && isCapitalized(inline)) {
-        title = inline;
-        inlineTitle = true;
-      }
-    }
 
-    const startLineObj = lines[startLine] as RawLine;
-    const inAnnex = annexStart !== -1 && startLineObj.offset >= annexStart && sub.kind !== 'annex';
-    const quoted = startInfo.classes.some((cls) => QUOTED_HEADING_CLASS_RE.test(cls));
-    const classed =
-      sub.kind === 'article' && startInfo.classes.some((cls) => ARTICLE_HEADING_CLASSES.has(cls));
-    idHeadings.push({
-      kind: sub.kind,
-      number,
-      label: labelFor(sub.kind, number),
-      offset: startLineObj.offset,
-      lineIndex: startLine,
-      headingEndLine,
-      headingKeys,
-      inlineTitle,
-      classed,
-      foreign: inAnnex || quoted || tableDepth(startAt) > 0,
-      ...(title ? { title } : {}),
-    });
+      for (let k = startLine; k <= headingEndLine; k++) consumed[k] = 1;
+      lineCursor = headingEndLine + 1;
+
+      const startLineObj = lines[startLine] as RawLine;
+      const inAnnex =
+        annexStart !== -1 && startLineObj.offset >= annexStart && sub.kind !== 'annex';
+      const quoted = startInfo.classes.some((cls) => QUOTED_HEADING_CLASS_RE.test(cls));
+      const classed =
+        sub.kind === 'article' && startInfo.classes.some((cls) => ARTICLE_HEADING_CLASSES.has(cls));
+      idHeadings.push({
+        kind: sub.kind,
+        number,
+        label: labelFor(sub.kind, number),
+        offset: startLineObj.offset,
+        lineIndex: startLine,
+        headingEndLine,
+        headingKeys,
+        inlineTitle,
+        classed,
+        foreign: inAnnex || quoted || tableDepth(startAt) > 0,
+        ...(sub.kind === 'article' ? { subdivisionCloseOffset: sub.closeOffset } : {}),
+        ...(title ? { title } : {}),
+      });
+    }
   }
 
   const fallbackHeadings = textHeadingLines(lines, nextVisible, vocabulary, consumed, {
@@ -1419,6 +1780,19 @@ function htmlHeadingLines(
     pEvents,
     tableEvents,
   });
+  // When the body marks articles via `art_*` subdivisions or heading classes, unclassed
+  // fallback article lines (e.g. a list item reading only `"Article 72c."`) are cross-references,
+  // not structural articles (#289). Marking them `foreign` excludes them in HTML and lets
+  // aligned Markdown either drop bare-line echoes or stay aligned when merged into a list line.
+  const hasStructuredArticles =
+    idHeadings.some((h) => h.kind === 'article' && !h.foreign) ||
+    fallbackHeadings.some((h) => h.kind === 'article' && h.classed && !h.foreign);
+  if (hasStructuredArticles) {
+    for (const h of fallbackHeadings) {
+      if (h.kind === 'article' && !h.classed) h.foreign = true;
+    }
+  }
+  if (idHeadings.length === 0) return fallbackHeadings;
   if (fallbackHeadings.length === 0) return idHeadings;
   const merged = [...idHeadings, ...fallbackHeadings];
   merged.sort((a, b) => a.lineIndex - b.lineIndex);
@@ -1429,14 +1803,16 @@ function htmlHeadingLines(
  * Resolve titles for an HTML body's own headings in document order:
  * 1. Skip leading `<p class="modref">…</p>` amendment-marker blocks (#266).
  * 2. Reject candidates inside a `<table>` (#263).
- * 3. Reject structural headings and titles over 200 characters.
- * 4. For articles (#274): drop leading `(` (old treaty numbering), require an
- *    explicit subtitle class after a classed heading (preserving digit-leading
- *    classed subtitles), and reject body-like lines after an unclassed heading.
+ * 3. Read the full candidate `<p>` so multi-line inline tags decode cleanly.
+ * 4. Reject structural headings and titles over 200 characters.
+ * 5. For articles (#274, #287): drop leading `(` (old treaty numbering), accept an
+ *    explicit subtitle class OR an article-scoped `<div class="eli-title">` after a
+ *    classed heading, and reject body-like lines after an unclassed heading.
  *
  * Each heading scans from `headingEndLine + 1` (past any multi-line heading `<p>` or
  * two-line number+keyword heading, #270/#272) up to the next own heading's line, so `at`
- * advances strictly monotonically for the forward-only table and paragraph readers.
+ * advances strictly monotonically for the forward-only table, paragraph, and `eli-title`
+ * readers.
  */
 function resolveHtmlTitles(
   own: readonly HeadingLine[],
@@ -1444,26 +1820,43 @@ function resolveHtmlTitles(
   vocabulary: Vocabulary,
   tableEvents: readonly NestingEvent[],
   pEvents: readonly ParagraphEvent[],
+  articleEliTitleEvents: readonly NestingEvent[],
 ): void {
   const tableDepth = nestingDepthFrom(tableEvents);
-  const pClasses = paragraphClassesFrom(pEvents);
+  const pInfo = paragraphInfoFrom(pEvents);
+  const articleEliTitleDepth = nestingDepthFrom(articleEliTitleEvents);
   for (let k = 0; k < own.length; k++) {
     const h = own[k] as HeadingLine;
     if (h.title) continue;
     const limit = own[k + 1]?.lineIndex ?? lines.length;
+    const limitOffset = lines[limit]?.offset ?? Number.POSITIVE_INFINITY;
     for (let j = h.headingEndLine + 1; j < limit; j++) {
       const line = lines[j];
       if (!line?.visible) continue;
       const at = line.offset + firstVisibleOffset(line.raw);
-      const classes = pClasses(at);
-      if (classes.includes('modref')) continue;
+      const info = pInfo(at);
+      if (info.classes.includes('modref')) continue;
       if (tableDepth(at) > 0) break;
-      const title = line.visible;
+      const p = readHtmlParagraph(lines, j, info.endAt, limitOffset, info.id > 0);
+      const title = p.text;
+      if (!title) {
+        j = p.endLine;
+        continue;
+      }
       if (classifyStructural(title, vocabulary) || title.length > 200) break;
       if (h.kind === 'article') {
         if (title.startsWith('(')) break;
         if (h.classed) {
-          if (!classes.some((cls) => ARTICLE_SUBTITLE_CLASSES.has(cls))) break;
+          const inArticleEliTitle =
+            h.subdivisionCloseOffset !== undefined &&
+            at < h.subdivisionCloseOffset &&
+            articleEliTitleDepth(at) > 0;
+          if (
+            !inArticleEliTitle &&
+            !info.classes.some((cls) => ARTICLE_SUBTITLE_CLASSES.has(cls))
+          ) {
+            break;
+          }
         } else if (UNCLASSED_ARTICLE_BODY_RE.test(title)) {
           break;
         }
@@ -1482,9 +1875,10 @@ function parseHtmlHeadings(
   const lines = splitLines(html, true);
   const tableEvents = nestingEvents(html, TABLE_TAG_RE);
   const pEvents = paragraphEvents(html);
-  const found = htmlHeadingLines(html, lines, vocabulary, tableEvents, pEvents);
+  const { subdivisions, articleEliTitleEvents } = htmlSubdivisions(html);
+  const found = htmlHeadingLines(html, lines, vocabulary, tableEvents, pEvents, subdivisions);
   const own = found.filter((h) => !h.foreign);
-  resolveHtmlTitles(own, lines, vocabulary, tableEvents, pEvents);
+  resolveHtmlTitles(own, lines, vocabulary, tableEvents, pEvents, articleEliTitleEvents);
   return { found, lines, own };
 }
 
@@ -1776,6 +2170,7 @@ function parseTextStructure(
         inlineTitle: _inlineTitle,
         foreign: _foreign,
         classed: _classed,
+        subdivisionCloseOffset: _subdivisionCloseOffset,
         ...h
       }) => h,
     ),
@@ -2146,7 +2541,6 @@ const FORMEX_TOC_TAG_RE = /<(\/?)TOC(?=[\s/>])[^<>]*>/g;
 const FORMEX_GR_SEQ_TAG_RE = /<(\/?)GR\.SEQ(?=[\s/>])[^<>]*>/g;
 const FORMEX_TI_BLOCK_OPEN_RE = /<(P|NP)(?=[\s/>])[^<>]*>/g;
 const FORMEX_NESTED_ANNEX_OPEN_RE = /<(?:CONS\.)?ANNEX(?=[\s/>])[^<>]*>/;
-const FORMEX_SINGLE_UPPER_LETTER_RE = /^[A-Z]$/u;
 
 /** True when `body` holds only a single `<TOC>…</TOC>` element (ignoring whitespace and PIs). */
 function isTocOnly(body: string): boolean {
@@ -2334,11 +2728,11 @@ function parseFormexAnnex(
     tiPos = closeIdx + closer.length;
   }
 
-  const headText = formexText(tiBlocks[0] ?? tiInner);
+  const headText = stripTrailingFootnote(formexText(tiBlocks[0] ?? tiInner));
   const match = vocabulary.formexAnnex.exec(headText);
   if (!match) return undefined;
   const rawNum = match[1] ?? '';
-  if (rawNum && !isValidDivisionNumber(rawNum) && !FORMEX_SINGLE_UPPER_LETTER_RE.test(rawNum)) {
+  if (rawNum && !isValidDivisionNumber(rawNum) && !SINGLE_UPPER_LETTER_RE.test(rawNum)) {
     return undefined;
   }
   const number = rawNum ? normalizeDivisionNumber(rawNum) : '';
@@ -2744,11 +3138,18 @@ interface Landmark extends ActHeading {
 /**
  * The classes of a top-level section heading, one per generation of CELLAR's html:
  * `title-grseq-2` in CONVEX xhtml, `coj-sum-title-1` in the `coj-` CONVEX xhtml
- * (which writes the document header in it too), and `C04Titre1` in the text/html
- * Word export of recent General Court judgments. A legacy text/html body writes its
- * sections as `<h2>`.
+ * (which writes the document header in it too), and `C04Titre1` (unnumbered) or
+ * `C21Titrenumerote1` (numbered, #285) in the text/html Word export of recent
+ * General Court judgments and AG opinions. Lower Word heading levels
+ * (`C05Titre2`–`C07Titre4`, `C22Titrenumerote2`–`C25Titrenumerote5`) stay out of
+ * top-level outlines. A legacy text/html body writes its sections as `<h2>`.
  */
-const CASE_HEADING_CLASSES = new Set(['title-grseq-2', 'coj-sum-title-1', 'C04Titre1']);
+const CASE_HEADING_CLASSES = new Set([
+  'title-grseq-2',
+  'coj-sum-title-1',
+  'C04Titre1',
+  'C21Titrenumerote1',
+]);
 
 /**
  * A paragraph or `<h2>` opener, the tag in group 1 and its attributes in group 2.
@@ -2759,14 +3160,49 @@ const CASE_BLOCK_OPEN_RE = /<(p|h2)\b([^<>]*)>/gi;
 /** A paragraph or `<h2>` closer, the tag in group 1. */
 const CASE_BLOCK_CLOSE_RE = /<\/(p|h2)\s*>/gi;
 
-/** A block's `class` attribute value. */
-const CLASS_ATTRIBUTE_RE = /\bclass\s*=\s*"([^"]*)"/i;
-
 /**
  * A `coj-sum-title-1` heading's content opens with a bold span. The document header
  * lines in that class — court, date, Advocate General — do not.
  */
 const COJ_BOLD_OPEN_RE = /^\s*<span\b[^<>]*\bclass\s*=\s*"[^"]*\bcoj-bold\b/i;
+
+/** Opening `<span ...>` at the start of a `coj-normal` paragraph's inner HTML (#285). */
+const COJ_SPAN_OPEN_RE = /^\s*<span\b([^<>]*)>/i;
+
+/** Sticky uppercase Roman numeral closing the first bold span of a `coj-normal` heading (#285). */
+const COJ_ROMAN_NUMERAL_CLOSE_RE = /\s*[IVXLCDM]+\.\s*<\/span>/y;
+
+/** Sticky whitespace/NBSP (raw or entity) between the numeral and title bold spans (#285). */
+const COJ_NBSP_SEP_RE = /[\s\u00a0]*(?:(?:&nbsp;|&#(?:160|x0*a0);)[\s\u00a0]*)*/iy;
+
+/** Sticky `<span ...>` opener directly following the separator in a `coj-normal` heading (#285). */
+const COJ_SPAN_OPEN_STICKY_RE = /<span\b([^<>]*)>/iy;
+
+/** True when a tag's attribute string carries the `coj-bold` class token. */
+function hasCojBoldClass(attrs: string): boolean {
+  return parseClassList(attrs).includes('coj-bold');
+}
+
+/**
+ * True when an outside-table `<p class="coj-normal">` opens with a bold uppercase
+ * Roman numeral span followed by a bold title span (`<span class="coj-bold">I.</span>`
+ * + whitespace/NBSP + `<span class="coj-bold">…</span>`), as `fmx2xhtml` renders
+ * numbered `<GR.SEQ LEVEL="1">` AG opinion headings (#285). Italicized `A.`/`B.`/`C.`
+ * subheadings wrap `<span class="coj-italic">` inside `coj-bold`, and judgment party
+ * names lack a Roman numeral + second bold span, so both return false. Every step
+ * uses an anchored or sticky single-pass match, keeping scanning linear in `inner`.
+ */
+function isCojRomanHeading(inner: string): boolean {
+  const first = COJ_SPAN_OPEN_RE.exec(inner);
+  if (!first || !hasCojBoldClass(first[1] ?? '')) return false;
+  COJ_ROMAN_NUMERAL_CLOSE_RE.lastIndex = first[0].length;
+  if (!COJ_ROMAN_NUMERAL_CLOSE_RE.exec(inner)) return false;
+  COJ_NBSP_SEP_RE.lastIndex = COJ_ROMAN_NUMERAL_CLOSE_RE.lastIndex;
+  COJ_NBSP_SEP_RE.exec(inner);
+  COJ_SPAN_OPEN_STICKY_RE.lastIndex = COJ_NBSP_SEP_RE.lastIndex;
+  const second = COJ_SPAN_OPEN_STICKY_RE.exec(inner);
+  return second !== null && hasCojBoldClass(second[1] ?? '');
+}
 
 /** The first numbered paragraph: `id="point1"` in CONVEX, `NAME="point1"` in the Word export. */
 const FIRST_POINT_RE = /\b(?:id|name)\s*=\s*"point1"/i;
@@ -2848,22 +3284,25 @@ function sequence<T extends ActHeading>(headings: readonly T[], operative: T | u
 
 /**
  * The landmarks of a case-law HTML body. Each heading is a block of heading markup
- * ({@link CASE_HEADING_CLASSES}, `<h2>`), labeled with its visible text. A `coj-`
- * heading must open with a bold span, which leaves out the document header, and in
- * a judgment or order the first one before paragraph 1 is the document's title
- * ("Judgment", "Arrêt"), not a section. In an AG opinion, a first heading that is
- * the `<h2>` directly after the legacy `<a name="OP"/>` anchor is the document's
- * title ("Opinion of the Advocate-General") and would span the whole opinion, so it
- * is left out too. The operative part is the legacy
- * `<a name="DI"/>` anchor, else the last paragraph opening with the served
- * language's formula; CONVEX lays that paragraph out in a table cell, which a
- * quoted heading of an amending act also sits in (#106), so a table does not
- * disqualify it here, and the part starts at the outermost table holding it. A
- * heading after the operative part's start belongs to it, as the legacy `<h2>`
- * after the anchor does. Every closer is found in one forward pass.
+ * ({@link CASE_HEADING_CLASSES}, `<h2>`, or an outside-table `<p class="coj-normal">`
+ * opening with a bold uppercase Roman numeral + bold title span per #285), labeled
+ * with its visible text. A `coj-sum-title-1` heading must open with a bold span,
+ * which leaves out the document header, and in a judgment or order the first one
+ * before paragraph 1 is the document's title ("Judgment", "Arrêt"), not a section.
+ * `<p class="coj-subtitle">` carries case captions and party names and is excluded.
+ * In an AG opinion, a first heading that is the `<h2>` directly after the legacy
+ * `<a name="OP"/>` anchor is the document's title ("Opinion of the Advocate-General")
+ * and would span the whole opinion, so it is left out too. The operative part is the
+ * legacy `<a name="DI"/>` anchor, else the last paragraph opening with the served
+ * language's formula; CONVEX lays that paragraph out in a table cell, which a quoted
+ * heading of an amending act also sits in (#106), so a table does not disqualify it
+ * here, and the part starts at the outermost table holding it. A heading after the
+ * operative part's start belongs to it, as the legacy `<h2>` after the anchor does.
+ * Every closer is found in one forward pass.
  */
 function htmlLandmarks(content: string, formula: RegExp, ruling: boolean): Landmark[] {
   const closerOf = blockCloser(content);
+  let tableAt: ((at: number) => number | undefined) | undefined;
   const headings: (Landmark & { coj: boolean })[] = [];
   let lastFormula: number | undefined;
   let formulaText = '';
@@ -2873,10 +3312,16 @@ function htmlLandmarks(content: string, formula: RegExp, ruling: boolean): Landm
     const end = closerOf(tag, start);
     if (end === -1) continue;
     const inner = content.slice(start, end);
-    const classes = CLASS_ATTRIBUTE_RE.exec(open[2] ?? '')?.[1]?.split(/\s+/) ?? [];
+    const classes = parseClassList(open[2] ?? '');
     const coj = classes.includes('coj-sum-title-1');
+    let cojNormalHeading = false;
+    if (tag === 'p' && classes.includes('coj-normal')) {
+      tableAt ??= outermostOpenTableTracker(content);
+      cojNormalHeading = tableAt(open.index) === undefined && isCojRomanHeading(inner);
+    }
     const heading =
       tag === 'h2' ||
+      cojNormalHeading ||
       (classes.some((c) => CASE_HEADING_CLASSES.has(c)) && (!coj || COJ_BOLD_OPEN_RE.test(inner)));
     if (!heading && !ruling) continue;
     const text = visibleText(inner);
@@ -3317,8 +3762,11 @@ function markdownCaseLawStructure(
   return { headings, paragraphs, rankedBoundaries };
 }
 
-/** A Formex top-level section, `<GR.SEQ LEVEL="2">`. */
-const FORMEX_SECTION_OPEN_RE = /<GR\.SEQ\b[^<>]*\bLEVEL="2"[^<>]*>/g;
+/** A Formex `<GR.SEQ ...>` opener, attributes in group 1. `[^<>]` stays inside one tag. */
+const FORMEX_GR_SEQ_OPEN_RE = /<GR\.SEQ\b([^<>]*)>/g;
+
+/** The level attribute on a `<GR.SEQ>` opener when it is level 1 or 2. */
+const FORMEX_GR_SEQ_LEVEL_RE = /\bLEVEL="([12])"/;
 
 /** The `<TITLE><TI>` directly opening a Formex section. Sticky. */
 const FORMEX_SECTION_TITLE_RE = /\s*<TITLE>\s*<TI>/y;
@@ -3339,13 +3787,18 @@ const FORMEX_NUMERIC_NO_P_RE = /^([1-9]\d*)\.?$/;
 const FORMEX_NP_ECR_ID_RE = /\bIDENTIFIER\s*=\s*"NP0*([1-9]\d*)"/i;
 
 /**
- * The landmarks and numbered paragraphs of a case-law Formex body: each
- * `<GR.SEQ LEVEL="2">` labeled by its `<TITLE><TI>` text, the document's own
- * `LEVEL="1"` "Judgment" left out, a judgment's or order's `<JURISDICTION>`,
- * and numbered paragraphs from either modern `<NP.ECR IDENTIFIER="NP0001">` or
- * older top-level numeric `<NP><NO.P>N</NO.P>` outside `<QUOT.S>`, `<LIST>`,
- * and `<JURISDICTION>` (#280). Each paragraph also emits a rank-scoped boundary
- * at its closing tag so trailing structural closers or footnotes are excluded.
+ * The landmarks and numbered paragraphs of a case-law Formex body. Formex 05.58+
+ * puts top-level sections directly at `<GR.SEQ LEVEL="1">` (with subheadings at
+ * `LEVEL="2"`), whereas older Formex 05.55 (`62012CJ0131`) wraps the entire body
+ * in a single `<GR.SEQ LEVEL="1">` "Judgment" around `LEVEL="2"` sections. When
+ * more than one `LEVEL="1"` section is present, `LEVEL="1"` is used — dropping a
+ * leading `LEVEL="1"` before the first paragraph when `ruling` is true (mirroring
+ * {@link htmlLandmarks} dropping "Judgment"); otherwise `LEVEL="2"` is kept.
+ * Also reads a judgment's or order's `<JURISDICTION>`, and numbered paragraphs
+ * from either modern `<NP.ECR IDENTIFIER="NP0001">` or older top-level numeric
+ * `<NP><NO.P>N</NO.P>` outside `<QUOT.S>`, `<LIST>`, and `<JURISDICTION>` (#280).
+ * Each paragraph also emits a rank-scoped boundary at its closing tag so trailing
+ * structural closers or footnotes are excluded.
  */
 function formexCaseLawStructure(
   content: string,
@@ -3356,17 +3809,21 @@ function formexCaseLawStructure(
   rankedBoundaries: RankedBoundary[];
 } {
   const nextTiClose = forwardFinder(content, '</TI>');
-  const headings: ActHeading[] = [];
-  for (const open of content.matchAll(FORMEX_SECTION_OPEN_RE)) {
+  const level1: ActHeading[] = [];
+  const level2: ActHeading[] = [];
+  for (const open of content.matchAll(FORMEX_GR_SEQ_OPEN_RE)) {
+    const level = FORMEX_GR_SEQ_LEVEL_RE.exec(open[1] ?? '')?.[1];
+    if (!level) continue;
     FORMEX_SECTION_TITLE_RE.lastIndex = open.index + open[0].length;
     if (!FORMEX_SECTION_TITLE_RE.exec(content)) continue;
     const close = nextTiClose(FORMEX_SECTION_TITLE_RE.lastIndex);
     if (close === -1) break;
     const label = formexText(content.slice(FORMEX_SECTION_TITLE_RE.lastIndex, close));
-    if (label) headings.push({ kind: 'heading', number: '', label, offset: open.index });
+    if (!label) continue;
+    const heading: ActHeading = { kind: 'heading', number: '', label, offset: open.index };
+    if (level === '1') level1.push(heading);
+    else level2.push(heading);
   }
-  const jurisdiction = ruling ? [...content.matchAll(FORMEX_JURISDICTION_RE)].at(-1) : undefined;
-  const sequenced = sequence(headings, jurisdiction && operativePart(jurisdiction.index));
 
   const nextNoPClose = forwardFinder(content, '</NO.P>');
   const readNoP = (afterOpen: number): string | undefined => {
@@ -3453,6 +3910,19 @@ function formexCaseLawStructure(
   }
 
   const chosen = ecrSpans.length > 0 ? ecrSpans : npSpans;
+  let rawHeadings = level2;
+  if (level1.length > 1) {
+    const firstParagraphOffset = chosen[0]?.offset;
+    const dropLeadingTitle =
+      ruling &&
+      firstParagraphOffset !== undefined &&
+      level1[0] !== undefined &&
+      level1[0].offset < firstParagraphOffset;
+    rawHeadings = dropLeadingTitle ? level1.slice(1) : level1;
+  }
+  const jurisdiction = ruling ? [...content.matchAll(FORMEX_JURISDICTION_RE)].at(-1) : undefined;
+  const sequenced = sequence(rawHeadings, jurisdiction && operativePart(jurisdiction.index));
+
   const paragraphs: ActHeading[] = chosen.map((p) => ({
     kind: 'paragraph',
     number: p.number,

@@ -19,15 +19,19 @@ import type { EurLexLanguage } from '@/services/eurlex-content/eurlex-content-se
 import { AI_ACT_HEADINGS, actHtml } from '../fixtures/eurlex-act-headings.js';
 import {
   AG_OPINION_COJ,
+  AG_OPINION_COJ_NUMBERED,
+  AG_OPINION_FORMEX_LEVEL1,
   AG_OPINION_LEGACY,
   GC_JUDGMENT_CONVEX,
   GC_JUDGMENT_WORD,
+  GC_JUDGMENT_WORD_NUMBERED,
   JUDGMENT_COJ,
   JUDGMENT_COJ_NL,
   JUDGMENT_CONVEX_DE,
   JUDGMENT_CONVEX_EN,
   JUDGMENT_CONVEX_FR,
   JUDGMENT_FORMEX,
+  JUDGMENT_FORMEX_LEVEL1,
   LEGACY_JUDGMENT,
   LEGACY_ORDER,
   ORDER_WORD,
@@ -867,4 +871,244 @@ describe('case-law paragraph selection (#280)', () => {
     },
     CPU_TIMED_TEST_TIMEOUT_MS,
   );
+});
+
+describe('numbered Word-export and coj-normal headings, and Formex level-1 outlines (#285)', () => {
+  it('characterization: ignores coj-normal party names and inside-table bold Roman spans', () => {
+    const html = `<html><body>
+      <p class="coj-normal"><span class="coj-bold">VB</span></p>
+      <p class="coj-normal"><span class="coj-bold">X.</span></p>
+      <p class="coj-normal"><span class="coj-bold">Natsionalna agentsia za prihodite,</span></p>
+      <table><tr><td><p class="coj-normal"><span class="coj-bold">I.</span>\u00a0<span class="coj-bold">Quoted inside a table</span></p></td></tr></table>
+      <p class="coj-subtitle"><span class="coj-bold">I.</span>\u00a0<span class="coj-bold">Caption not heading</span></p>
+      <p class="coj-normal"><span class="coj-bold">i.</span>\u00a0<span class="coj-bold">Lowercase roman</span></p>
+      <p class="coj-normal"><span class="coj-bold">A.</span>\u00a0<span class="coj-bold">Lettered non-roman</span></p>
+      <p class="coj-normal"><span class="coj-bold"><span class="coj-italic">C.</span></span>\u00a0<span class="coj-bold"><span class="coj-italic">Italic subheading C</span></span></p>
+    </body></html>`;
+    expect(parseDocumentStructure('62021CJ0340', html, 'html', 'EN')).toEqual([]);
+    const md = htmlToMarkdown(html);
+    expect(parseDocumentStructure('62021CJ0340', md, 'markdown', 'EN', html)).toEqual([]);
+  });
+
+  it('outlines C21Titrenumerote1 headings in HTML and Markdown, excludes C22–C25, and stops paragraph 32 before II. (#285)', () => {
+    const expectedLabels = [
+      'I. Background to the dispute and events subsequent to the lodging of the action',
+      'II. Forms of order sought',
+      'III. Law',
+      'IV. Costs',
+    ];
+    const md = htmlToMarkdown(GC_JUDGMENT_WORD_NUMBERED);
+    for (const [format, body, src] of [
+      ['html', GC_JUDGMENT_WORD_NUMBERED, undefined],
+      ['markdown', md, GC_JUDGMENT_WORD_NUMBERED],
+    ] as const) {
+      const s = readDocumentStructure('62023TJ0297', body, format, 'EN', src);
+      expect(entries(s.headings)).toEqual(outline(expectedLabels, true));
+
+      const heading2 = extractSections(body, s.headings, { headings: '2' }, 'EN', s.boundaries);
+      expect(heading2.matched).toEqual(['II. Forms of order sought']);
+      expect(heading2.text).toContain('Forms of order sought');
+      expect(heading2.text).toContain('annul the contested acts');
+      expect(heading2.text).not.toContain('III.');
+
+      const p32 = extractSections(
+        body,
+        s.headings,
+        { paragraphs: '32' },
+        'EN',
+        s.boundaries,
+        s.rankedBoundaries,
+        s.paragraphs,
+      );
+      expect(p32.matched).toEqual(['Paragraph 32']);
+      expect(p32.text).toContain('Council replied');
+      expect(p32.text).not.toContain('Forms of order sought');
+    }
+  });
+
+  it('outlines outside-table bold Roman coj-normal headings in HTML and Markdown, excludes captions/subheadings, and bounds paragraphs (#285)', () => {
+    const expectedLabels = [
+      'I. Legal framework',
+      'II. Facts, main proceedings and questions referred for a preliminary ruling',
+      'III. Legal analysis',
+      'IV. Conclusion',
+    ];
+    const md = htmlToMarkdown(AG_OPINION_COJ_NUMBERED);
+    for (const [format, body, src] of [
+      ['html', AG_OPINION_COJ_NUMBERED, undefined],
+      ['markdown', md, AG_OPINION_COJ_NUMBERED],
+    ] as const) {
+      const s = readDocumentStructure('62021CC0340', body, format, 'EN', src);
+      expect(entries(s.headings)).toEqual(outline(expectedLabels, false));
+
+      const heading2 = extractSections(body, s.headings, { headings: '2' }, 'EN', s.boundaries);
+      expect(heading2.matched).toEqual([expectedLabels[1]]);
+      expect(heading2.text).toContain('unauthorised access');
+      expect(heading2.text).not.toContain('Legal analysis');
+
+      const p5 = extractSections(
+        body,
+        s.headings,
+        { paragraphs: '5' },
+        'EN',
+        s.boundaries,
+        s.rankedBoundaries,
+        s.paragraphs,
+      );
+      expect(p5.matched).toEqual(['Paragraph 5']);
+      expect(p5.text).toContain('right to compensation');
+      expect(p5.text).not.toContain('Facts, main proceedings');
+
+      const p84 = extractSections(
+        body,
+        s.headings,
+        { paragraphs: '84' },
+        'EN',
+        s.boundaries,
+        s.rankedBoundaries,
+        s.paragraphs,
+      );
+      expect(p84.matched).toEqual(['Paragraph 84']);
+      expect(p84.text).toContain('I propose that the Court answer');
+      expect(p84.text).not.toContain('Original language: Italian');
+    }
+
+    // Entity-encoded NBSP (&nbsp; and &#160;) between bold spans is also recognized.
+    const entityHtml = `<html><body>
+      <p class="coj-normal"><span class="coj-bold">I.</span>&nbsp;<span class="coj-bold">First</span></p>
+      <p class="coj-normal"><span class="coj-bold">II.</span>&#160;<span class="coj-bold">Second</span></p>
+    </body></html>`;
+    expect(entries(parseDocumentStructure('62021CC0340', entityHtml, 'html', 'EN'))).toEqual(
+      outline(['I. First', 'II. Second'], false),
+    );
+  });
+
+  it('outlines Formex 05.58/06.02 level-1 sections for judgments and AG opinions while preserving Formex 05.55', () => {
+    const judgment = readDocumentStructure('62021CJ0340', JUDGMENT_FORMEX_LEVEL1, 'xml', 'EN');
+    expect(entries(judgment.headings)).toEqual(
+      outline(
+        [
+          'Legal context',
+          'The dispute in the main proceedings and the questions referred for a preliminary ruling',
+          'Consideration of the questions referred',
+          'Costs',
+        ],
+        true,
+      ),
+    );
+    expect(judgment.paragraphs?.map((p) => p.number)).toEqual(['1', '2', '14', '22', '87']);
+    const jHeading3 = extractSections(
+      JUDGMENT_FORMEX_LEVEL1,
+      judgment.headings,
+      { headings: '3' },
+      'EN',
+      judgment.boundaries,
+    );
+    expect(jHeading3.text).toContain('The first question');
+    expect(jHeading3.text).not.toContain('Costs');
+
+    const opinion = readDocumentStructure('62021CC0340', AG_OPINION_FORMEX_LEVEL1, 'xml', 'EN');
+    expect(entries(opinion.headings)).toEqual(
+      outline(
+        [
+          'I. Legal framework',
+          'II. Facts, main proceedings and questions referred for a preliminary ruling',
+          'III. Legal analysis',
+          'IV. Conclusion',
+        ],
+        false,
+      ),
+    );
+    expect(opinion.paragraphs?.map((p) => p.number)).toEqual(['1', '6', '14', '84']);
+
+    // Formex 05.55 (62012CJ0131): single enclosing LEVEL="1" keeps LEVEL="2" unchanged.
+    expect(entries(parseDocumentStructure('62012CJ0131', JUDGMENT_FORMEX, 'xml', 'EN'))).toEqual(
+      outline(GOOGLE_SPAIN_EN, true),
+    );
+  });
+
+  describe('linear-time bounds on coj-normal Roman and Formex level-1/2 scanners (#285)', () => {
+    const fill = (unit: string, n: number) => unit.repeat(Math.ceil(n / unit.length)).slice(0, n);
+
+    async function assertLinearSpan(label: string, runFor: (n: number) => () => unknown) {
+      let bestFullRatio = Number.POSITIVE_INFINITY;
+      let worstLargeMs = 0;
+      const baseRun = runFor(5_000);
+      const largeRun = runFor(320_000);
+      for (let pair = 0; pair < 3; pair++) {
+        const base = Math.max(0.01, await bestCpuMs(baseRun, 3));
+        const large = await bestCpuMs(largeRun, 3);
+        bestFullRatio = Math.min(bestFullRatio, large / base);
+        worstLargeMs = Math.max(worstLargeMs, large);
+      }
+      const info = `${label}: ratio=${bestFullRatio.toFixed(1)}x, max320k=${worstLargeMs.toFixed(2)}ms`;
+      expect(bestFullRatio, info).toBeLessThan(256);
+      expect(worstLargeMs, info).toBeLessThan(1_000);
+    }
+
+    it.each<[string, (n: number) => () => unknown]>([
+      [
+        'repeated unclosed coj-normal + coj-bold openers',
+        (n) => {
+          const html = fill('<p class="coj-normal"><span class="coj-bold"', n);
+          return () => readDocumentStructure('62021CC0340', html, 'html', 'EN');
+        },
+      ],
+      [
+        'nested coj-bold span openers inside coj-normal',
+        (n) => {
+          const html = `<p class="coj-normal">${fill('<span class="coj-bold">', n)}</p>`;
+          return () => readDocumentStructure('62021CC0340', html, 'html', 'EN');
+        },
+      ],
+      [
+        'overlapping class="coj-bold" attributes inside one span',
+        (n) => {
+          const html = `<p class="coj-normal"><span ${fill('class="coj-bold" ', n)}>X</span></p>`;
+          return () => readDocumentStructure('62021CC0340', html, 'html', 'EN');
+        },
+      ],
+      [
+        'unclosed opener + long run of Roman numerals and NBSP',
+        (n) => {
+          const html = `<p class="coj-normal"><span class="coj-bold">${'I'.repeat(n / 2)}.</span>${'&nbsp; '.repeat(n / 14)}<span class="coj-bold"`;
+          return () => readDocumentStructure('62021CC0340', html, 'html', 'EN');
+        },
+      ],
+      [
+        'one long line ending in newline + y (html)',
+        (n) => {
+          const html = `<p class="coj-normal"><span class="coj-bold">I.</span>\u00a0<span class="coj-bold">${'a'.repeat(n)}\ny</span></p>`;
+          return () => readDocumentStructure('62021CC0340', html, 'html', 'EN');
+        },
+      ],
+      [
+        'repeated CRLF blank lines between coj-normal spans (html)',
+        (n) => {
+          const html = `<p class="coj-normal"><span class="coj-bold">I.</span>${fill('  \r\n', n)}<span class="coj-bold">End</span></p>`;
+          return () => readDocumentStructure('62021CC0340', html, 'html', 'EN');
+        },
+      ],
+      [
+        'Formex unclosed GR.SEQ with repeated LEVEL="1" attrs',
+        (n) => {
+          const xml = `<JUDGMENT><GR.SEQ ${fill('LEVEL="1" ', n)}</JUDGMENT>`;
+          return () => readDocumentStructure('62021CJ0340', xml, 'xml', 'EN');
+        },
+      ],
+      [
+        'Formex repeated GR.SEQ LEVEL="1" with unclosed TI',
+        (n) => {
+          const xml = `<JUDGMENT>${fill('<GR.SEQ LEVEL="1"><TITLE><TI>', n)}</JUDGMENT>`;
+          return () => readDocumentStructure('62021CJ0340', xml, 'xml', 'EN');
+        },
+      ],
+    ])(
+      'stays linear on %s',
+      async (label, runFor) => {
+        await assertLinearSpan(label, runFor);
+      },
+      CPU_TIMED_TEST_TIMEOUT_MS,
+    );
+  });
 });
