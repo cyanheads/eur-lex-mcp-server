@@ -55,6 +55,8 @@ vi.mock('@/services/eurlex-content/eurlex-content-service.js', async (importOrig
     fetchContent: async () => {
       throw new Error('The content service is outside this gate.');
     },
+    fetchIdentifiersNotice: async () => ({ kind: 'not_found' as const }),
+    fetchIdentifiersNoticeByWorkUri: async () => ({ kind: 'not_found' as const }),
   }),
 }));
 
@@ -572,6 +574,34 @@ describe('#196 the held-CELEX query of a CELEX miss', () => {
       expect(sparqlLexicalIssues(held[0] ?? '')).toEqual([]);
     },
   );
+});
+
+describe('#296 Step 2 verifyNoticeWork lexical safety', () => {
+  it('emits well-formed SPARQL for a valid CELLAR work URI and refuses unsafe work URIs without querying', async () => {
+    const { verifyNoticeWork } = await import('@/services/cellar-sparql/work-resolution.js');
+    const svc = getCellarSparqlService();
+    captured.length = 0;
+    await verifyNoticeWork(
+      svc,
+      `http://publications.europa.eu/resource/cellar/${MARKER}-0000`,
+      '32026R2870',
+      createMockContext(),
+    );
+    expect(captured).toHaveLength(1);
+    expect(sparqlLexicalIssues(captured[0] ?? '')).toEqual([]);
+
+    captured.length = 0;
+    for (const ch of IRI_EXCLUDED) {
+      const res = await verifyNoticeWork(
+        svc,
+        `http://publications.europa.eu/resource/cellar/${MARKER}${ch}${MARKER}`,
+        '32026R2870',
+        createMockContext(),
+      );
+      expect(res).toEqual({ kind: 'miss' });
+    }
+    expect(captured).toEqual([]);
+  });
 });
 
 describe('gate harness', () => {

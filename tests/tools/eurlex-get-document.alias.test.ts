@@ -27,12 +27,14 @@ import {
   ALIASES,
   aliasResolutionRows,
   answerWorkUriLookup,
+  BATTERIES_PARTIAL_BELOW,
   GDPR_BELOW,
   INVENTED_ALIAS,
   INVENTED_COPY_ALIAS,
   sparqlResults,
 } from '../fixtures/cellar-aliases.js';
 import {
+  ACTS,
   fakeConsolidationCellar,
   isConsolidationLookup,
 } from '../fixtures/cellar-consolidations.js';
@@ -90,6 +92,13 @@ describe('eurlex_get_document on a work_uri CELLAR records as an alias (#233)', 
     vi.stubGlobal(
       'fetch',
       vi.fn(async (url: string, init: RequestInit) => {
+        if (
+          url.startsWith('http://content.test/resource/') &&
+          (init.headers as Record<string, string> | undefined)?.Accept ===
+            'application/xml;notice=identifiers'
+        ) {
+          return new Response('Resource not found.', { status: 404 });
+        }
         if (url !== SPARQL_ENDPOINT) throw new Error(`unmocked fetch: ${url}`);
         const query = String(init.body);
         sparql.push(query);
@@ -98,6 +107,9 @@ describe('eurlex_get_document on a work_uri CELLAR records as an alias (#233)', 
         if (consolidated && isConsolidationLookup(query))
           return sparqlResults(await fakeConsolidationCellar(query));
         if (isResolutionQuery(query)) return sparqlResults(aliasResolutionRows(query));
+        if (query.includes('cdm:work_has_resource-type')) {
+          return sparqlResults([{ ownCelex: { type: 'literal', value: 'full-replica' } }]);
+        }
         return sparqlResults([]);
       }),
     );
@@ -151,13 +163,14 @@ describe('eurlex_get_document on a work_uri CELLAR records as an alias (#233)', 
     expect(result.structuredContent).toMatchObject({
       requested_celex: '32016R0679',
       celex_number: '02016R0679-20160504',
-      work_uri: ALIAS_WORKS.gdprConsolidated.uri,
+      work_uri: ACTS['02016R0679-20160504']?.uri,
       notice: expect.stringContaining(served),
     });
     const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
     expect(text).toContain(`${kind} of the CELLAR work ${GDPR}`);
     expect(text).toContain(served);
     expect(sparql.filter(isConsolidationLookup)).toHaveLength(1);
+    expect(sparql.filter(isResolutionQuery)).toHaveLength(0);
   });
 
   describe('characterization: the forms CELLAR serves without an alias lookup', () => {
@@ -438,6 +451,32 @@ describe('eurlex_get_document on a work_uri CELLAR records as an alias (#233)', 
       expect(error.data.recovery?.hint).toBe(NOT_FOUND_RECOVERY);
       expect(text).toContain(`Recovery: ${NOT_FOUND_RECOVERY}`);
       expect(queryRoles(sparql)).toEqual(roles('resolution', 'work_owner'));
+    });
+
+    it('serves partial consolidated replicas by bare work_uri, ELI alias, and below-work expression URI without re-resolving CELEX (#295)', async () => {
+      consolidated = true;
+      const bare = await served(ALIAS_WORKS.batteriesPartial.uri);
+      expect(bare.output.celex_number).toBe('02023R1542-20261111');
+      expect(bare.output.work_uri).toBe(ALIAS_WORKS.batteriesPartial.uri);
+      expect(sparql.filter(isResolutionQuery)).toEqual([]);
+
+      sparql = [];
+      const alias = await served(ALIASES.batteriesPartialEli.uri);
+      expect(alias.output.celex_number).toBe('02023R1542-20261111');
+      expect(alias.output.work_uri).toBe(ALIAS_WORKS.batteriesPartial.uri);
+      expect(alias.notice).toContain(
+        `an alias of the CELLAR work ${ALIAS_WORKS.batteriesPartial.uri}`,
+      );
+      expect(sparql.filter(isResolutionQuery)).toEqual([]);
+
+      sparql = [];
+      const expr = await served(BATTERIES_PARTIAL_BELOW.expression);
+      expect(expr.output.celex_number).toBe('02023R1542-20261111');
+      expect(expr.output.work_uri).toBe(ALIAS_WORKS.batteriesPartial.uri);
+      expect(expr.notice).toContain(
+        `an expression of the CELLAR work ${ALIAS_WORKS.batteriesPartial.uri}`,
+      );
+      expect(sparql.filter(isResolutionQuery)).toEqual([]);
     });
   });
 });

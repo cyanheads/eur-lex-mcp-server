@@ -53,6 +53,8 @@ export interface FixtureAct {
   effectTypes?: Record<string, (string | [code: string, comment: string])[]>;
   /** `cdm:resource_legal_eli` values. */
   eli?: string[];
+  /** `owl:sameAs` aliases under `http://publications.europa.eu/resource/eli/`. */
+  eliAliases?: string[];
   /**
    * `cdm:resource_legal_date_end-of-validity` values; a few acts carry a real date
    * alongside the open-ended placeholder.
@@ -68,6 +70,14 @@ export interface FixtureAct {
   legalBases: string[];
   /** Official Journal publication facts (#169). */
   oj?: FixtureOj;
+  /**
+   * True for a partial consolidated SPARQL replica (#295): drops
+   * `cdm:resource_legal_id_celex`, `cdm:work_date_document`,
+   * `cdm:work_has_resource-type`, and `cdm:resource_legal_eli`, keeping
+   * `cdm:act_consolidated_date`, `cdm:act_consolidated_based_on_resource_legal`,
+   * `cdm:expression_title`, and `owl:sameAs` aliases.
+   */
+  partial?: true;
   /**
    * CELEX of each work whose `cdm:resource_legal_repeals_resource_legal` names this
    * one; `null` for a repealing work that carries no CELEX.
@@ -200,6 +210,16 @@ export const WORK = {
   spanishGoodwill: `${CELLAR}dc25261b-3bb8-4bf8-8ec1-b40ba61ed6a3`,
   mixedVoidedReg: `${CELLAR}fixture-32013R0501`,
   mixedMultiSetAsideDec: `${CELLAR}fixture-32014D0200`,
+  /** #295: live-captured acts with partial consolidated SPARQL replicas. */
+  batteries: `${CELLAR}d0065c31-2ce3-11ee-95a2-01aa75ed71a1`,
+  batteriesPartialCons: `${CELLAR}25ae2154-fe55-11f1-b38b-01aa75ed71a1`,
+  batteriesOlderCons: `${CELLAR}d86c4599-ac88-11f1-b9e5-01aa75ed71a1`,
+  batteriesCelexlessCons: `${CELLAR}fixture-batteries-celexless`,
+  ecbSupervisory: `${CELLAR}ba8c0621-0f01-11e4-a7d0-01aa75ed71a1`,
+  ecbSupervisoryPartialCons: `${CELLAR}700327e1-8af4-437d-bea8-2c575008e4e0`,
+  plantHealth: `${CELLAR}fixture-32019R2072`,
+  plantHealthPendingPartial: `${CELLAR}fixture-02019R2072-20301202`,
+  unlinkedPartialCons: `${CELLAR}fixture-02097R9997-20260101`,
 } as const;
 
 /** The Official Journal reference facts of an act (#169), as CELLAR held them on 2026-10-24. */
@@ -821,6 +841,50 @@ export const ACTS: Record<string, FixtureAct> = {
       { edge: 'void', celex: '62020CJ0649' },
     ],
   ),
+  /** #295: Batteries Regulation (32023R1542) with partial newest consolidation (captured 2026-12-27). */
+  '32023R1542': withCitation(base(WORK.batteries, '2023-07-12', '1', ['EP', 'CONSIL'], 4, 1), {
+    eli: ['http://data.europa.eu/eli/reg/2023/1542/oj'],
+    entryIntoForce: ['2023-08-17'],
+    effectTypes: { '2023-08-17': ['EV'] },
+    oj: {
+      issues: [{ collection: 'OJ-L', date: '2023-07-28', number: '191', class: 'R' }],
+      englishPages: [['0001', '0117']],
+    },
+  }),
+  '02023R1542-20261111': {
+    ...consolidation(WORK.batteriesPartialCons, WORK.batteries, '2026-11-11'),
+    title:
+      'Regulation (EU) 2023/1542 of the European Parliament and of the Council of 12\u00A0July 2023 concerning batteries and waste batteries',
+    eliAliases: ['http://publications.europa.eu/resource/eli/reg/2023/1542/2026-11-11'],
+    partial: true,
+  },
+  '02023R1542-20260813': {
+    ...consolidation(WORK.batteriesOlderCons, WORK.batteries, '2026-08-13'),
+    eli: ['http://data.europa.eu/eli/reg/2023/1542/2026-08-13'],
+    eliAliases: ['http://publications.europa.eu/resource/eli/reg/2023/1542/2026-08-13'],
+  },
+  /** #295: ECB Decision 32014D0029(01) with partial percent-encoded consolidation 02014D0029(01)-20170822. */
+  '32014D0029(01)': base(WORK.ecbSupervisory, '2014-07-02', '0', ['ECB'], 2, 1, 'DEC'),
+  '02014D0029(01)-20170822': {
+    ...consolidation(WORK.ecbSupervisoryPartialCons, WORK.ecbSupervisory, '2017-08-22'),
+    title: 'Decision of the European Central Bank of 2 July 2014 (ECB/2014/29)',
+    eliAliases: ['http://publications.europa.eu/resource/eli/dec/2014/477/2017-08-22'],
+    partial: true,
+  },
+  /** #295: Plant Health Regulation with only a partial future-dated consolidation (pending). */
+  '32019R2072': base(WORK.plantHealth, '2019-11-28', '1', ['COM'], 2, 1),
+  '02019R2072-20301202': {
+    ...consolidation(WORK.plantHealthPendingPartial, WORK.plantHealth, '2030-12-02'),
+    eliAliases: ['http://publications.europa.eu/resource/eli/reg_impl/2019/2072/2030-12-02'],
+    partial: true,
+  },
+  /** #295: Unlinked partial consolidated text (no based-on link, partial replica). */
+  '02097R9997-20260101': {
+    ...consolidation(WORK.unlinkedPartialCons, undefined, '2026-01-01'),
+    title: 'Unlinked partial consolidated text',
+    eliAliases: ['http://publications.europa.eu/resource/eli/reg/2097/9997/2026-01-01'],
+    partial: true,
+  },
 };
 
 /** A procedure dossier: one carrying `procedure_code_interinstitutional_reference_procedure` (#180). */
@@ -902,6 +966,11 @@ const DOSSIERS: FixtureDossier[] = [
 /** A base work with no CELEX: reachable only by IRI. */
 const CELEXLESS_BASE = base(WORK.celexlessBase, '2019-01-01', '1', ['COM'], 2, 1);
 
+/** A CELEX-less consolidation of 32023R1542: carries no CELEX property and no `resource/celex/` alias. */
+const CELEXLESS_CONSOLIDATIONS: { basedOn: string; date: string; uri: string }[] = [
+  { basedOn: WORK.batteries, date: '2026-12-01', uri: WORK.batteriesCelexlessCons },
+];
+
 const byUri = new Map<string, { celex?: string; act: FixtureAct }>([
   ...Object.entries(ACTS).map(([celex, act]) => [act.uri, { celex, act }] as const),
   [CELEXLESS_BASE.uri, { act: CELEXLESS_BASE }],
@@ -909,6 +978,13 @@ const byUri = new Map<string, { celex?: string; act: FixtureAct }>([
 
 const uri = (value: string) => ({ type: 'uri', value });
 const literal = (value: string) => ({ type: 'literal', value });
+
+/** RFC 3986 / ENCODE_FOR_URI segment encoding as CELLAR `resource/celex/` aliases use. */
+const encodeAlias = (celex: string) =>
+  encodeURIComponent(celex).replace(
+    /[!'()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
 
 /** The fixture work a work-keyed query reads, by the first work IRI it names. */
 function addressedAct(sparql: string): FixtureAct | undefined {
@@ -926,19 +1002,35 @@ function keyedCelex(sparql: string, variable: string): string | undefined {
   return m?.[1];
 }
 
+/** True when `sparql` resolves a consolidated `?variable` via its `resource/celex/` `owl:sameAs` alias gated on `cdm:act_consolidated_date`. */
+function matchesConsolidatedAlias(sparql: string, celex: string): boolean {
+  const aliasUri = `http://publications.europa.eu/resource/celex/${encodeAlias(celex)}`;
+  return (
+    sparql.includes(`owl#sameAs> <${aliasUri}>`) && sparql.includes('cdm:act_consolidated_date')
+  );
+}
+
 /** The consolidations of `baseWork`, in descending CELEX order. */
-function consolidationsOf(baseWork: string): { celex: string; date: string }[] {
+function consolidationsOf(baseWork: string): {
+  celex: string;
+  date: string;
+  partial: boolean;
+  workUri: string;
+}[] {
   return Object.entries(ACTS)
     .filter(([, a]) => a.basedOn === baseWork)
-    .map(([celex, a]) => ({ celex, date: a.consolidatedDate as string }))
+    .map(([celex, a]) => ({
+      celex,
+      date: a.consolidatedDate as string,
+      partial: Boolean(a.partial),
+      workUri: a.uri,
+    }))
     .sort((a, b) => b.celex.localeCompare(a.celex));
 }
 
 /** A lookup query's `FILTER(STR(?variable) op "date")` bound, when it carries one. */
 function dateBound(sparql: string, variable: string, op: '<=' | '>'): string | undefined {
-  return new RegExp(`FILTER\\(STR\\(\\?${variable}\\) ${op} "(\\d{4}-\\d{2}-\\d{2})"\\)`).exec(
-    sparql,
-  )?.[1];
+  return new RegExp(`STR\\(\\?${variable}\\) ${op} "(\\d{4}-\\d{2}-\\d{2})"`).exec(sparql)?.[1];
 }
 
 /**
@@ -946,16 +1038,44 @@ function dateBound(sparql: string, variable: string, op: '<=' | '>'): string | u
  * the current-version arm (`?currentCelex`/`?currentDate`) and, when the query
  * carries it, the future-dated arm (`?pendingCelex`/`?pendingDate`). Each date
  * filter, each arm's OPTIONAL, the `ORDER BY` keys, and `LIMIT 1` apply only when
- * the query carries them. Without an order the rows come back in descending CELEX
- * order, the order that picks the wrong version for an act whose consolidations are
- * numbered differently; an unbound value sorts last under `DESC`, as in CELLAR.
+ * the query carries them. Partial replicas appear only when the query reads their
+ * `resource/celex/` `owl:sameAs` alias (returning the encoded suffix as Virtuoso's
+ * `STRAFTER` does); CELEX-less consolidations appear only if the query fails to
+ * filter out empty/unbound CELEXes.
  */
 function versionRows(sparql: string, baseWork: string): Row[] {
+  const readsCurrentAlias =
+    sparql.includes('?current <http://www.w3.org/2002/07/owl#sameAs>') &&
+    sparql.includes('http://publications.europa.eu/resource/celex/');
+  const readsPendingAlias =
+    sparql.includes('?pending <http://www.w3.org/2002/07/owl#sameAs>') &&
+    sparql.includes('http://publications.europa.eu/resource/celex/');
+  const projectsCurrentWork = /\bSELECT\b.*\?current\b.*\bWHERE\b/s.test(sparql);
+  const projectsPendingWork = /\bSELECT\b.*\?pending\b.*\bWHERE\b/s.test(sparql);
+  const filtersCelexless = (v: string) =>
+    sparql.includes(`BOUND(?${v})`) || sparql.includes(`cdm:resource_legal_id_celex ?${v}`);
+
   const all = consolidationsOf(baseWork);
+  const celexless = CELEXLESS_CONSOLIDATIONS.filter((c) => c.basedOn === baseWork);
   const today = dateBound(sparql, 'currentDate', '<=');
-  let rows: Row[] = all
-    .filter((r) => !today || r.date <= today)
-    .map((r) => ({ currentCelex: literal(r.celex), currentDate: literal(r.date) }));
+  let rows: Row[] = [
+    ...all
+      .filter((r) => (!r.partial || readsCurrentAlias) && (!today || r.date <= today))
+      .map((r) => ({
+        ...(projectsCurrentWork ? { current: uri(r.workUri) } : {}),
+        currentCelex: literal(r.partial ? encodeAlias(r.celex) : r.celex),
+        currentDate: literal(r.date),
+      })),
+    ...(!filtersCelexless('currentCelex')
+      ? celexless
+          .filter((c) => !today || c.date <= today)
+          .map((c) => ({
+            ...(projectsCurrentWork ? { current: uri(c.uri) } : {}),
+            currentCelex: literal(''),
+            currentDate: literal(c.date),
+          }))
+      : []),
+  ];
   if (rows.length === 0) {
     if (!/OPTIONAL \{\s*\?current /.test(sparql)) return [];
     rows = [{}];
@@ -963,8 +1083,12 @@ function versionRows(sparql: string, baseWork: string): Row[] {
   if (sparql.includes('?pending cdm:act_consolidated_based_on_resource_legal ?baseWork')) {
     const after = dateBound(sparql, 'pendingDate', '>');
     const pending = all
-      .filter((r) => !after || r.date > after)
-      .map((r) => ({ pendingCelex: literal(r.celex), pendingDate: literal(r.date) }));
+      .filter((r) => (!r.partial || readsPendingAlias) && (!after || r.date > after))
+      .map((r) => ({
+        ...(projectsPendingWork ? { pending: uri(r.workUri) } : {}),
+        pendingCelex: literal(r.partial ? encodeAlias(r.celex) : r.celex),
+        pendingDate: literal(r.date),
+      }));
     if (pending.length > 0) rows = rows.flatMap((row) => pending.map((p) => ({ ...row, ...p })));
   }
   const desc = (key: string) => (a: Row, b: Row) =>
@@ -1064,15 +1188,15 @@ export async function fakeConsolidationCellar(sparql: string): Promise<Row[]> {
   if (isResolutionQuery(sparql)) {
     return requestedCelex(sparql).flatMap((celex) => {
       const act = ACTS[celex];
-      return act
-        ? [
-            {
-              celexNumber: literal(celex),
-              work: uri(act.uri),
-              canonicalAlias: uri(`http://publications.europa.eu/resource/celex/${celex}`),
-            },
-          ]
-        : [];
+      if (!act) return [];
+      if (act.partial && !matchesConsolidatedAlias(sparql, celex)) return [];
+      return [
+        {
+          celexNumber: literal(celex),
+          work: uri(act.uri),
+          canonicalAlias: uri(`http://publications.europa.eu/resource/celex/${encodeAlias(celex)}`),
+        },
+      ];
     });
   }
 
@@ -1080,17 +1204,35 @@ export async function fakeConsolidationCellar(sparql: string): Promise<Row[]> {
     const requested = keyedCelex(sparql, 'requested');
     if (requested) {
       const act = ACTS[requested];
-      if (!act?.basedOn) return [];
-      const baseEntry = byUri.get(act.basedOn);
-      // Each column is bound only when the query carries the pattern that binds it.
+      if (!act) return [];
+      if (act.partial && !matchesConsolidatedAlias(sparql, requested)) return [];
+      const optionalBase =
+        /OPTIONAL \{\s*\?requested cdm:act_consolidated_based_on_resource_legal/.test(sparql);
+      if (!act.basedOn && !optionalBase) return [];
+      const projectsRequested = /\bSELECT\b.*\?requested\b.*\bWHERE\b/s.test(sparql);
       const readsRequestedDate = sparql.includes(
         '?requested cdm:act_consolidated_date ?requestedDate .',
       );
+      if (!act.basedOn) {
+        return [
+          {
+            ...(projectsRequested ? { requested: uri(act.uri) } : {}),
+            ...(readsRequestedDate && act.consolidatedDate
+              ? { requestedDate: literal(act.consolidatedDate) }
+              : {}),
+          },
+        ];
+      }
+      const baseEntry = byUri.get(act.basedOn);
+      // Each column is bound only when the query carries the pattern that binds it.
       const readsBaseCelex = sparql.includes('?baseWork cdm:resource_legal_id_celex ?baseCelex .');
       const [versions = {}] = versionRows(sparql, act.basedOn);
       return [
         {
-          ...(readsRequestedDate ? { requestedDate: literal(act.consolidatedDate as string) } : {}),
+          ...(projectsRequested ? { requested: uri(act.uri) } : {}),
+          ...(readsRequestedDate && act.consolidatedDate
+            ? { requestedDate: literal(act.consolidatedDate) }
+            : {}),
           baseWork: uri(act.basedOn),
           ...(readsBaseCelex && baseEntry?.celex ? { baseCelex: literal(baseEntry.celex) } : {}),
           ...versions,
@@ -1135,15 +1277,30 @@ export async function fakeConsolidationCellar(sparql: string): Promise<Row[]> {
 /**
  * The core metadata row. The single-valued fields come from the work each is read
  * from: a query that reads `in_force` from a second work IRI gets that work's value.
+ * On a partial consolidated replica (#295), `type` and `date` stay absent while
+ * `consDate` binds only when the query reads `cdm:act_consolidated_date`.
  */
 function coreRow(sparql: string): Row {
   const servedWork = /<([^>]+)> cdm:work_has_resource-type \?type/.exec(sparql)?.[1] ?? '';
-  const served = byUri.get(servedWork)?.act as FixtureAct;
+  const servedEntry = byUri.get(servedWork);
+  const served = servedEntry?.act as FixtureAct;
   const inForceWork = /<([^>]+)> cdm:resource_legal_in-force \?inForce/.exec(sparql)?.[1];
   const status = inForceWork ? byUri.get(inForceWork)?.act : served;
+  const readsConsDate =
+    sparql.includes(`<${servedWork}> cdm:act_consolidated_date`) &&
+    sparql.includes('AS ?consDate)');
+  const readsOwnCelex = sparql.includes('AS ?ownCelex)');
   return {
-    type: uri(served.type),
-    date: literal(served.date),
+    ...(served.partial
+      ? { type: literal('') }
+      : {
+          type: uri(served.type),
+          date: literal(served.date),
+          ...(readsOwnCelex && servedEntry?.celex ? { ownCelex: literal(servedEntry.celex) } : {}),
+        }),
+    ...(readsConsDate && served.consolidatedDate
+      ? { consDate: literal(served.consolidatedDate) }
+      : {}),
     title: literal(served.title),
     ...(status?.inForce ? { inForce: literal(status.inForce) } : {}),
     ...reasonColumns(sparql),
@@ -1285,8 +1442,15 @@ function citationColumns(sparql: string): Row {
   const columns: Row = {};
   const projects = (name: string) => sparql.includes(`AS ?${name})`);
 
-  const eli = actReadBy(sparql, 'cdm:resource_legal_eli')?.eli?.toSorted()[0];
+  const eliAct = actReadBy(sparql, 'cdm:resource_legal_eli');
+  const eli = eliAct?.partial ? undefined : eliAct?.eli?.toSorted()[0];
   if (projects('eli') && eli) columns.eli = literal(eli);
+  const eliAliasWork =
+    /<([^>]+)> <http:\/\/www\.w3\.org\/2002\/07\/owl#sameAs> \?eliAliasValue/.exec(sparql)?.[1];
+  const eliAlias = eliAliasWork
+    ? byUri.get(eliAliasWork)?.act.eliAliases?.toSorted()[0]
+    : undefined;
+  if (projects('eliAlias') && eliAlias) columns.eliAlias = literal(eliAlias);
 
   const effects = actReadBy(sparql, 'cdm:resource_legal_date_entry-into-force');
   if (projects('datesOfEffect') && effects) {

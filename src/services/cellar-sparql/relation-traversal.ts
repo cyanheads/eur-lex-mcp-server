@@ -14,7 +14,14 @@ import { type CaseLawFacts, fetchCaseLawFacts } from './case-law-facts.js';
 import { ENG_LANGUAGE_URI, parseCaseLawTitle } from './cdm-labels.js';
 import { CellarSparqlService } from './cellar-sparql-service.js';
 import { CITES_PREDICATE, citedArticleFilter, readCitations } from './citation-annotations.js';
-import { celexLiteral, escapeSparqlLiteral, isSafeSparqlIri } from './eli-resolution.js';
+import {
+  CELEX_ALIAS_NAMESPACE,
+  celexAliasUri,
+  celexLiteral,
+  decodeCelexAlias,
+  escapeSparqlLiteral,
+  isSafeSparqlIri,
+} from './eli-resolution.js';
 import type { CelexSector } from './keyword-match.js';
 import { queryRequestChunks } from './request-chunks.js';
 import {
@@ -499,16 +506,38 @@ function relationArm(
   const sourceTerm = versions ? VERSION_WORK : `<${workUri}>`;
   const [source, target] = edgeEnds(sourceTerm, '?relatedWork', direction);
   const edge = `${versions ? `${versionValues(versions)}\n    ` : ''}${source} ${predicate} ${target} .`;
-  // A pushed constraint requires the related CELEX; other relation types keep it
-  // OPTIONAL so CELEX-less related works still return.
-  const celexTriple = celex
-    ? `?relatedWork cdm:resource_legal_id_celex ?relatedCelex .`
-    : `OPTIONAL { ?relatedWork cdm:resource_legal_id_celex ?relatedCelex . }`;
   const celexFilter = celex
     ? celexFilters('?relatedCelex', celex)
         .map((filter) => `\n    ${filter}`)
         .join('')
     : '';
+  // Partial consolidated replicas (#295) drop `cdm:resource_legal_id_celex` and
+  // `cdm:work_date_document` while keeping `owl:sameAs` under `resource/celex/` and
+  // `cdm:act_consolidated_date`. Use a two-arm UNION without `copyExclusion` (an
+  // OPTIONAL+OPTIONAL+COALESCE+copyExclusion shape times out on Virtuoso, and no
+  // consolidation alias names two works or a non-sector-0 work).
+  if (predicate === CONSOLIDATION_BASE_PREDICATE) {
+    return `${edge}
+    {
+      ?relatedWork cdm:resource_legal_id_celex ?ownCelex .
+      BIND(STR(?ownCelex) AS ?relatedCelex)
+    }
+    UNION
+    {
+      ?relatedWork <${OWL}sameAs> ?celexAlias .
+      FILTER(STRSTARTS(STR(?celexAlias), "${CELEX_ALIAS_NAMESPACE}"))
+      BIND(STRAFTER(STR(?celexAlias), "${CELEX_ALIAS_NAMESPACE}") AS ?relatedCelex)
+    }${celexFilter}
+    OPTIONAL { ?relatedWork cdm:work_date_document ?docDate . }
+    OPTIONAL { ?relatedWork cdm:act_consolidated_date ?consDate . }
+    BIND(COALESCE(STR(?docDate), STR(?consDate)) AS ?relatedDate)
+    BIND("${direction}" AS ?direction)`;
+  }
+  // A pushed constraint requires the related CELEX; other relation types keep it
+  // OPTIONAL so CELEX-less related works still return.
+  const celexTriple = celex
+    ? `?relatedWork cdm:resource_legal_id_celex ?relatedCelex .`
+    : `OPTIONAL { ?relatedWork cdm:resource_legal_id_celex ?relatedCelex . }`;
   const articleFilter = article
     ? `\n    ${articleFilterClause(sourceTerm, '?relatedWork', predicate, direction, article)}`
     : '';
@@ -873,37 +902,42 @@ export interface ConsolidationContext {
    */
   base?: ConsolidationBase;
   /** The act's newest consolidated version in effect today. Absent when it has none. */
-  current?: { asOf: string; celex: string };
+  current?: { asOf: string; celex: string; workUri?: string };
   /**
    * For a base-act CELEX with no consolidated version in effect, one dated after
    * today (the latest, when there are several), which does not apply yet. Absent
    * otherwise.
    */
-  pending?: { asOf: string; celex: string };
+  pending?: { asOf: string; celex: string; workUri?: string };
   /** Consolidation date of a consolidated-text CELEX, ISO 8601. */
   requestedAsOf?: string;
+  /** CELLAR work URI of the requested consolidated-text CELEX (#295). */
+  requestedWorkUri?: string;
 }
 
 /**
  * Locate a CELEX among its act's consolidated versions in one query. A base-act
  * CELEX reads its newest consolidation; a consolidated-text CELEX (sector `0`)
- * reads its own consolidation date, its base act's work and CELEX, and that base
- * act's newest consolidation.
+ * reads its own work URI and consolidation date, its optional base act's work and
+ * CELEX, and that base act's newest consolidation.
  *
  * An act's consolidations are the works whose {@link CONSOLIDATION_BASE_PREDICATE}
- * is its work. The newest is the latest `cdm:act_consolidated_date` on or before
- * today, which also supplies its `asOf`: a consolidation dated in the future does
- * not apply yet and is never the current one. The date orders the versions, not
- * the CELEX, because one act's consolidations can be numbered differently. Dates
- * compare as ISO strings, the form `STR()` renders an `xsd:date` in.
+ * is its work, carrying `cdm:act_consolidated_date` and either
+ * `cdm:resource_legal_id_celex` or an `owl:sameAs` alias under `resource/celex/`
+ * (covering partial SPARQL replicas, #295, while excluding CELEX-less works). The
+ * newest is the latest `cdm:act_consolidated_date` on or before today, which also
+ * supplies its `asOf`: a consolidation dated in the future does not apply yet and is
+ * never the current one. The date orders the versions, not the CELEX, because one
+ * act's consolidations can be numbered differently. Dates compare as ISO strings, the
+ * form `STR()` renders an `xsd:date` in.
  *
  * A base act whose consolidations are all dated in the future has no current
  * version; the same query reads one of those as `pending`, so a caller can say no
  * consolidated version is in effect yet. Both arms are OPTIONAL, and unbound values
  * sort last under `DESC`, so a current version always wins the one row returned.
  *
- * Self-contained: keys on the typed CELEX literal (#92), so a caller can run it
- * concurrently with CELEX resolution and the metadata fetch.
+ * Self-contained: returns the consolidated work URI(s) so callers need not emit a
+ * second CELEX resolution query (#295).
  */
 export async function findConsolidation(
   svc: Pick<CellarSparqlService, 'query'>,
@@ -911,57 +945,107 @@ export async function findConsolidation(
   ctx: Context,
 ): Promise<ConsolidationContext> {
   const today = new Date().toISOString().slice(0, 10);
-  const currentPattern = `?current ${CONSOLIDATION_BASE_PREDICATE} ?baseWork ;
-      cdm:act_consolidated_date ?currentDate ;
-      cdm:resource_legal_id_celex ?currentCelex .
-    FILTER(STR(?currentDate) <= "${today}")`;
+  const versionPattern = (
+    workVar: string,
+    dateVar: string,
+    celexVar: string,
+    ownVar: string,
+    aliasVar: string,
+    dateFilter: string,
+  ) => `${workVar} ${CONSOLIDATION_BASE_PREDICATE} ?baseWork ;
+      cdm:act_consolidated_date ${dateVar} .
+    ${dateFilter}
+    OPTIONAL { ${workVar} cdm:resource_legal_id_celex ${ownVar} . }
+    OPTIONAL {
+      ${workVar} <${OWL}sameAs> ${aliasVar} .
+      FILTER(STRSTARTS(STR(${aliasVar}), "${CELEX_ALIAS_NAMESPACE}"))
+    }
+    BIND(COALESCE(STR(${ownVar}), STRAFTER(STR(${aliasVar}), "${CELEX_ALIAS_NAMESPACE}")) AS ${celexVar})
+    FILTER(BOUND(${celexVar}) && ${celexVar} != "")`;
+
+  const currentPattern = versionPattern(
+    '?current',
+    '?currentDate',
+    '?currentCelex',
+    '?currentOwn',
+    '?currentAlias',
+    `FILTER(STR(?currentDate) <= "${today}")`,
+  );
+  const pendingPattern = versionPattern(
+    '?pending',
+    '?pendingDate',
+    '?pendingCelex',
+    '?pendingOwn',
+    '?pendingAlias',
+    `FILTER(STR(?pendingDate) > "${today}")`,
+  );
   const newestFirst = 'ORDER BY DESC(STR(?currentDate)) DESC(?currentCelex)';
+
+  const aliasUri = celexAliasUri(celex);
+  const safeAlias = isSafeSparqlIri(aliasUri) ? aliasUri : undefined;
+  const requestedMatch = safeAlias
+    ? `{
+    ?requested cdm:resource_legal_id_celex ${celexLiteral(celex)} .
+  }
+  UNION
+  {
+    ?requested <${OWL}sameAs> <${safeAlias}> ;
+      cdm:act_consolidated_date ?_reqDateCheck .
+  }`
+    : `?requested cdm:resource_legal_id_celex ${celexLiteral(celex)} .`;
 
   const query = isConsolidatedCelex(celex)
     ? `
-SELECT ?requestedDate ?baseWork ?baseCelex ?currentCelex ?currentDate WHERE {
-  ?requested cdm:resource_legal_id_celex ${celexLiteral(celex)} ;
-    ${CONSOLIDATION_BASE_PREDICATE} ?baseWork .
+SELECT ?requested ?requestedDate ?baseWork ?baseCelex ?current ?currentCelex ?currentDate WHERE {
+  ${requestedMatch}
   OPTIONAL { ?requested cdm:act_consolidated_date ?requestedDate . }
-  OPTIONAL { ?baseWork cdm:resource_legal_id_celex ?baseCelex . }
   OPTIONAL {
-    ${currentPattern}
+    ?requested ${CONSOLIDATION_BASE_PREDICATE} ?baseWork .
+    OPTIONAL { ?baseWork cdm:resource_legal_id_celex ?baseCelex . }
+    OPTIONAL {
+      ${currentPattern}
+    }
   }
 } ${newestFirst} LIMIT 1`
     : `
-SELECT ?baseWork ?currentCelex ?currentDate ?pendingCelex ?pendingDate WHERE {
+SELECT ?baseWork ?current ?currentCelex ?currentDate ?pending ?pendingCelex ?pendingDate WHERE {
   ?baseWork cdm:resource_legal_id_celex ${celexLiteral(celex)} .
   OPTIONAL {
     ${currentPattern}
   }
   OPTIONAL {
-    ?pending ${CONSOLIDATION_BASE_PREDICATE} ?baseWork ;
-      cdm:act_consolidated_date ?pendingDate ;
-      cdm:resource_legal_id_celex ?pendingCelex .
-    FILTER(STR(?pendingDate) > "${today}")
+    ${pendingPattern}
   }
 } ${newestFirst} DESC(STR(?pendingDate)) LIMIT 1`;
 
   const [row] = await svc.query(query, ctx);
-  const baseWork = CellarSparqlService.bindingValue(row, 'baseWork');
-  if (!baseWork) return {};
+  if (!row) return {};
 
-  const version = (celexVariable: string, dateVariable: string) => {
-    const versionCelex = CellarSparqlService.bindingValue(row, celexVariable);
+  const version = (workVariable: string, celexVariable: string, dateVariable: string) => {
+    const rawCelex = CellarSparqlService.bindingValue(row, celexVariable);
     const date = CellarSparqlService.bindingValue(row, dateVariable);
-    return versionCelex && date ? { celex: versionCelex, asOf: date.slice(0, 10) } : undefined;
+    const workUri = CellarSparqlService.bindingValue(row, workVariable);
+    const versionCelex = rawCelex ? decodeCelexAlias(rawCelex) : undefined;
+    return versionCelex && date
+      ? { celex: versionCelex, asOf: date.slice(0, 10), ...(workUri ? { workUri } : {}) }
+      : undefined;
   };
-  const current = version('currentCelex', 'currentDate');
+  const baseWork = CellarSparqlService.bindingValue(row, 'baseWork');
+  const current = version('current', 'currentCelex', 'currentDate');
 
   if (!isConsolidatedCelex(celex)) {
+    if (!baseWork) return {};
     if (current) return { base: { workUri: baseWork, celex }, current };
-    const pending = version('pendingCelex', 'pendingDate');
+    const pending = version('pending', 'pendingCelex', 'pendingDate');
     return pending ? { pending } : {};
   }
+  const requestedWorkUri = CellarSparqlService.bindingValue(row, 'requested');
+  if (!requestedWorkUri && !baseWork) return {};
   const baseCelex = CellarSparqlService.bindingValue(row, 'baseCelex');
   const requestedAsOf = CellarSparqlService.bindingValue(row, 'requestedDate')?.slice(0, 10);
   return {
-    ...(baseCelex ? { base: { workUri: baseWork, celex: baseCelex } } : {}),
+    ...(requestedWorkUri ? { requestedWorkUri } : {}),
+    ...(baseWork && baseCelex ? { base: { workUri: baseWork, celex: baseCelex } } : {}),
     ...(current ? { current } : {}),
     ...(requestedAsOf ? { requestedAsOf } : {}),
   };
@@ -1260,7 +1344,11 @@ export async function traverseRelations(
       const direction =
         CellarSparqlService.bindingValue(b, 'direction') === 'incoming' ? 'incoming' : 'outgoing';
       fetchedByDirection.set(direction, (fetchedByDirection.get(direction) ?? 0) + 1);
-      const relatedCelex = CellarSparqlService.bindingValue(b, 'relatedCelexSample');
+      const rawRelatedCelex = CellarSparqlService.bindingValue(b, 'relatedCelexSample');
+      const relatedCelex =
+        type === 'consolidated_version' && rawRelatedCelex
+          ? decodeCelexAlias(rawRelatedCelex)
+          : rawRelatedCelex;
       const sortDate = CellarSparqlService.bindingValue(b, 'relatedDateMax')?.slice(0, 10);
       const relatedDate = cellarDate(sortDate);
       const measureDate = (variable: string) =>

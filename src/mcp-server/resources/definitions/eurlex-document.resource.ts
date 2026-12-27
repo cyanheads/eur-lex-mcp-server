@@ -15,12 +15,18 @@ import {
   CellarSparqlService,
   getCellarSparqlService,
 } from '@/services/cellar-sparql/cellar-sparql-service.js';
-import { CELEX_PATTERN, normalizeCelex } from '@/services/cellar-sparql/eli-resolution.js';
+import {
+  CELEX_PATTERN,
+  CONS_TEXT_RESOURCE_TYPE_URI,
+  normalizeCelex,
+} from '@/services/cellar-sparql/eli-resolution.js';
 import { celexMissError, findHeldCelex } from '@/services/cellar-sparql/held-celex.js';
 import { fetchLegislativeProcedures } from '@/services/cellar-sparql/legislative-procedures.js';
 import {
+  type ConsolidationContext,
   findConsolidation,
   isConsolidatedCelex,
+  SOURCE_CELEX_MAX_LENGTH,
 } from '@/services/cellar-sparql/relation-traversal.js';
 import { cellarDate, UNDATED_PLACEHOLDERS } from '@/services/cellar-sparql/sort-window.js';
 import type { SparqlBinding } from '@/services/cellar-sparql/types.js';
@@ -31,8 +37,13 @@ import {
   voidingRulingsPattern,
 } from '@/services/cellar-sparql/voiding-rulings.js';
 import { fetchWorkAgents } from '@/services/cellar-sparql/work-agents.js';
-import { resolveCelexWorks } from '@/services/cellar-sparql/work-resolution.js';
+import {
+  PARTIAL_METADATA_NOTICE,
+  resolveCelexViaNotice,
+  resolveCelexWorks,
+} from '@/services/cellar-sparql/work-resolution.js';
 import { isCaseLawCelex } from '@/services/eurlex-content/act-structure.js';
+import { getEurLexContentService } from '@/services/eurlex-content/eurlex-content-service.js';
 
 /** Per-dimension row cap for the legal-basis and EuroVoc queries. */
 const DIMENSION_LIMIT = 100;
@@ -121,21 +132,45 @@ export const eurlex_document_resource = resource('eurlex://document/{celexNumber
     // under several works, and a CELEX-keyed join would read the union of all of
     // them. Every metadata query then keys on the resolved work's IRI.
     //
-    // A consolidated text records none of its act's metadata, so its authors,
-    // in-force flag, legal bases, and subjects come from its linked base act
-    // (#110), found by a lookup that runs alongside the resolution.
-    const [resolved, consolidation] = await Promise.all([
-      resolveCelexWorks(svc, [celexNumber], ctx),
-      isConsolidatedCelex(celexNumber) ? findConsolidation(svc, celexNumber, ctx) : undefined,
-    ]);
-    const workUri = resolved.get(celexNumber);
+    // A consolidated text (sector 0) resolves in one read through findConsolidation
+    // (#110, #295), returning its own work URI (even when unlinked or on a partial
+    // SPARQL replica) alongside its linked base act, eliminating split-brain between
+    // two separate queries.
+    let workUri: string | undefined;
+    let consolidation: ConsolidationContext | undefined;
+    let resolvedPartial = false;
+    if (isConsolidatedCelex(celexNumber)) {
+      consolidation = await findConsolidation(svc, celexNumber, ctx);
+      workUri = consolidation.requestedWorkUri;
+    } else {
+      workUri = (await resolveCelexWorks(svc, [celexNumber], ctx)).get(celexNumber);
+    }
     if (!workUri) {
-      // A CELEX one numbering convention away from a held CELEX names it (#196).
-      const miss = celexMissError(
-        `No CELLAR work found for CELEX: ${celexNumber}`,
-        await findHeldCelex(svc, celexNumber, ctx),
-      );
-      throw ctx.fail('not_found', miss.message, { celexNumber, ...miss.data }, miss.options);
+      // #296 Step 1–2: before findHeldCelex, check CELLAR's identifiers notice on a CELEX miss.
+      let resolverUnchecked: string | undefined;
+      if (celexNumber.length <= SOURCE_CELEX_MAX_LENGTH) {
+        const fallback = await resolveCelexViaNotice(
+          svc,
+          getEurLexContentService(),
+          celexNumber,
+          ctx,
+        );
+        if (fallback.kind === 'full' || fallback.kind === 'partial') {
+          workUri = fallback.workUri;
+          resolvedPartial = fallback.kind === 'partial';
+        } else if (fallback.kind === 'unchecked') {
+          resolverUnchecked = fallback.sentence;
+        }
+      }
+      if (!workUri) {
+        // A CELEX one numbering convention away from a held CELEX names it (#196).
+        const miss = celexMissError(
+          `No CELLAR work found for CELEX: ${celexNumber}`,
+          await findHeldCelex(svc, celexNumber, ctx),
+          resolverUnchecked,
+        );
+        throw ctx.fail('not_found', miss.message, { celexNumber, ...miss.data }, miss.options);
+      }
     }
     const baseAct = consolidation?.base;
     const actWork = baseAct?.workUri ?? workUri;
@@ -148,11 +183,15 @@ export const eurlex_document_resource = resource('eurlex://document/{celexNumber
     const caseLaw = isCaseLawCelex(celexNumber);
     const sparql = `
 SELECT ?date ?inForce
+  (MAX(STR(?workCelex)) AS ?ownCelex)
   (GROUP_CONCAT(DISTINCT STR(?typeValue); separator=" ") AS ?type)
+  (MAX(STR(?consDateValue)) AS ?consDate)
   (MAX(STR(?titleValue)) AS ?title)${caseLaw ? '' : `\n  ${VOIDING_RULINGS_SELECT}`}
 WHERE {
+  OPTIONAL { <${workUri}> cdm:resource_legal_id_celex ?workCelex . }
   OPTIONAL { <${workUri}> cdm:work_has_resource-type ?typeValue . }
   OPTIONAL { <${workUri}> cdm:work_date_document ?date . }
+  OPTIONAL { <${workUri}> cdm:act_consolidated_date ?consDateValue . }
   OPTIONAL {
     ?expr cdm:expression_belongs_to_work <${workUri}> .
     ?expr cdm:expression_uses_language <${ENG_LANGUAGE_URI}> .
@@ -206,9 +245,16 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
 
     // Resolve the raw CDM authority URIs to human-readable labels, matching the
     // eurlex_get_document tool (previously the resource leaked the raw URI).
-    const resourceType = resolveResourceTypeLabels(CellarSparqlService.bindingValue(first, 'type'));
+    const ownCelex = CellarSparqlService.bindingValue(first, 'ownCelex');
+    const consDate = cellarDate(CellarSparqlService.bindingValue(first, 'consDate'));
+    const partialMetadata =
+      resolvedPartial ||
+      (!ownCelex && !(isConsolidatedCelex(celexNumber) && consDate !== undefined));
+    const resourceType =
+      resolveResourceTypeLabels(CellarSparqlService.bindingValue(first, 'type')) ??
+      (consDate ? resolveResourceTypeLabels(CONS_TEXT_RESOURCE_TYPE_URI) : undefined);
     if (resourceType) result.resource_type = resourceType;
-    const date = cellarDate(CellarSparqlService.bindingValue(first, 'date'));
+    const date = cellarDate(CellarSparqlService.bindingValue(first, 'date')) ?? consDate;
     if (date) result.date = date;
     const title = CellarSparqlService.bindingValue(first, 'title');
     if (title) result.title = title;
@@ -243,6 +289,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
     );
     if (eurovoc.length > 0) result.eurovoc_subjects = eurovoc;
     if (procedures.length > 0) result.procedures = procedures;
+    if (partialMetadata) result.notice = PARTIAL_METADATA_NOTICE;
 
     return result;
   },

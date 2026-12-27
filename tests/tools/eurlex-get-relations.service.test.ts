@@ -87,12 +87,10 @@ it('walks actual-service multi-direction pages to exhaustion and preserves omitt
     for (const row of page.relations) {
       keys.push(`${row.direction}:${row.related_work_uri}`);
       expect(row.related_title).toBe(title);
-      // content[] carries the title escaped; a CommonMark reader gets it back, CRLF as LF.
+      // content[] carries the title escaped; a CommonMark reader gets it back verbatim (CR preserved).
       expect(
         result.content.some(
-          (block) =>
-            block.type === 'text' &&
-            readCommonMark(block.text).includes(title.replace(/\r\n/g, '\n')),
+          (block) => block.type === 'text' && readCommonMark(block.text).includes(title),
         ),
       ).toBe(true);
     }
@@ -340,6 +338,30 @@ function withoutMeasureDates(query: string): string {
     );
 }
 
+/**
+ * Rewrite the #295 consolidated_version UNION + act_consolidated_date fallback arm back
+ * to its pre-#295 shape for the historical #199 digest check over all other arms.
+ */
+function withoutConsolidatedAliasFallback(query: string): string {
+  return query.replace(
+    `    {
+      ?relatedWork cdm:resource_legal_id_celex ?ownCelex .
+      BIND(STR(?ownCelex) AS ?relatedCelex)
+    }
+    UNION
+    {
+      ?relatedWork <http://www.w3.org/2002/07/owl#sameAs> ?celexAlias .
+      FILTER(STRSTARTS(STR(?celexAlias), "http://publications.europa.eu/resource/celex/"))
+      BIND(STRAFTER(STR(?celexAlias), "http://publications.europa.eu/resource/celex/") AS ?relatedCelex)
+    }
+    OPTIONAL { ?relatedWork cdm:work_date_document ?docDate . }
+    OPTIONAL { ?relatedWork cdm:act_consolidated_date ?consDate . }
+    BIND(COALESCE(STR(?docDate), STR(?consDate)) AS ?relatedDate)`,
+    `    ?relatedWork cdm:resource_legal_id_celex ?relatedCelex .
+    OPTIONAL { ?relatedWork cdm:work_date_document ?relatedDate . }`,
+  );
+}
+
 const OUTGOING_TYPES = RELATION_TYPES.filter((type) =>
   ['amends', 'repeals', 'implicitly_repeals', 'legal_basis', 'interprets', 'adopts'].includes(type),
 );
@@ -397,9 +419,10 @@ it('sends the same relation queries as before the treaty version set outside its
   };
   const now: Record<string, { count: number; sha256: string }> = {};
   for (const [label, input] of Object.entries(cases)) {
-    // The copy exclusion (#209) and the measure-date joins (#221, #260) are taken out.
+    // The copy exclusion (#209), measure-date joins (#221, #260), and consolidated alias
+    // UNION (#295) are normalized out to verify the other 14 types stayed byte-identical.
     const queries = (await relationQueriesFor(input))
-      .map((q) => withoutMeasureDates(withoutCopyExclusion(q)))
+      .map((q) => withoutConsolidatedAliasFallback(withoutMeasureDates(withoutCopyExclusion(q))))
       .toSorted();
     now[label] = { count: queries.length, sha256: digest(queries) };
   }
@@ -1186,9 +1209,15 @@ it('leaves copies out of every relation arm before paging, each exclusion bindin
   for (const input of cases) {
     const pages = (await relationQueriesFor(input)).filter((q) => q.includes('?relatedDateMax'));
     expect(pages).toHaveLength(RELATION_TYPES.length);
-    const arms = pages.flatMap((query) => query.split(' UNION '));
+    // consolidated_version intentionally omits copyExclusion (#295 Virtuoso query-plan
+    // constraint; no consolidation alias names two works or a non-sector-0 work).
+    const nonConsolidated = pages.filter(
+      (q) => !q.includes('cdm:act_consolidated_based_on_resource_legal'),
+    );
+    expect(nonConsolidated).toHaveLength(RELATION_TYPES.length - 1);
+    const arms = nonConsolidated.flatMap((query) => query.split(' UNION '));
     // cites reads both directions.
-    expect(arms).toHaveLength(RELATION_TYPES.length + 1);
+    expect(arms).toHaveLength(RELATION_TYPES.length);
     for (const arm of arms) {
       const [variable = '', ...more] = copyExclusionVariables(arm, '?relatedWork');
       expect(more).toEqual([]);

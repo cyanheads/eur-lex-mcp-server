@@ -156,7 +156,9 @@ describe('eurlex_get_document on case law (#117)', () => {
     mockSparqlQuery.mockImplementation(async (q: string) => {
       if (isResolutionQuery(q)) return resolutionRows(q);
       if (isCaseLawFactsQuery(q)) return facts;
-      return q.includes('cdm:work_has_resource-type') ? [core] : [];
+      return q.includes('cdm:work_has_resource-type')
+        ? [{ ownCelex: literal('full-replica'), ...core }]
+        : [];
     });
     mockFetch.mockReset();
     mockFetch.mockImplementation((url: string, init: { headers: Record<string, string> }) => {

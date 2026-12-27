@@ -69,7 +69,13 @@ import {
   traversalSource,
   type WorkOwner,
 } from '@/services/cellar-sparql/work-owner.js';
-import { resolveCelexWorks } from '@/services/cellar-sparql/work-resolution.js';
+import {
+  PARTIAL_METADATA_NOTICE,
+  resolveCelexViaNotice,
+  resolveCelexWorks,
+  verifyNoticeWork,
+} from '@/services/cellar-sparql/work-resolution.js';
+import { getEurLexContentService } from '@/services/eurlex-content/eurlex-content-service.js';
 
 /** The tool's domain output, before framework enrichment. */
 const RelationsOutputSchema = z.object({
@@ -684,12 +690,16 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
     let sourceCelexNumber = celexNumber;
     /** CELEX read on a bare work_uri even when outgoing-only omits celex_number from output (#277). */
     let bareWorkCelex: string | undefined;
+    /** True when traversalSource confirmed the bare work_uri already carries multiple CELEXes in SPARQL. */
+    let bareWorkHasMultipleCelex = false;
     /** Works of the versions a treaty source reads (#199), by CELEX. */
     let works = new Map<string, string>();
     let scope: TreatyScope;
     /** A work alias, copy redirect, or incomplete identity check. */
     let aliasNotice: string | undefined;
     let copyCheckFailed = false;
+    /** Set when the CELEX resolved via identifiers notice onto a partial SPARQL replica (#296). */
+    let partialMetadata = false;
     /**
      * The traversal of a work_uri the owning-work query resolved (#233): the work it
      * names, whose row carries its CELEX identity, so no source identity is read. A
@@ -751,6 +761,7 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
         if (addressable) {
           const source = await traversalSource(svc, workUriInput, traversesIncoming, ctx);
           bareWorkCelex = source.celex;
+          bareWorkHasMultipleCelex = source.kind === 'direct' && source.multipleCelex === true;
           // Bare outgoing-only requests check for copies without echoing a CELEX.
           if (traversesIncoming) sourceCelexNumber = source.celex;
           if (source.kind === 'redirect') {
@@ -802,16 +813,29 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
           notice: aliasNotice,
         } = await ownerTraversal(workUriGiven, owner, otherOwner));
       } else {
-        // A celex_number one numbering convention away from a held CELEX names it (#196).
-        const held: HeldCelex =
-          celexInput && celexNumber.length <= SOURCE_CELEX_MAX_LENGTH
-            ? await findHeldCelex(svc, celexNumber, ctx)
-            : { kind: 'none' };
-        const miss = celexMissError(
-          `No CELLAR work found for CELEX: ${echoValue(celexNumber)}`,
-          held,
-        );
-        throw ctx.fail('not_found', miss.message, miss.data, miss.options);
+        // #296 Step 1–2: before findHeldCelex, check CELLAR's identifiers notice on a
+        // CELEX miss so a newly published partial act traverses its loaded edges.
+        const fallback =
+          celexNumber.length <= SOURCE_CELEX_MAX_LENGTH
+            ? await resolveCelexViaNotice(svc, getEurLexContentService(), celexNumber, ctx)
+            : ({ kind: 'not_found' } as const);
+        if (fallback.kind === 'full' || fallback.kind === 'partial') {
+          workUri = fallback.workUri;
+          partialMetadata = fallback.kind === 'partial';
+        } else {
+          const resolverUnchecked = fallback.kind === 'unchecked' ? fallback.sentence : undefined;
+          // A celex_number one numbering convention away from a held CELEX names it (#196).
+          const held: HeldCelex =
+            celexInput && celexNumber.length <= SOURCE_CELEX_MAX_LENGTH
+              ? await findHeldCelex(svc, celexNumber, ctx)
+              : { kind: 'none' };
+          const miss = celexMissError(
+            `No CELLAR work found for CELEX: ${echoValue(celexNumber)}`,
+            held,
+            resolverUnchecked,
+          );
+          throw ctx.fail('not_found', miss.message, miss.data, miss.options);
+        }
       }
     } else {
       throw ctx.fail(
@@ -866,6 +890,7 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
       transposition,
       consolidationBase,
       unannotatedRulings,
+      bareWorkPartial,
     ] = await Promise.all([
       traverseRelations(svc, workUri, addressable ? requestedTypes : [], ctx, {
         sourceCelex: sourceCelexNumber,
@@ -889,7 +914,41 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
       input.offset === 0 && addressable && !isConsolidated && articleFilter && narrowsRulings
         ? countUnannotatedInterpretingRulings(svc, workUri, ctx)
         : undefined,
+      // #296 bare work_uri fold-in: when traversalSource saw no CELEX on a bare CELLAR
+      // work URI, check the identifiers notice beside traverseRelations so newly published
+      // partial acts emit PARTIAL_METADATA_NOTICE (0 requests on full works with CELEXes).
+      workUriInput &&
+      !celexNumber &&
+      addressable &&
+      !bareWorkCelex &&
+      !bareWorkHasMultipleCelex &&
+      !copyCheckFailed &&
+      !aliasNotice &&
+      !isConsolidated &&
+      isCellarWorkUri(workUri)
+        ? (async (): Promise<boolean> => {
+            const noticeResult = await getEurLexContentService().fetchIdentifiersNoticeByWorkUri(
+              workUri,
+              ctx,
+            );
+            if (noticeResult.kind !== 'found') return false;
+            const lowestCelex = noticeResult.notice.celexNumbers.toSorted()[0];
+            if (!lowestCelex) return false;
+            try {
+              const verified = await verifyNoticeWork(svc, workUri, lowestCelex, ctx);
+              return verified.kind === 'partial';
+            } catch (err) {
+              if (ctx.signal.aborted) throw err;
+              ctx.log.debug('Best-effort partial-replica check on bare work_uri failed', {
+                workUri,
+                error: err instanceof Error ? err.message : String(err),
+              });
+              return false;
+            }
+          })()
+        : undefined,
     ]);
+    if (bareWorkPartial) partialMetadata = true;
     ctx.log.info('Relation traversal', {
       celexNumber,
       workUri,
@@ -925,7 +984,10 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
      * served whole, provisions included, so `has_more` is the traversal's sentinel
      * proof alone and `next_offset` the offset plus the served limit.
      */
-    const notices: string[] = aliasNotice ? [aliasNotice] : [];
+    const notices: string[] = [
+      ...(partialMetadata ? [PARTIAL_METADATA_NOTICE] : []),
+      ...(aliasNotice ? [aliasNotice] : []),
+    ];
     const presentTypes = new Set(workRelations.map((r) => r.relationType));
     const interpretingRulings = presentTypes.has('interpreted_by');
     if (articleFilter && interpretingRulings) {
@@ -996,7 +1058,7 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
         }
         if (filterNotices.length > 0) {
           notices.push(...filterNotices);
-        } else if (workRelations.length === 0 && !copyCheckFailed) {
+        } else if (workRelations.length === 0 && !copyCheckFailed && !partialMetadata) {
           // A treaty source names the versions its incoming edges were read against (#199).
           const read = versions
             ? `; its incoming edges were read against ${celexList(versions.map((v) => v.celex))}`
@@ -1008,7 +1070,13 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
           );
         }
       }
-      if (workRelations.length === 0 && !celexNumber && !aliasNotice && !isConsolidated) {
+      if (
+        workRelations.length === 0 &&
+        !celexNumber &&
+        !aliasNotice &&
+        !isConsolidated &&
+        !partialMetadata
+      ) {
         notices.push(
           'The work URI is not checked for existence; confirm it with eurlex_get_document (content_mode "metadata_only").',
         );

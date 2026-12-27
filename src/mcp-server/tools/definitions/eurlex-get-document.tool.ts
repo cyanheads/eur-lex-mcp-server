@@ -48,9 +48,14 @@ import {
   fetchCorrigenda,
 } from '@/services/cellar-sparql/corrigenda.js';
 import {
+  CELEX_ALIAS_NAMESPACE,
   CELEX_PATTERN,
+  CONS_TEXT_RESOURCE_TYPE_URI,
   celexLiteral,
   celexOfAliasUri,
+  decodeCelexAlias,
+  deriveCelexFromEli,
+  eliMatchesNotice,
   isSafeSparqlIri,
   normalizeCelex,
   normalizeEli,
@@ -73,6 +78,7 @@ import {
   findConsolidation,
   isConsolidatedCelex,
   isDegradableCellarError,
+  SOURCE_CELEX_MAX_LENGTH,
   SOURCE_WORK_URI_MAX_LENGTH,
 } from '@/services/cellar-sparql/relation-traversal.js';
 import {
@@ -93,12 +99,18 @@ import {
 import { fetchWorkAgents } from '@/services/cellar-sparql/work-agents.js';
 import {
   describeOwner,
+  isCellarWorkUri,
   namesBelowWork,
   otherOwnerNotice,
   resolveWorkOwners,
   type WorkOwner,
 } from '@/services/cellar-sparql/work-owner.js';
-import { resolveCelexWorks } from '@/services/cellar-sparql/work-resolution.js';
+import {
+  PARTIAL_METADATA_NOTICE,
+  resolveCelexViaNotice,
+  resolveCelexWorks,
+  verifyNoticeWork,
+} from '@/services/cellar-sparql/work-resolution.js';
 import {
   type ActHeading,
   collapseRecitals,
@@ -1362,7 +1374,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       .string()
       .optional()
       .describe(
-        'Optional runtime note on paging, voiding rulings, deleted Formex provisions, selection ambiguities, alias/consolidation resolution, unmerged amendments, or corrigenda; absent otherwise.',
+        'Optional runtime note on paging, voiding rulings, deleted Formex provisions, selection ambiguities, alias/consolidation resolution, unmerged amendments, partial CELLAR metadata, or corrigenda; absent otherwise.',
       ),
     limit_clamp: limitClampEnrichment,
   },
@@ -1464,6 +1476,10 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       }
       return resolution;
     };
+    /** Work URIs already resolved by an earlier step, reused without a second CELEX lookup (#295, #296). */
+    const knownWorks = new Map<string, string>();
+    /** Work URIs verified as partial SPARQL replicas via identifiers-notice fallback (#296). */
+    const partialWorks = new Set<string>();
 
     let requestedCelex: string;
     /** Set when a work_uri carries several CELEX numbers and the lowest was served. */
@@ -1486,9 +1502,43 @@ export const eurlex_get_document = tool('eurlex_get_document', {
         ELI_LOOKUP_ALTERNATIVE,
         resolveEliToWork(sparqlSvc, eliInput, ctx),
       );
-      const resolvedCelex = CellarSparqlService.bindingValue(binding, 'celexNumber');
+      let resolvedCelex = CellarSparqlService.bindingValue(binding, 'celexNumber');
+      const eliWorkUri = CellarSparqlService.bindingValue(binding, 'work');
+      if (resolvedCelex && eliWorkUri && isConsolidatedCelex(resolvedCelex)) {
+        knownWorks.set(resolvedCelex, eliWorkUri);
+      }
       if (!resolvedCelex) {
-        throw ctx.fail('not_found', `No CELLAR work found for ELI: ${eliInput}`);
+        // #296 Step 4: secondary-legislation ELI fallback via identifiers notice.
+        let eliUnchecked: string | undefined;
+        const candidateCelex = deriveCelexFromEli(eliInput);
+        if (candidateCelex) {
+          const noticeResult = await contentSvc.fetchIdentifiersNotice(candidateCelex, ctx);
+          if (noticeResult.kind === 'unchecked') {
+            eliUnchecked = noticeResult.sentence;
+          } else if (
+            noticeResult.kind === 'found' &&
+            eliMatchesNotice(eliInput, noticeResult.notice.elis)
+          ) {
+            const verified = await withTimeoutAlternative(
+              ctx,
+              ELI_LOOKUP_ALTERNATIVE,
+              verifyNoticeWork(sparqlSvc, noticeResult.notice.workUri, candidateCelex, ctx),
+            );
+            if (verified.kind === 'full' || verified.kind === 'partial') {
+              resolvedCelex = candidateCelex;
+              knownWorks.set(candidateCelex, verified.workUri);
+              if (verified.kind === 'partial') partialWorks.add(verified.workUri);
+            }
+          }
+        }
+        if (!resolvedCelex) {
+          throw ctx.fail(
+            'not_found',
+            eliUnchecked
+              ? `No CELLAR work found for ELI: ${eliInput}. ${eliUnchecked}`
+              : `No CELLAR work found for ELI: ${eliInput}`,
+          );
+        }
       }
       requestedCelex = resolvedCelex;
     } else {
@@ -1513,8 +1563,10 @@ export const eurlex_get_document = tool('eurlex_get_document', {
        * and only its miss is looked up as an alias (#233).
        */
       const aliasCelex = celexOfAliasUri(safeWorkUri);
-      if (aliasCelex && (await resolveWork(aliasCelex)).has(aliasCelex)) {
+      const aliasWorkUri = aliasCelex ? (await resolveWork(aliasCelex)).get(aliasCelex) : undefined;
+      if (aliasCelex && aliasWorkUri) {
         requestedCelex = aliasCelex;
+        if (isConsolidatedCelex(aliasCelex)) knownWorks.set(aliasCelex, aliasWorkUri);
       } else {
         let resolvedCelex: string | undefined;
         let celexCount = 0;
@@ -1523,12 +1575,23 @@ export const eurlex_get_document = tool('eurlex_get_document', {
             ctx,
             WORK_LOOKUP_ALTERNATIVE,
             sparqlSvc.query(
-              `SELECT (MIN(STR(?celexValue)) AS ?celex) (COUNT(DISTINCT ?celexValue) AS ?celexCount) WHERE {\n  <${safeWorkUri}> cdm:resource_legal_id_celex ?celexValue .\n}`,
+              `SELECT (MIN(STR(?celexValue)) AS ?celex) (COUNT(DISTINCT ?celexValue) AS ?celexCount) (MIN(STR(?celexAliasValue)) AS ?celexAlias) (MIN(STR(?consDateValue)) AS ?consDate) WHERE {\n  OPTIONAL { <${safeWorkUri}> cdm:resource_legal_id_celex ?celexValue . }\n  OPTIONAL {\n    <${safeWorkUri}> cdm:act_consolidated_date ?consDateValue ;\n      <http://www.w3.org/2002/07/owl#sameAs> ?celexAliasValue .\n    FILTER(STRSTARTS(STR(?celexAliasValue), "${CELEX_ALIAS_NAMESPACE}"))\n  }\n}`,
               ctx,
             ),
           );
-          resolvedCelex = CellarSparqlService.bindingValue(deref, 'celex');
-          celexCount = Number(CellarSparqlService.bindingValue(deref, 'celexCount'));
+          const ownCelex = CellarSparqlService.bindingValue(deref, 'celex');
+          const ownCount = Number(CellarSparqlService.bindingValue(deref, 'celexCount'));
+          const celexAlias = CellarSparqlService.bindingValue(deref, 'celexAlias');
+          const consDate = CellarSparqlService.bindingValue(deref, 'consDate');
+          const fallbackCelex =
+            !ownCelex && consDate && celexAlias?.startsWith(CELEX_ALIAS_NAMESPACE)
+              ? decodeCelexAlias(celexAlias)
+              : undefined;
+          resolvedCelex = ownCelex ?? (fallbackCelex || undefined);
+          celexCount = ownCelex ? ownCount : fallbackCelex ? 1 : ownCount;
+          if (resolvedCelex && isConsolidatedCelex(resolvedCelex)) {
+            knownWorks.set(resolvedCelex, safeWorkUri);
+          }
         }
         if (!resolvedCelex) {
           /**
@@ -1564,43 +1627,96 @@ export const eurlex_get_document = tool('eurlex_get_document', {
             workOwners = { owner, other: otherOwner };
             resolvedCelex = owner.celex;
             celexCount = owner.celexCount;
+            if (owner.holdsCelexAlias && isConsolidatedCelex(owner.celex)) {
+              knownWorks.set(owner.celex, owner.work);
+            }
           } else if (aliasCelex) {
-            // An alias holds no triples a probe could read: the CELEX it names is the miss.
-            const miss = celexMissError(`No CELLAR work found for CELEX: ${aliasCelex}`, {
-              kind: 'none',
-            });
-            throw ctx.fail('not_found', miss.message, miss.data, miss.options);
+            // #296 Step 1–2: before reporting a resource/celex/{CELEX} alias missing,
+            // check CELLAR's identifiers notice so newly published partial acts recover
+            // consistently with celex_number and eurlex_get_relations.
+            const fallback =
+              aliasCelex.length <= SOURCE_CELEX_MAX_LENGTH
+                ? await resolveCelexViaNotice(sparqlSvc, contentSvc, aliasCelex, ctx)
+                : ({ kind: 'not_found' } as const);
+            if (fallback.kind === 'full' || fallback.kind === 'partial') {
+              resolvedCelex = aliasCelex;
+              knownWorks.set(aliasCelex, fallback.workUri);
+              if (fallback.kind === 'partial') partialWorks.add(fallback.workUri);
+            } else {
+              const resolverUnchecked =
+                fallback.kind === 'unchecked' ? fallback.sentence : undefined;
+              // An alias holds no triples a probe could read: the CELEX it names is the miss.
+              const miss = celexMissError(
+                `No CELLAR work found for CELEX: ${aliasCelex}`,
+                { kind: 'none' },
+                resolverUnchecked,
+              );
+              throw ctx.fail('not_found', miss.message, miss.data, miss.options);
+            }
           } else {
-            // One row for a URI CELLAR holds triples for, binding ?type when its type is
-            // cdm:work or a subclass: no row is an unknown URI, a row without ?type a
-            // resource that is no work (a EuroVoc concept, an authority-table entry).
-            const [probe] = await withTimeoutAlternative(
-              ctx,
-              WORK_LOOKUP_ALTERNATIVE,
-              sparqlSvc.query(
-                `SELECT ?p ?type WHERE {\n  { SELECT ?p WHERE { <${safeWorkUri}> ?p ?o } LIMIT 1 }\n  OPTIONAL { <${safeWorkUri}> a ?type . ?type <http://www.w3.org/2000/01/rdf-schema#subClassOf>* cdm:work }\n} LIMIT 1`,
+            // #296 bare work_uri fold-in: when a bare CELLAR work URI misses both
+            // dereference and owner lookup, check CELLAR's identifiers notice before
+            // probing so a newly published partial act recovers while copy/summary
+            // works remain rejected by Step 2 SPARQL verification.
+            let workUriUnchecked: string | undefined;
+            if (isCellarWorkUri(safeWorkUri) && safeWorkUri.length <= SOURCE_WORK_URI_MAX_LENGTH) {
+              const noticeResult = await contentSvc.fetchIdentifiersNoticeByWorkUri(
+                safeWorkUri,
                 ctx,
-              ),
-            );
-            if (CellarSparqlService.bindingValue(probe, 'type')) {
+              );
+              if (noticeResult.kind === 'unchecked') {
+                workUriUnchecked = noticeResult.sentence;
+              } else if (noticeResult.kind === 'found') {
+                const sortedCelex = noticeResult.notice.celexNumbers.toSorted();
+                const lowestCelex = sortedCelex[0];
+                if (lowestCelex) {
+                  const verified = await withTimeoutAlternative(
+                    ctx,
+                    WORK_LOOKUP_ALTERNATIVE,
+                    verifyNoticeWork(sparqlSvc, safeWorkUri, lowestCelex, ctx),
+                  );
+                  if (verified.kind === 'full' || verified.kind === 'partial') {
+                    resolvedCelex = lowestCelex;
+                    celexCount = sortedCelex.length;
+                    knownWorks.set(lowestCelex, safeWorkUri);
+                    if (verified.kind === 'partial') partialWorks.add(safeWorkUri);
+                  }
+                }
+              }
+            }
+            if (!resolvedCelex) {
+              // One row for a URI CELLAR holds triples for, binding ?type when its type is
+              // cdm:work or a subclass: no row is an unknown URI, a row without ?type a
+              // resource that is no work (a EuroVoc concept, an authority-table entry).
+              const [probe] = await withTimeoutAlternative(
+                ctx,
+                WORK_LOOKUP_ALTERNATIVE,
+                sparqlSvc.query(
+                  `SELECT ?p ?type WHERE {\n  { SELECT ?p WHERE { <${safeWorkUri}> ?p ?o } LIMIT 1 }\n  OPTIONAL { <${safeWorkUri}> a ?type . ?type <http://www.w3.org/2000/01/rdf-schema#subClassOf>* cdm:work }\n} LIMIT 1`,
+                  ctx,
+                ),
+              );
+              const uncheckedSuffix = workUriUnchecked ? `. ${workUriUnchecked}` : '';
+              if (CellarSparqlService.bindingValue(probe, 'type')) {
+                throw ctx.fail(
+                  'not_found',
+                  `This CELLAR work carries no CELEX number and cannot be fetched as a document: ${safeWorkUri}${uncheckedSuffix}`,
+                );
+              }
               throw ctx.fail(
                 'not_found',
-                `This CELLAR work carries no CELEX number and cannot be fetched as a document: ${safeWorkUri}`,
+                `No CELLAR work found for work URI: ${safeWorkUri}${uncheckedSuffix}`,
+                probe
+                  ? {
+                      recovery: {
+                        hint: safeWorkUri.startsWith(EUROVOC_CONCEPT_NAMESPACE)
+                          ? EUROVOC_CONCEPT_RECOVERY
+                          : NON_WORK_RECOVERY,
+                      },
+                    }
+                  : undefined,
               );
             }
-            throw ctx.fail(
-              'not_found',
-              `No CELLAR work found for work URI: ${safeWorkUri}`,
-              probe
-                ? {
-                    recovery: {
-                      hint: safeWorkUri.startsWith(EUROVOC_CONCEPT_NAMESPACE)
-                        ? EUROVOC_CONCEPT_RECOVERY
-                        : NON_WORK_RECOVERY,
-                    },
-                  }
-                : undefined,
-            );
           }
         }
         requestedCelex = resolvedCelex;
@@ -1638,12 +1754,37 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       celex: string,
       consolidationContext: Promise<ConsolidationContext> | undefined,
     ) => {
-      const [resolved, consolidationData] = await Promise.all([
-        resolveWork(celex),
-        consolidationContext,
-      ]);
+      let consolidationData: ConsolidationContext | undefined;
+      let workUri: string | undefined;
+      if (isConsolidatedCelex(celex)) {
+        // One-read consolidated resolution (#295): reuse the work URI already returned
+        // by findConsolidation, resolveEliToWork, work_uri dereference, resolveWorkOwners,
+        // or held.current instead of emitting a second resolveCelexWorks query.
+        consolidationData = await consolidationContext;
+        workUri =
+          knownWorks.get(celex) ??
+          (consolidationData?.current?.celex === celex
+            ? consolidationData.current.workUri
+            : undefined) ??
+          (celex === requestedCelex ? consolidationData?.requestedWorkUri : undefined);
+        if (!workUri && consolidationData?.current?.celex === celex) {
+          workUri = (await resolveWork(celex)).get(celex);
+        }
+      } else {
+        const known = knownWorks.get(celex);
+        if (known) {
+          consolidationData = await consolidationContext;
+          workUri = known;
+        } else {
+          const [resolved, consData] = await Promise.all([
+            resolveWork(celex),
+            consolidationContext,
+          ]);
+          consolidationData = consData;
+          workUri = resolved.get(celex);
+        }
+      }
       const baseAct = consolidationData?.base;
-      const workUri = resolved.get(celex);
       if (!workUri) return null;
       const actWork = baseAct?.workUri ?? workUri;
       const currentConsolidated =
@@ -1706,13 +1847,17 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       const citationQuery = actCitationQuery(workUri, actWork, baseAct ? baseAct.celex : celex);
       const coreQuery = `
 SELECT ?date ?inForce
+  (MAX(STR(?workCelex)) AS ?ownCelex)
   (GROUP_CONCAT(DISTINCT STR(?typeValue); separator=" ") AS ?type)
+  (MAX(STR(?consDateValue)) AS ?consDate)
   (MAX(STR(?titleValue)) AS ?title)
   (MAX(STR(?endOfValidityDate)) AS ?endOfValidity)
   (GROUP_CONCAT(DISTINCT STR(?repealerCelex); separator=" ") AS ?repealedBy)${rulingsSelect}${ecliSelect}${languageTitleSelect}
 WHERE {${ecliPatterns}
+  OPTIONAL { <${workUri}> cdm:resource_legal_id_celex ?workCelex . }
   OPTIONAL { <${workUri}> cdm:work_has_resource-type ?typeValue . }
   OPTIONAL { <${workUri}> cdm:work_date_document ?date . }
+  OPTIONAL { <${workUri}> cdm:act_consolidated_date ?consDateValue . }
   OPTIONAL {
     ?expr cdm:expression_belongs_to_work <${workUri}> .
     ?expr cdm:expression_uses_language <${ENG_LANGUAGE_URI}> .
@@ -1831,12 +1976,22 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
           }),
         ),
       );
+      const ownCelex = CellarSparqlService.bindingValue(first, 'ownCelex');
+      const consDate = cellarDate(CellarSparqlService.bindingValue(first, 'consDate'));
+      const partialMetadata =
+        partialWorks.has(workUri) ||
+        (!ownCelex && !(isConsolidatedCelex(celex) && consDate !== undefined));
+      const resourceType =
+        resolveResourceTypeLabels(CellarSparqlService.bindingValue(first, 'type')) ??
+        (consDate ? resolveResourceTypeLabels(CONS_TEXT_RESOURCE_TYPE_URI) : undefined);
+      const date = cellarDate(CellarSparqlService.bindingValue(first, 'date')) ?? consDate;
       return {
         workUri,
+        partialMetadata,
         nationalMeasure: Object.keys(nationalMeasure).length ? nationalMeasure : undefined,
         baseActCelex: baseAct?.celex,
-        resourceType: resolveResourceTypeLabels(CellarSparqlService.bindingValue(first, 'type')),
-        date: cellarDate(CellarSparqlService.bindingValue(first, 'date')),
+        resourceType,
+        date,
         title: CellarSparqlService.bindingValue(first, 'title'),
         languageTitle: CellarSparqlService.bindingValue(first, 'languageTitle'),
         ecli:
@@ -1930,23 +2085,47 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
     let resolvedNotice: string | undefined;
     if (!metaResult) {
       const missedCelex = servedCelex;
-      const held: HeldCelex =
-        celexInput && missedCelex === requestedCelex
-          ? await findHeldCelex(sparqlSvc, requestedCelex, ctx)
-          : { kind: 'none' };
-      if (held.kind === 'held' && held.current && input.resolve === 'current_consolidated') {
-        const { base, celex, asOf } = held.current;
-        servedCelex = celex;
-        context = { base, current: { celex, asOf } };
-        [metaResult, body] = await Promise.all([
-          fetchMetadata(celex, Promise.resolve(context)),
-          fetchBody(celex),
-        ]);
-        resolvedNotice = `No CELLAR work holds ${requestedCelex}, so resolve "current_consolidated" served ${celex}, the current consolidated version of ${base.celex}.`;
+      // #296 Step 1–2: before findHeldCelex, check CELLAR's identifiers notice on a
+      // CELEX miss so a newly published act on a partial replica recovers without
+      // hitting held-CELEX.
+      let resolverUnchecked: string | undefined;
+      if (
+        celexInput &&
+        missedCelex === requestedCelex &&
+        missedCelex.length <= SOURCE_CELEX_MAX_LENGTH
+      ) {
+        const fallback = await resolveCelexViaNotice(sparqlSvc, contentSvc, missedCelex, ctx);
+        if (fallback.kind === 'full' || fallback.kind === 'partial') {
+          knownWorks.set(missedCelex, fallback.workUri);
+          if (fallback.kind === 'partial') partialWorks.add(fallback.workUri);
+          metaResult = await fetchMetadata(missedCelex, contextOf(missedCelex));
+        } else if (fallback.kind === 'unchecked') {
+          resolverUnchecked = fallback.sentence;
+        }
       }
       if (!metaResult) {
-        const miss = celexMissError(`No CELLAR work found for CELEX: ${missedCelex}`, held);
-        throw ctx.fail('not_found', miss.message, miss.data, miss.options);
+        const held: HeldCelex =
+          celexInput && missedCelex === requestedCelex
+            ? await findHeldCelex(sparqlSvc, requestedCelex, ctx)
+            : { kind: 'none' };
+        if (held.kind === 'held' && held.current && input.resolve === 'current_consolidated') {
+          const { base, celex, asOf, workUri } = held.current;
+          servedCelex = celex;
+          context = { base, current: { celex, asOf, ...(workUri ? { workUri } : {}) } };
+          [metaResult, body] = await Promise.all([
+            fetchMetadata(celex, Promise.resolve(context)),
+            fetchBody(celex),
+          ]);
+          resolvedNotice = `No CELLAR work holds ${requestedCelex}, so resolve "current_consolidated" served ${celex}, the current consolidated version of ${base.celex}.`;
+        }
+        if (!metaResult) {
+          const miss = celexMissError(
+            `No CELLAR work found for CELEX: ${missedCelex}`,
+            held,
+            resolverUnchecked,
+          );
+          throw ctx.fail('not_found', miss.message, miss.data, miss.options);
+        }
       }
     }
 
@@ -2396,7 +2575,9 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
       result.content_status === 'unavailable' && result.national_measure?.journal
         ? `Retrieve this national measure from ${result.national_measure.journal} using the publication citation returned here. Notification does not establish complete transposition.`
         : undefined;
+    const partialMetadataNotice = metaResult.partialMetadata ? PARTIAL_METADATA_NOTICE : undefined;
     const trailingNotice = [
+      partialMetadataNotice,
       windowNotice,
       rulingsNotice,
       deletedXmlNotice,

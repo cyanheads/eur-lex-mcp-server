@@ -240,6 +240,27 @@ describe('readActCitation', () => {
       }).oj_reference,
     ).toBe('OJ L, 2024/1689, 12.7.2024');
   });
+
+  it('falls back eli to the resource/eli/ owl:sameAs alias normalized to http://data.europa.eu/eli/ (#295)', () => {
+    expect(
+      readActCitation({
+        eliAlias: literal('http://publications.europa.eu/resource/eli/reg/2023/1542/2026-11-11'),
+      }),
+    ).toEqual({ eli: 'http://data.europa.eu/eli/reg/2023/1542/2026-11-11' });
+
+    expect(
+      readActCitation({
+        eli: literal('http://data.europa.eu/eli/reg/2023/1542/2026-11-11'),
+        eliAlias: literal('http://publications.europa.eu/resource/eli/other/path'),
+      }),
+    ).toEqual({ eli: 'http://data.europa.eu/eli/reg/2023/1542/2026-11-11' });
+
+    expect(
+      readActCitation({
+        eliAlias: literal('http://publications.europa.eu/resource/celex/02023R1542-20261111'),
+      }),
+    ).toEqual({});
+  });
 });
 
 /** One `date|type|comment` item of the `?datesOfEffect` aggregate, as CELLAR returns it. */
@@ -404,9 +425,9 @@ describe('actCitationQuery', () => {
         .replace(/\((?:MIN|GROUP_CONCAT)\(.*\) AS \?\w+\)/g, '')
         .trim(),
     ).toBe('');
-    // The ELI is the served work's; every other fact the act's.
+    // The ELI (literal and resource/eli/ alias) is the served work's; every other fact the act's.
     expect(patterns).toContain(`<${SERVED}> cdm:resource_legal_eli ?eliValue`);
-    expect(patterns.split(`<${SERVED}>`)).toHaveLength(2);
+    expect(patterns.split(`<${SERVED}>`)).toHaveLength(3);
   });
 
   it.each([
@@ -421,6 +442,15 @@ describe('actCitationQuery', () => {
     expect(patterns.includes('?ojOriginalFirst')).toBe(joined);
     // The projection never names a variable the patterns leave out.
     expect(select.includes('?ojOriginalFirst')).toBe(joined);
+  });
+
+  it('queries the served work’s resource/eli/ owl:sameAs alias beside cdm:resource_legal_eli (#295)', () => {
+    const query = actCitationQuery(SERVED, ACT, '32023R1542');
+    expect(query).toContain('(MIN(STR(?eliAliasValue)) AS ?eliAlias)');
+    expect(query).toContain(`<${SERVED}> <http://www.w3.org/2002/07/owl#sameAs> ?eliAliasValue .`);
+    expect(query).toContain(
+      'FILTER(STRSTARTS(STR(?eliAliasValue), "http://publications.europa.eu/resource/eli/"))',
+    );
   });
 });
 

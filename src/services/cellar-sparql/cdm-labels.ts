@@ -14,6 +14,71 @@ export const LANGUAGE_AUTHORITY_URI = 'http://publications.europa.eu/resource/au
 /** English language URI used in expression-level title queries. */
 export const ENG_LANGUAGE_URI = `${LANGUAGE_AUTHORITY_URI}ENG`;
 
+/** Language codes supported by EUR-Lex (24 official EU languages). */
+export const EURLEX_LANGUAGES = [
+  'EN',
+  'FR',
+  'DE',
+  'ES',
+  'IT',
+  'PL',
+  'PT',
+  'NL',
+  'CS',
+  'DA',
+  'EL',
+  'ET',
+  'FI',
+  'HU',
+  'LT',
+  'LV',
+  'MT',
+  'RO',
+  'SK',
+  'SL',
+  'SV',
+  'BG',
+  'HR',
+  'GA',
+] as const;
+
+export type EurLexLanguage = (typeof EURLEX_LANGUAGES)[number];
+
+/**
+ * Map EUR-Lex two-letter language codes to the ISO 639-2/T (terminological,
+ * three-letter) codes CELLAR's content-negotiation resolver accepts in
+ * `Accept-Language`. CELLAR rejects bibliographic 639-2/B codes (`ger`, `fre`,
+ * `dut`, …), so the terminological forms (`deu`, `fra`, `nld`, …) are used. Upper-
+ * cased, each is also the code of CELLAR's language authority table (`FRA`), which
+ * eurlex_get_document reads an expression title by.
+ */
+export const LANGUAGE_TO_ISO_639_2: Record<EurLexLanguage, string> = {
+  EN: 'eng',
+  FR: 'fra',
+  DE: 'deu',
+  ES: 'spa',
+  IT: 'ita',
+  PL: 'pol',
+  PT: 'por',
+  NL: 'nld',
+  CS: 'ces',
+  DA: 'dan',
+  EL: 'ell',
+  ET: 'est',
+  FI: 'fin',
+  HU: 'hun',
+  LT: 'lit',
+  LV: 'lav',
+  MT: 'mlt',
+  RO: 'ron',
+  SK: 'slk',
+  SL: 'slv',
+  SV: 'swe',
+  BG: 'bul',
+  HR: 'hrv',
+  GA: 'gle',
+};
+
 /**
  * Namespace of actual EuroVoc concepts, the only concepts
  * `cdm:work_is_about_concept_eurovoc` binds. CELLAR's skos:Concept space also holds

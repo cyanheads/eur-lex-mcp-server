@@ -25,6 +25,7 @@ import { bestCpuMs, CPU_TIMED_TEST_TIMEOUT_MS } from '../helpers/cpu-time.js';
 
 // --- Service mock ---
 const mockQuery = vi.fn();
+const mockFetchIdentifiersNotice = vi.fn();
 vi.mock('@/services/cellar-sparql/cellar-sparql-service.js', () => ({
   getCellarSparqlService: () => ({ query: mockQuery }),
   CellarSparqlService: {
@@ -33,6 +34,12 @@ vi.mock('@/services/cellar-sparql/cellar-sparql-service.js', () => ({
     parseBoolean: (lexical: string | undefined) =>
       lexical === '1' ? true : lexical === '0' ? false : undefined,
   },
+}));
+vi.mock('@/services/eurlex-content/eurlex-content-service.js', async (importOriginal) => ({
+  ...(await importOriginal()),
+  getEurLexContentService: () => ({
+    fetchIdentifiersNotice: mockFetchIdentifiersNotice,
+  }),
 }));
 
 /**
@@ -75,6 +82,8 @@ const contentText = (result: { content: unknown[] }) =>
 describe('eurlex_lookup_celex', () => {
   beforeEach(() => {
     mockQuery.mockReset();
+    mockFetchIdentifiersNotice.mockReset();
+    mockFetchIdentifiersNotice.mockResolvedValue({ kind: 'not_found' });
   });
 
   // --- Happy paths ---
@@ -4072,6 +4081,8 @@ describe('eurlex_lookup_celex', () => {
 describe('eurlex_lookup_celex CELLAR failures', () => {
   beforeEach(() => {
     mockQuery.mockReset();
+    mockFetchIdentifiersNotice.mockReset();
+    mockFetchIdentifiersNotice.mockResolvedValue({ kind: 'not_found' });
   });
 
   it.each([
@@ -4117,6 +4128,8 @@ describe('eurlex_lookup_celex sparql_timeout recovery (#177)', () => {
 
   beforeEach(() => {
     mockQuery.mockReset();
+    mockFetchIdentifiersNotice.mockReset();
+    mockFetchIdentifiersNotice.mockResolvedValue({ kind: 'not_found' });
   });
 
   /** The wire error data and content[] text of one lookup. */
@@ -4305,6 +4318,8 @@ describe('eurlex_lookup_celex reads every row of the resolved work (#197, #202)'
 
   beforeEach(() => {
     mockQuery.mockReset();
+    mockFetchIdentifiersNotice.mockReset();
+    mockFetchIdentifiersNotice.mockResolvedValue({ kind: 'not_found' });
   });
 
   describe('a single-typed work (characterization)', () => {
@@ -4991,4 +5006,152 @@ describe('eurlex_lookup_celex blank and padded identifier (#223)', () => {
     },
     0,
   );
+});
+
+describe('consolidated version partial SPARQL replicas (#295)', () => {
+  const lit = (value: string) => ({ type: 'literal', value });
+  const iri = (value: string) => ({ type: 'uri', value });
+  const PARTIAL_WORK =
+    'http://publications.europa.eu/resource/cellar/25ae2154-fe55-11f1-b38b-01aa75ed71a1';
+  const ECB_WORK =
+    'http://publications.europa.eu/resource/cellar/700327e1-8af4-437d-bea8-2c575008e4e0';
+  const TITLE =
+    'Regulation (EU) 2023/1542 of the European Parliament and of the Council of 12 July 2023';
+
+  beforeEach(() => {
+    mockQuery.mockReset();
+    mockFetchIdentifiersNotice.mockReset();
+    mockFetchIdentifiersNotice.mockResolvedValue({ kind: 'not_found' });
+  });
+
+  it('resolves a partial consolidated replica by CELEX and percent-encoded CELEX with fallback date and type on both surfaces', async () => {
+    mockQuery.mockImplementation(async (sparql: string) => {
+      if (
+        sparql.includes(
+          '<http://www.w3.org/2002/07/owl#sameAs> <http://publications.europa.eu/resource/celex/02023R1542-20261111>',
+        ) &&
+        sparql.includes('cdm:act_consolidated_date')
+      ) {
+        return [
+          {
+            work: iri(PARTIAL_WORK),
+            celexNumber: lit('02023R1542-20261111'),
+            canonicalAlias: iri('http://publications.europa.eu/resource/celex/02023R1542-20261111'),
+            consDate: lit('2026-11-11'),
+            baseInForce: lit('1'),
+            title: lit(TITLE),
+          },
+        ];
+      }
+      if (
+        sparql.includes(
+          '<http://www.w3.org/2002/07/owl#sameAs> <http://publications.europa.eu/resource/celex/02014D0029%2801%29-20170822>',
+        ) &&
+        sparql.includes('cdm:act_consolidated_date')
+      ) {
+        return [
+          {
+            work: iri(ECB_WORK),
+            celexNumber: lit('02014D0029(01)-20170822'),
+            canonicalAlias: iri(
+              'http://publications.europa.eu/resource/celex/02014D0029%2801%29-20170822',
+            ),
+            consDate: lit('2017-08-22'),
+            baseInForce: lit('0'),
+            title: lit('Decision of the European Central Bank'),
+          },
+        ];
+      }
+      return [];
+    });
+
+    const batteries = await runToolContract(eurlex_lookup_celex, {
+      identifier: '02023R1542-20261111',
+    });
+    expect(batteries.isError).toBeFalsy();
+    expect(batteries.structuredContent).toEqual({
+      found: true,
+      work_uri: PARTIAL_WORK,
+      celex_number: '02023R1542-20261111',
+      resource_type: 'Consolidated Text',
+      date: '2026-11-11',
+      in_force: true,
+      title: TITLE,
+    });
+    const text = batteries.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+    expect(text).toContain('**Type:** Consolidated Text');
+    expect(text).toContain('**Date:** 2026-11-11');
+    expect(text).toContain('**In Force:** true');
+    expect(mockQuery).toHaveBeenCalledTimes(1);
+
+    mockQuery.mockClear();
+    const ecb = await runToolContract(eurlex_lookup_celex, {
+      identifier: '02014D0029(01)-20170822',
+    });
+    expect(ecb.structuredContent).toMatchObject({
+      found: true,
+      work_uri: ECB_WORK,
+      celex_number: '02014D0029(01)-20170822',
+      resource_type: 'Consolidated Text',
+      date: '2017-08-22',
+      in_force: false,
+    });
+    expect(mockQuery).toHaveBeenCalledTimes(1);
+  });
+
+  it('resolves a partial consolidated replica by ELI URI with decoded CELEX, fallback date, and Consolidated Text type', async () => {
+    mockQuery.mockImplementation(async (sparql: string) => {
+      if (
+        sparql.includes(
+          '<http://www.w3.org/2002/07/owl#sameAs> <http://publications.europa.eu/resource/eli/dec/2014/477/2017-08-22>',
+        ) &&
+        sparql.includes('cdm:act_consolidated_date')
+      ) {
+        return [
+          {
+            work: iri(ECB_WORK),
+            celexNumber: lit('02014D0029%2801%29-20170822'),
+            consDate: lit('2017-08-22'),
+            baseInForce: lit('0'),
+            title: lit('Decision of the European Central Bank'),
+          },
+        ];
+      }
+      return [];
+    });
+
+    const response = await runToolContract(eurlex_lookup_celex, {
+      identifier: 'http://data.europa.eu/eli/dec/2014/477/2017-08-22',
+    });
+    expect(response.isError).toBeFalsy();
+    expect(response.structuredContent).toEqual({
+      found: true,
+      work_uri: ECB_WORK,
+      celex_number: '02014D0029(01)-20170822',
+      resource_type: 'Consolidated Text',
+      date: '2017-08-22',
+      in_force: false,
+      title: 'Decision of the European Central Bank',
+    });
+    const text = response.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+    expect(text).toContain('**CELEX:** 02014D0029(01)-20170822');
+    expect(text).toContain('**Type:** Consolidated Text');
+    expect(text).toContain('**Date:** 2017-08-22');
+    expect(mockQuery).toHaveBeenCalledTimes(1);
+  });
+
+  it('characterization: keeps non-consolidated copy/summary aliases rejected and sends no consolidated alias arm', async () => {
+    mockQuery.mockResolvedValue([]);
+    for (const copyAlias of [
+      '62025CC0391_1',
+      '62012CJ0131_SUM',
+      '62022TJ0181_1',
+      '62022TJ0181_EXT',
+    ]) {
+      mockQuery.mockClear();
+      const res = await runToolContract(eurlex_lookup_celex, { identifier: copyAlias });
+      expect(res.structuredContent).toMatchObject({ found: false });
+      expect(mockQuery.mock.calls[0]?.[0]).not.toContain('cdm:act_consolidated_date');
+    }
+  });
 });

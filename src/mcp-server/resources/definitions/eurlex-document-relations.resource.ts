@@ -17,7 +17,12 @@ import {
   traverseRelations,
   treatyVersionCelex,
 } from '@/services/cellar-sparql/relation-traversal.js';
-import { resolveCelexWorks } from '@/services/cellar-sparql/work-resolution.js';
+import {
+  PARTIAL_METADATA_NOTICE,
+  resolveCelexViaNotice,
+  resolveCelexWorks,
+} from '@/services/cellar-sparql/work-resolution.js';
+import { getEurLexContentService } from '@/services/eurlex-content/eurlex-content-service.js';
 
 /**
  * Per-type, per-direction relation cap for the summary resource. This resource is
@@ -94,14 +99,34 @@ export const eurlex_document_relations_resource = resource(
       const works = addressable
         ? await resolveCelexWorks(svc, [celexNumber, ...versionCelex], ctx)
         : new Map<string, string>();
-      const workUri = works.get(celexNumber);
+      let workUri = works.get(celexNumber);
+      let partialMetadata = false;
       if (!workUri) {
-        // A CELEX one numbering convention away from a held CELEX names it (#196).
-        const miss = celexMissError(
-          `No CELLAR work found for CELEX: ${celexNumber}`,
-          addressable ? await findHeldCelex(svc, celexNumber, ctx) : { kind: 'none' },
-        );
-        throw ctx.fail('not_found', miss.message, { celexNumber, ...miss.data }, miss.options);
+        // #296 Step 1–2: before findHeldCelex, check CELLAR's identifiers notice on a CELEX miss.
+        let resolverUnchecked: string | undefined;
+        if (addressable) {
+          const fallback = await resolveCelexViaNotice(
+            svc,
+            getEurLexContentService(),
+            celexNumber,
+            ctx,
+          );
+          if (fallback.kind === 'full' || fallback.kind === 'partial') {
+            workUri = fallback.workUri;
+            partialMetadata = fallback.kind === 'partial';
+          } else if (fallback.kind === 'unchecked') {
+            resolverUnchecked = fallback.sentence;
+          }
+        }
+        if (!workUri) {
+          // A CELEX one numbering convention away from a held CELEX names it (#196).
+          const miss = celexMissError(
+            `No CELLAR work found for CELEX: ${celexNumber}`,
+            addressable ? await findHeldCelex(svc, celexNumber, ctx) : { kind: 'none' },
+            resolverUnchecked,
+          );
+          throw ctx.fail('not_found', miss.message, { celexNumber, ...miss.data }, miss.options);
+        }
       }
 
       // Summarize all relation types via the shared traversal — one query per
@@ -147,6 +172,7 @@ export const eurlex_document_relations_resource = resource(
         relations,
         total: relations.length,
         truncated: hasMore,
+        ...(partialMetadata ? { notice: PARTIAL_METADATA_NOTICE } : {}),
         // The tool reads the same newest-first order per type and direction, so its
         // offset continues every arm where this summary stopped (#183).
         ...(hasMore

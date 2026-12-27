@@ -65,6 +65,8 @@ import { queryRoles, roles } from '../helpers/query-roles.js';
 // --- Service mocks ---
 const mockSparqlQuery = vi.fn();
 const mockFetchContent = vi.fn();
+const mockFetchIdentifiersNotice = vi.fn();
+const mockFetchIdentifiersNoticeByWorkUri = vi.fn();
 
 vi.mock('@/services/cellar-sparql/cellar-sparql-service.js', () => ({
   getCellarSparqlService: () => ({ query: mockSparqlQuery }),
@@ -82,7 +84,11 @@ vi.mock('@/services/cellar-sparql/cellar-sparql-service.js', () => ({
 
 vi.mock('@/services/eurlex-content/eurlex-content-service.js', async (importOriginal) => ({
   ...(await importOriginal()),
-  getEurLexContentService: () => ({ fetchContent: mockFetchContent }),
+  getEurLexContentService: () => ({
+    fetchContent: mockFetchContent,
+    fetchIdentifiersNotice: mockFetchIdentifiersNotice,
+    fetchIdentifiersNoticeByWorkUri: mockFetchIdentifiersNoticeByWorkUri,
+  }),
 }));
 
 /** The queries a metadata read of a legislative CELEX sends (#109, #173, #180, #188, #242). */
@@ -110,6 +116,7 @@ function makeMetaBinding(opts: {
   author?: string;
   legalBasis?: string;
   eurovoc?: string;
+  ownCelex?: string | null;
 }): Record<string, { type: string; value: string }> {
   const b: Record<string, { type: string; value: string }> = {
     celexNumber: { type: 'literal', value: opts.celex },
@@ -118,6 +125,9 @@ function makeMetaBinding(opts: {
       value: opts.workUri ?? `http://publications.europa.eu/resource/cellar/${opts.celex}`,
     },
   };
+  if (opts.ownCelex !== null) {
+    b.ownCelex = { type: 'literal', value: opts.ownCelex ?? opts.celex };
+  }
   if (opts.type) b.type = { type: 'uri', value: opts.type };
   if (opts.date) b.date = { type: 'literal', value: opts.date };
   if (opts.title) b.title = { type: 'literal', value: opts.title };
@@ -132,6 +142,10 @@ describe('eurlex_get_document', () => {
   beforeEach(() => {
     mockSparqlQuery.mockReset();
     mockFetchContent.mockReset();
+    mockFetchIdentifiersNotice.mockReset();
+    mockFetchIdentifiersNotice.mockResolvedValue({ kind: 'not_found' });
+    mockFetchIdentifiersNoticeByWorkUri.mockReset();
+    mockFetchIdentifiersNoticeByWorkUri.mockResolvedValue({ kind: 'not_found' });
   });
 
   // --- Happy path: full metadata + content ---
@@ -2869,7 +2883,11 @@ describe('eurlex_get_document', () => {
   describe('the final part and trailing notes end no section (#153)', () => {
     const serve = (celex: string, content: string, format: string, language = 'EN') => {
       mockSparqlQuery.mockImplementation(async (q: string) =>
-        isResolutionQuery(q) ? resolutionRows(q) : [makeMetaBinding({ celex })],
+        isResolutionQuery(q)
+          ? resolutionRows(q)
+          : isConsolidationLookup(q)
+            ? [{ requested: { type: 'uri', value: `${CELLAR}${celex}` } }]
+            : [makeMetaBinding({ celex })],
       );
       mockFetchContent.mockResolvedValue({ content, contentAvailable: true, format, language });
     };
@@ -2995,7 +3013,11 @@ describe('eurlex_get_document', () => {
   describe('headings inside an annex are not the act’s own (#157)', () => {
     const serve = (celex: string, content: string, format: string, sourceHtml?: string) => {
       mockSparqlQuery.mockImplementation(async (q: string) =>
-        isResolutionQuery(q) ? resolutionRows(q) : [makeMetaBinding({ celex })],
+        isResolutionQuery(q)
+          ? resolutionRows(q)
+          : isConsolidationLookup(q)
+            ? [{ requested: { type: 'uri', value: `${CELLAR}${celex}` } }]
+            : [makeMetaBinding({ celex })],
       );
       mockFetchContent.mockResolvedValue({
         content,
@@ -3106,7 +3128,11 @@ describe('eurlex_get_document', () => {
     /** Serve a body as the content service does: Markdown with its cached structure. */
     const serve = (celex: string, content: string, format: string, sourceHtml?: string) => {
       mockSparqlQuery.mockImplementation(async (q: string) =>
-        isResolutionQuery(q) ? resolutionRows(q) : [makeMetaBinding({ celex })],
+        isResolutionQuery(q)
+          ? resolutionRows(q)
+          : isConsolidationLookup(q)
+            ? [{ requested: { type: 'uri', value: `${CELLAR}${celex}` } }]
+            : [makeMetaBinding({ celex })],
       );
       mockFetchContent.mockResolvedValue({
         content,
@@ -4468,13 +4494,14 @@ describe('eurlex_get_document', () => {
       expect(result.work_uri).toBe(`${CELLAR}32016R0679`);
     });
 
-    it('types both the requested and the served CELEX on the resolve "current_consolidated" path', async () => {
+    it('types the requested CELEX and reuses the consolidation work URI on the resolve "current_consolidated" path', async () => {
       const ctx = createMockContext({ errors: eurlex_get_document.errors });
       mockSparqlQuery.mockImplementation(async (q: string) => {
         if (q.includes('act_consolidated_based_on')) {
           return [
             {
               baseWork: { type: 'uri', value: `${CELLAR}32016R0679` },
+              current: { type: 'uri', value: `${CELLAR}02016R0679-20160504` },
               currentCelex: { type: 'literal', value: '02016R0679-20160504' },
               currentDate: { type: 'literal', value: '2016-05-04' },
             },
@@ -4492,9 +4519,8 @@ describe('eurlex_get_document', () => {
 
       const queries = mockSparqlQuery.mock.calls.map((c) => c[0] as string);
       expect(queries[0]).toContain('cdm:resource_legal_id_celex "32016R0679"^^xsd:string .');
-      expect(queries.find(isResolutionQuery)).toContain(
-        'VALUES ?celexNumber { "02016R0679-20160504"^^xsd:string }',
-      );
+      // One-read contract (#295): current.workUri skips a second resolveCelexWorks query.
+      expect(queries.filter(isResolutionQuery)).toEqual([]);
       // The consolidation's own identity and ELI come from its work; its act metadata
       // from the base act's work (#110): the core and citation queries name both, and
       // the procedure lookup (#180) the base act's alone.
@@ -5010,36 +5036,18 @@ describe('eurlex_get_document', () => {
       expect(queryRoles(queries)).toEqual(METADATA_ROLES);
     });
 
-    it('#109: a consolidated-CELEX request runs its lookup concurrently with CELEX resolution', async () => {
-      let markLookup!: () => void;
-      const lookupIssued = new Promise<void>((resolve) => {
-        markLookup = resolve;
-      });
-      mockSparqlQuery.mockImplementation(async (q: string) => {
-        if (isConsolidationLookup(q)) markLookup();
-        if (isResolutionQuery(q)) {
-          // Resolution completes only once the lookup is already in flight.
-          await Promise.race([
-            lookupIssued,
-            new Promise((_, reject) =>
-              setTimeout(
-                () => reject(new Error('lookup was not issued alongside resolution')),
-                200,
-              ),
-            ),
-          ]);
-        }
-        return fakeConsolidationCellar(q);
-      });
+    it('#109/#295: a consolidated-CELEX request resolves in one consolidation lookup without a separate CELEX resolution query', async () => {
+      mockSparqlQuery.mockImplementation(fakeConsolidationCellar);
 
       const result = await runToolContract(eurlex_get_document, {
         celex_number: '02024R1689-20240712',
         content_mode: 'metadata_only',
       });
       expect(result.isError).toBeFalsy();
-      // A consolidated text is corrected by no corrigendum, so none is read (#242).
+      // A consolidated text is corrected by no corrigendum (#242) and resolves in
+      // findConsolidation alone without a second resolveCelexWorks query (#295).
       expect(queryRoles(mockSparqlQuery.mock.calls.map((c) => c[0] as string))).toEqual(
-        METADATA_ROLES.filter((role) => role !== 'corrigenda'),
+        METADATA_ROLES.filter((role) => role !== 'corrigenda' && role !== 'resolution'),
       );
     });
 
@@ -6548,7 +6556,7 @@ describe('eurlex_get_document', () => {
     const cellar = async (query: string) => {
       if (isResolutionQuery(query)) return resolutionRows(query);
       for (const [work, celexes] of Object.entries(WORKS)) {
-        if (query.includes(`<${work}> cdm:resource_legal_id_celex`)) {
+        if (query.includes(`<${work}> cdm:resource_legal_id_celex ?celexValue`)) {
           return derefRows(query, celexes);
         }
         // The probe for a CDM work (#228): each of these is typed cdm:work.
@@ -6843,7 +6851,21 @@ describe('eurlex_get_document', () => {
       ).toBe(true);
     });
 
-    it.each(['xx', 'slo', 'SLO', '', 'en-GB'])(
+    it('treats blank language "" as unset and defaults to EN via read-only blank_as_absent', async () => {
+      mockSparqlQuery.mockResolvedValue([makeMetaBinding({ celex: '32008L0120' })]);
+
+      const result = await runToolContract(eurlex_get_document, {
+        celex_number: '32008L0120',
+        language: '',
+        content_mode: 'metadata_only',
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({ language: 'EN' });
+      expect(contentText(result)).toContain('**Language:** EN');
+    });
+
+    it.each(['xx', 'slo', 'SLO', '   ', 'en-GB'])(
       'still rejects language %j, naming the 24 codes',
       async (language) => {
         const result = await runToolContract(eurlex_get_document, {
@@ -7297,7 +7319,12 @@ describe('eurlex_get_document', () => {
           'FR',
           frHtml,
         );
-        mockSparqlQuery.mockResolvedValue([makeMetaBinding({ celex: '02013L0036-20260111' })]);
+        mockSparqlQuery.mockResolvedValue([
+          {
+            ...makeMetaBinding({ celex: '02013L0036-20260111' }),
+            requested: { type: 'uri', value: `${CELLAR}02013L0036-20260111` },
+          },
+        ]);
         mockFetchContent.mockResolvedValue({
           content: md,
           contentAvailable: true,
@@ -8841,7 +8868,11 @@ describe('eurlex_get_document selection Body line after a cap cut, and outline g
       language = 'EN',
     ) => {
       mockSparqlQuery.mockImplementation(async (q: string) =>
-        isResolutionQuery(q) ? resolutionRows(q) : [makeMetaBinding({ celex })],
+        isResolutionQuery(q)
+          ? resolutionRows(q)
+          : isConsolidationLookup(q)
+            ? [{ requested: { type: 'uri', value: `${CELLAR}${celex}` } }]
+            : [makeMetaBinding({ celex })],
       );
       mockFetchContent.mockResolvedValue({
         content,
@@ -9043,6 +9074,254 @@ describe('eurlex_get_document selection Body line after a cap cut, and outline g
         select: { chapters: 'I', articles: '17' },
       });
       expect(ok.notice).toBeUndefined();
+    });
+  });
+
+  // --- #295: consolidated version partial SPARQL replicas ---
+
+  describe('consolidated version partial SPARQL replicas (#295)', () => {
+    const literal = (value: string) => ({ type: 'literal', value });
+    const uri = (value: string) => ({ type: 'uri', value });
+    const PARTIAL_ROLES_CURRENT = roles(
+      'consolidation',
+      'core',
+      'citation',
+      'agents',
+      'legal_basis',
+      'eurovoc',
+      'procedures',
+      'date_amendments',
+      'unmerged_amendments',
+    );
+    const PARTIAL_ROLES_UNLINKED = roles(
+      'consolidation',
+      'core',
+      'citation',
+      'agents',
+      'legal_basis',
+      'eurovoc',
+      'procedures',
+      'date_amendments',
+    );
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-12-27T12:00:00Z'));
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    const sent = () => mockSparqlQuery.mock.calls.map((c) => c[0] as string);
+    const textOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+      result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+
+    it('resolve "current_consolidated" on 32023R1542 serves partial 02023R1542-20261111 with full metadata in 9 queries (no second resolveCelexWorks)', async () => {
+      mockSparqlQuery.mockImplementation(fakeConsolidationCellar);
+      const response = await runToolContract(eurlex_get_document, {
+        celex_number: '32023R1542',
+        resolve: 'current_consolidated',
+        content_mode: 'metadata_only',
+      });
+
+      expect(response.isError).toBeFalsy();
+      const structured = eurlex_get_document.output.parse(response.structuredContent);
+      expect(structured).toMatchObject({
+        celex_number: '02023R1542-20261111',
+        requested_celex: '32023R1542',
+        work_uri: WORK.batteriesPartialCons,
+        base_act_celex: '32023R1542',
+        date: '2026-11-11',
+        resource_type: 'Consolidated Text',
+        eli: 'http://data.europa.eu/eli/reg/2023/1542/2026-11-11',
+        in_force: true,
+        is_superseded: false,
+        current_consolidated_celex: '02023R1542-20261111',
+        consolidated_as_of: '2026-11-11',
+        oj_reference: 'OJ L 191, 28.7.2023, p. 1–117',
+      });
+      const text = textOf(response);
+      expect(text).toContain('## 02023R1542-20261111');
+      expect(text).toContain('**Date:** 2026-11-11');
+      expect(text).toContain('**Type:** Consolidated Text');
+      expect(text).toContain('**ELI:** http://data.europa.eu/eli/reg/2023/1542/2026-11-11');
+      expect(text).toContain('**Base act:** 32023R1542');
+      // One findConsolidation + 8 metadata queries = 9 queries total; ZERO resolution query.
+      expect(queryRoles(sent())).toEqual(PARTIAL_ROLES_CURRENT);
+    });
+
+    it('fetches partial 02023R1542-20261111 and percent-encoded 02014D0029(01)-20170822 directly by celex_number without re-resolving', async () => {
+      mockSparqlQuery.mockImplementation(fakeConsolidationCellar);
+      const batteries = await runToolContract(eurlex_get_document, {
+        celex_number: '02023R1542-20261111',
+        content_mode: 'metadata_only',
+      });
+      expect(batteries.isError).toBeFalsy();
+      expect(eurlex_get_document.output.parse(batteries.structuredContent)).toMatchObject({
+        celex_number: '02023R1542-20261111',
+        work_uri: WORK.batteriesPartialCons,
+        base_act_celex: '32023R1542',
+        date: '2026-11-11',
+        resource_type: 'Consolidated Text',
+        eli: 'http://data.europa.eu/eli/reg/2023/1542/2026-11-11',
+        is_superseded: false,
+      });
+      expect(queryRoles(sent())).toEqual(PARTIAL_ROLES_CURRENT);
+
+      mockSparqlQuery.mockClear();
+      const ecb = await runToolContract(eurlex_get_document, {
+        celex_number: '02014D0029(01)-20170822',
+        content_mode: 'metadata_only',
+      });
+      expect(ecb.isError).toBeFalsy();
+      expect(eurlex_get_document.output.parse(ecb.structuredContent)).toMatchObject({
+        celex_number: '02014D0029(01)-20170822',
+        work_uri: WORK.ecbSupervisoryPartialCons,
+        base_act_celex: '32014D0029(01)',
+        date: '2017-08-22',
+        resource_type: 'Consolidated Text',
+        eli: 'http://data.europa.eu/eli/dec/2014/477/2017-08-22',
+        in_force: false,
+      });
+      expect(queryRoles(sent())).toEqual(PARTIAL_ROLES_CURRENT);
+    });
+
+    it('fetches an unlinked partial consolidated replica by celex_number and keeps future-dated partial versions pending', async () => {
+      mockSparqlQuery.mockImplementation(fakeConsolidationCellar);
+      const unlinked = await runToolContract(eurlex_get_document, {
+        celex_number: '02097R9997-20260101',
+        content_mode: 'metadata_only',
+      });
+      expect(unlinked.isError).toBeFalsy();
+      const unlinkedOut = eurlex_get_document.output.parse(unlinked.structuredContent);
+      expect(unlinkedOut).toMatchObject({
+        celex_number: '02097R9997-20260101',
+        work_uri: WORK.unlinkedPartialCons,
+        date: '2026-01-01',
+        resource_type: 'Consolidated Text',
+        eli: 'http://data.europa.eu/eli/reg/2097/9997/2026-01-01',
+      });
+      expect(unlinkedOut).not.toHaveProperty('base_act_celex');
+      expect(queryRoles(sent())).toEqual(PARTIAL_ROLES_UNLINKED);
+
+      mockSparqlQuery.mockClear();
+      const pending = await runToolContract(eurlex_get_document, {
+        celex_number: '32019R2072',
+        resolve: 'current_consolidated',
+        content_mode: 'metadata_only',
+      });
+      expect(pending.isError).toBeFalsy();
+      expect(pending.structuredContent).toMatchObject({
+        celex_number: '32019R2072',
+        notice:
+          'No consolidated version of 32019R2072 is in effect yet (02019R2072-20301202 applies from 2030-12-02), so resolve "current_consolidated" served the base act.',
+      });
+    });
+
+    it('fetches a partial consolidated replica by eli_uri and by bare work_uri without a second resolveCelexWorks', async () => {
+      mockSparqlQuery.mockImplementation(async (q: string) => {
+        if (q.includes('cdm:resource_legal_eli') && q.includes('reg/2023/1542/2026-11-11')) {
+          if (
+            q.includes(
+              '<http://www.w3.org/2002/07/owl#sameAs> <http://publications.europa.eu/resource/eli/reg/2023/1542/2026-11-11>',
+            ) &&
+            q.includes('cdm:act_consolidated_date')
+          ) {
+            return [
+              {
+                work: uri(WORK.batteriesPartialCons),
+                celexNumber: literal('02023R1542-20261111'),
+                consDate: literal('2026-11-11'),
+                baseInForce: literal('1'),
+              },
+            ];
+          }
+          return [];
+        }
+        if (q.includes('AS ?celexCount') && q.includes(`<${WORK.batteriesPartialCons}>`)) {
+          const readsCons =
+            q.includes('cdm:act_consolidated_date') &&
+            q.includes('AS ?celexAlias)') &&
+            q.includes('AS ?consDate)');
+          return [
+            {
+              celexCount: literal('0'),
+              ...(readsCons
+                ? {
+                    celexAlias: literal(
+                      'http://publications.europa.eu/resource/celex/02023R1542-20261111',
+                    ),
+                    consDate: literal('2026-11-11'),
+                  }
+                : {}),
+            },
+          ];
+        }
+        return fakeConsolidationCellar(q);
+      });
+
+      const byEli = await runToolContract(eurlex_get_document, {
+        eli_uri: 'http://data.europa.eu/eli/reg/2023/1542/2026-11-11',
+        content_mode: 'metadata_only',
+      });
+      expect(byEli.isError).toBeFalsy();
+      expect(eurlex_get_document.output.parse(byEli.structuredContent)).toMatchObject({
+        celex_number: '02023R1542-20261111',
+        work_uri: WORK.batteriesPartialCons,
+        base_act_celex: '32023R1542',
+        date: '2026-11-11',
+        resource_type: 'Consolidated Text',
+        eli: 'http://data.europa.eu/eli/reg/2023/1542/2026-11-11',
+      });
+      expect(sent().filter(isResolutionQuery)).toEqual([]);
+
+      mockSparqlQuery.mockClear();
+      const byWork = await runToolContract(eurlex_get_document, {
+        work_uri: WORK.batteriesPartialCons,
+        content_mode: 'metadata_only',
+      });
+      expect(byWork.isError).toBeFalsy();
+      expect(eurlex_get_document.output.parse(byWork.structuredContent)).toMatchObject({
+        celex_number: '02023R1542-20261111',
+        work_uri: WORK.batteriesPartialCons,
+        base_act_celex: '32023R1542',
+        date: '2026-11-11',
+        resource_type: 'Consolidated Text',
+      });
+      expect(queryRoles(sent())).toEqual(roles('work_dereference', ...PARTIAL_ROLES_CURRENT));
+    });
+
+    it('resolve "current_consolidated" miss recovery reuses held.current.workUri without a resolveCelexWorks query', async () => {
+      mockSparqlQuery.mockImplementation(async (q: string) => {
+        if (q.includes('VALUES ?baseCelex')) {
+          return [
+            {
+              baseCelex: literal('32023R1542'),
+              baseWorkUri: literal(WORK.batteries),
+              carriesCore: literal('1'),
+              current: literal(`2026-11-11|02023R1542-20261111|${WORK.batteriesPartialCons}`),
+              inEffect: literal(''),
+            },
+          ];
+        }
+        return fakeConsolidationCellar(q);
+      });
+
+      const response = await runToolContract(eurlex_get_document, {
+        celex_number: '02023R1542-20200101',
+        resolve: 'current_consolidated',
+        content_mode: 'metadata_only',
+      });
+      expect(response.isError).toBeFalsy();
+      expect(eurlex_get_document.output.parse(response.structuredContent)).toMatchObject({
+        celex_number: '02023R1542-20261111',
+        requested_celex: '02023R1542-20200101',
+        work_uri: WORK.batteriesPartialCons,
+        base_act_celex: '32023R1542',
+        date: '2026-11-11',
+        resource_type: 'Consolidated Text',
+      });
+      expect(sent().filter(isResolutionQuery)).toEqual([]);
     });
   });
 });

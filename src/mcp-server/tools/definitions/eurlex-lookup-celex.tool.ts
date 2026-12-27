@@ -22,11 +22,16 @@ import {
 } from '@/services/cellar-sparql/cellar-sparql-service.js';
 import {
   CELEX_PATTERN,
+  CONS_TEXT_RESOURCE_TYPE_URI,
+  celexAliasUri,
   celexLiteral,
+  deriveCelexFromEli,
+  eliMatchesNotice,
   escapeSparqlLiteral,
   extractCelex,
   isEliUri,
   isPrefixedCaseNumber,
+  isSafeSparqlIri,
   normalizeCelex,
   normalizeEli,
   resolveEliToWork,
@@ -57,16 +62,24 @@ import {
 } from '@/services/cellar-sparql/preparatory-reference.js';
 import {
   currentTreatyArticleCelex,
+  isConsolidatedCelex,
   type LisbonTreaty,
+  SOURCE_CELEX_MAX_LENGTH,
 } from '@/services/cellar-sparql/relation-traversal.js';
 import { cellarDate, UNDATED_PLACEHOLDER } from '@/services/cellar-sparql/sort-window.js';
 import type { SparqlBinding } from '@/services/cellar-sparql/types.js';
 import {
   canonicalAliasPattern,
   columnValues,
+  combineUncheckedDisclosures,
   isCanonicalRow,
+  PARTIAL_METADATA_NOTICE,
+  type PerWorkColumns,
+  resolveCelexViaNotice,
   resolvedWorkRows,
+  verifyNoticeWork,
 } from '@/services/cellar-sparql/work-resolution.js';
+import { getEurLexContentService } from '@/services/eurlex-content/eurlex-content-service.js';
 
 /**
  * Detect CELEX number format, using the same structural floor the CELEX-typed
@@ -547,6 +560,39 @@ SELECT ?work ?celexNumber ?type ?date ?ecli ?canonicalAlias ?title ${IN_FORCE_VA
 function buildCelexQuery(celex: string, alternatives: readonly string[] = []): string {
   const literal = celexLiteral(celex);
   const several = alternatives.length > 0;
+  if (!several && isConsolidatedCelex(celex)) {
+    const aliasUri = celexAliasUri(celex);
+    const safeAlias = isSafeSparqlIri(aliasUri) ? aliasUri : undefined;
+    const match = safeAlias
+      ? `{
+    SELECT DISTINCT ?work ?canonicalAlias WHERE {
+      {
+        ?work cdm:resource_legal_id_celex ${literal} .
+        ${canonicalAliasPattern(literal)}
+      }
+      UNION
+      {
+        ?work <http://www.w3.org/2002/07/owl#sameAs> <${safeAlias}> ;
+          cdm:act_consolidated_date ?_consDateCheck .
+        BIND(<${safeAlias}> AS ?canonicalAlias)
+      }
+    }
+  }
+  BIND(${literal} AS ?celexNumber)`
+      : `?work cdm:resource_legal_id_celex ${literal} .
+  BIND(${literal} AS ?celexNumber)
+  ${canonicalAliasPattern(literal)}`;
+    return `
+SELECT DISTINCT ?work ?celexNumber ?type ?date ?consDate ?ecli ?canonicalAlias ?title ${IN_FORCE_VARIABLES.join(' ')} WHERE {
+  ${match}
+  OPTIONAL { ?work cdm:act_consolidated_date ?consDate . }
+  OPTIONAL { ?work cdm:work_has_resource-type ?type . }
+  OPTIONAL { ?work cdm:work_date_document ?date . }
+  OPTIONAL { ?work cdm:case-law_ecli ?ecli . }
+  ${ENGLISH_TITLE_PATTERN}
+  ${IN_FORCE_PATTERNS.join('\n  ')}
+} LIMIT 100`;
+  }
   const match = several
     ? `VALUES ?celexNumber { ${[celex, ...alternatives].map((c) => celexLiteral(c)).join(' ')} }
   ?work cdm:resource_legal_id_celex ?celexNumber .`
@@ -590,6 +636,22 @@ function selectEcliCelexRows(bindings: SparqlBinding[], exactEcli: string): Spar
   const [lowest] = candidates.map(celex).sort();
   return candidates.filter((b) => celex(b) === lowest);
 }
+
+/**
+ * Metadata columns read in the same Step 2 `<workUri>` SPARQL verification query on
+ * a CELEX or ELI miss so fallback costs zero extra SPARQL round trips (#296).
+ */
+const LOOKUP_PER_WORK_COLUMNS: PerWorkColumns = {
+  variables: ['?type', '?date', '?consDate', '?ecli', '?title', ...IN_FORCE_VARIABLES],
+  patterns: [
+    'OPTIONAL { ?work cdm:work_has_resource-type ?type . }',
+    'OPTIONAL { ?work cdm:work_date_document ?date . }',
+    'OPTIONAL { ?work cdm:act_consolidated_date ?consDate . }',
+    'OPTIONAL { ?work cdm:case-law_ecli ?ecli . }',
+    ENGLISH_TITLE_PATTERN,
+    ...IN_FORCE_PATTERNS,
+  ],
+};
 
 /**
  * The `sparql_timeout` recovery's next move at a step only a form other than a
@@ -848,6 +910,11 @@ export const eurlex_lookup_celex = tool('eurlex_lookup_celex', {
     let ecli: string | undefined;
     // Explain a Decision filed under B, including a different act with the same numbers (#244).
     let filedUnderB: string | undefined;
+    // #296: fallback work/CELEX recovered via identifiers notice + Step 2 SPARQL check.
+    let fallbackWorkUri: string | undefined;
+    let fallbackCelex: string | undefined;
+    let partialMetadata = false;
+    let resolverUnchecked: string | undefined;
     if (effectiveType === 'celex') {
       /**
        * An ECLI names the case, not one copy of it: the canonical work can carry none
@@ -895,6 +962,50 @@ export const eurlex_lookup_celex = tool('eurlex_lookup_celex', {
       rows = resolvedWorkRows(celexRows);
       const [caseEcli] = columnValues(celexRows, 'ecli');
       ecli = CellarSparqlService.bindingValue(rows[0], 'ecli') ?? caseEcli;
+
+      if (rows.length === 0) {
+        // #296 Step 1–2: before findHeldCelex, check CELLAR's identifiers notice for
+        // each CELEX candidate not already rejected on title confirmation.
+        const allCandidates = [identifier, ...alternativeCelex];
+        const toCheck = allCandidates.filter(
+          (c) => c !== unconfirmedDecision && c.length <= SOURCE_CELEX_MAX_LENGTH,
+        );
+        const contentSvc = getEurLexContentService();
+        for (const candidate of toCheck) {
+          const fallback = await resolveCelexViaNotice(
+            svc,
+            contentSvc,
+            candidate,
+            ctx,
+            LOOKUP_PER_WORK_COLUMNS,
+          );
+          if (fallback.kind === 'unchecked') {
+            resolverUnchecked = fallback.sentence;
+            break;
+          }
+          if (fallback.kind === 'not_found') continue;
+          if (confirmDecisionFallback && candidate !== identifier) {
+            // Preserve the verified-match rule: never accept a number-first ECSC
+            // Decision S → D fallback without English title confirmation.
+            const candidateTitle = columnValues(fallback.rows, 'title').at(-1) ?? '';
+            if (!numberFirstTitle(candidate, candidateTitle, true)) {
+              unconfirmedDecision = candidate;
+              continue;
+            }
+          }
+          if (candidate === typeBCelex) {
+            filedUnderB = `CELLAR holds no ${OR_LIST.format(allCandidates.slice(0, allCandidates.indexOf(candidate)))}; it files this Decision under type B, its type for budget acts, as ${candidate}.`;
+          }
+          fallbackWorkUri = fallback.workUri;
+          fallbackCelex = candidate;
+          identifier = candidate;
+          rows = fallback.rows;
+          partialMetadata = fallback.kind === 'partial';
+          const [verifiedEcli] = columnValues(fallback.rows, 'ecli');
+          ecli = verifiedEcli;
+          break;
+        }
+      }
     } else if (effectiveType === 'ecli') {
       /**
        * Every EU ECLI in CELLAR is uppercase, so a lowercase EU ECLI resolves
@@ -929,17 +1040,52 @@ export const eurlex_lookup_celex = tool('eurlex_lookup_celex', {
         CELEX_LOOKUP_ALTERNATIVE,
         resolveEliToWork(svc, identifier, ctx),
       );
+      if (rows.length === 0) {
+        // #296 Step 4: secondary-legislation ELI fallback via identifiers notice.
+        const candidateCelex = deriveCelexFromEli(identifier);
+        if (candidateCelex) {
+          const noticeResult = await getEurLexContentService().fetchIdentifiersNotice(
+            candidateCelex,
+            ctx,
+          );
+          if (noticeResult.kind === 'unchecked') {
+            resolverUnchecked = noticeResult.sentence;
+          } else if (
+            noticeResult.kind === 'found' &&
+            eliMatchesNotice(identifier, noticeResult.notice.elis)
+          ) {
+            const verified = await withTimeoutAlternative(
+              ctx,
+              CELEX_LOOKUP_ALTERNATIVE,
+              verifyNoticeWork(
+                svc,
+                noticeResult.notice.workUri,
+                candidateCelex,
+                ctx,
+                LOOKUP_PER_WORK_COLUMNS,
+              ),
+            );
+            if (verified.kind === 'full' || verified.kind === 'partial') {
+              fallbackWorkUri = verified.workUri;
+              fallbackCelex = candidateCelex;
+              rows = verified.rows;
+              partialMetadata = verified.kind === 'partial';
+            }
+          }
+        }
+      }
     }
     const [resolved] = rows;
+    const hasMatch = resolved !== undefined || fallbackWorkUri !== undefined;
 
     ctx.log.info('Citation lookup', {
       identifier,
       ...(identifier === citation ? {} : { citation }),
       type: effectiveType,
-      found: resolved !== undefined,
+      found: hasMatch,
     });
 
-    if (!resolved) {
+    if (!hasMatch) {
       /**
        * A well-formed identifier that resolves to no work is a clean negative, not an
        * error — the documented "validate before fetch" role depends on a boolean here.
@@ -962,16 +1108,20 @@ export const eurlex_lookup_celex = tool('eurlex_lookup_celex', {
          * writes, so none of that check's forms could name a held one.
          */
         ctx.enrich.notice(
-          `${missed} CELLAR holds no Article ${treatyArticle.article} of the current consolidated ${TREATY_TITLE[treatyArticle.treaty]}. A treaty-article citation reads post-Lisbon article numbers only: a pre-Lisbon number (Article 82 EC) is not converted.`,
+          `${missed} CELLAR holds no Article ${treatyArticle.article} of the current consolidated ${TREATY_TITLE[treatyArticle.treaty]}. A treaty-article citation reads post-Lisbon article numbers only: a pre-Lisbon number (Article 82 EC) is not converted.${resolverUnchecked ? ` ${resolverUnchecked}` : ''}`,
         );
         return { found: false };
       }
       const held: HeldCelex =
         effectiveType === 'celex' ? await findHeldCelex(svc, identifier, ctx) : { kind: 'none' };
+      const unchecked = combineUncheckedDisclosures(
+        resolverUnchecked,
+        held.kind === 'unchecked' ? held.sentence : undefined,
+      );
       ctx.enrich.notice(
         held.kind === 'held'
-          ? `${missed} ${held.sentence} ${held.celex.length === 1 ? 'Pass that CELEX here or to eurlex_get_document.' : 'Pass the CELEX of the one you want here or to eurlex_get_document.'}`
-          : `${missed} A CELEX reads {sector}{year}{type}{number} (e.g. 32016R0679); an OJ citation resolves when it names its act type and year (e.g. "Regulation (EU) 2016/679"). To find the act by title words or a partial CELEX, use eurlex_search_documents with keyword.${held.kind === 'unchecked' ? ` ${held.sentence}` : ''}`,
+          ? `${missed} ${held.sentence} ${held.celex.length === 1 ? 'Pass that CELEX here or to eurlex_get_document.' : 'Pass the CELEX of the one you want here or to eurlex_get_document.'}${unchecked ? ` ${unchecked}` : ''}`
+          : `${missed} A CELEX reads {sector}{year}{type}{number} (e.g. 32016R0679); an OJ citation resolves when it names its act type and year (e.g. "Regulation (EU) 2016/679"). To find the act by title words or a partial CELEX, use eurlex_search_documents with keyword.${unchecked ? ` ${unchecked}` : ''}`,
       );
       return { found: false };
     }
@@ -981,22 +1131,33 @@ export const eurlex_lookup_celex = tool('eurlex_lookup_celex', {
      * greatest non-empty English title: CELLAR records an empty title literal beside
      * the real one on some works (12020W/PRO/01). Neither is read from another work.
      */
-    const resourceType = resolveResourceTypeLabels(columnValues(rows, 'type').join(' '));
+    const consDate = cellarDate(columnValues(rows, 'consDate').at(-1));
+    const resourceType =
+      resolveResourceTypeLabels(columnValues(rows, 'type').join(' ')) ??
+      (consDate ? resolveResourceTypeLabels(CONS_TEXT_RESOURCE_TYPE_URI) : undefined);
+    const date = cellarDate(CellarSparqlService.bindingValue(resolved, 'date')) ?? consDate;
     const title = columnValues(rows, 'title').at(-1);
     const inForce = readInForce(rows);
     /**
-     * A found citation names the swap of its numbers (#234) and its type-B filing
-     * (#232) in one notice: the enrichment keeps only the last value it is given.
+     * A found citation names the swap of its numbers (#234), its type-B filing (#232),
+     * and any partial-replica notice (#296) in one notice: enrichment keeps only the
+     * last value it is given.
      */
-    const notice = [citationSwap, filedUnderB].filter(Boolean).join(' ');
+    const notice = [
+      citationSwap,
+      filedUnderB,
+      partialMetadata ? PARTIAL_METADATA_NOTICE : undefined,
+    ]
+      .filter(Boolean)
+      .join(' ');
     if (notice) ctx.enrich.notice(notice);
     return {
       found: true,
-      work_uri: CellarSparqlService.bindingValue(resolved, 'work'),
-      celex_number: CellarSparqlService.bindingValue(resolved, 'celexNumber'),
+      work_uri: fallbackWorkUri ?? CellarSparqlService.bindingValue(resolved, 'work'),
+      celex_number: fallbackCelex ?? CellarSparqlService.bindingValue(resolved, 'celexNumber'),
       ...(ecli ? { ecli } : {}),
       ...(resourceType ? { resource_type: resourceType } : {}),
-      date: cellarDate(CellarSparqlService.bindingValue(resolved, 'date')),
+      date,
       ...(inForce === undefined ? {} : { in_force: inForce }),
       ...(title ? { title } : {}),
     };

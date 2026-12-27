@@ -36,6 +36,8 @@ import { assertInSortWindow, pageSpan, pagingClauses } from '../helpers/sort-win
 
 // --- Service mock ---
 const mockQuery = vi.fn();
+const mockFetchIdentifiersNotice = vi.fn(async () => ({ kind: 'not_found' as const }));
+const mockFetchIdentifiersNoticeByWorkUri = vi.fn(async () => ({ kind: 'not_found' as const }));
 let mockMaxResults = 100;
 // maxResults mirrors the real service ceiling (MAX_SPARQL_RESULTS); the handler
 // clamps the per-direction cap to it.
@@ -49,6 +51,13 @@ vi.mock('@/services/cellar-sparql/cellar-sparql-service.js', () => ({
     bindingValue: (binding: Record<string, { value?: string }> | undefined, field: string) =>
       binding?.[field]?.value,
   },
+}));
+vi.mock('@/services/eurlex-content/eurlex-content-service.js', async (importOriginal) => ({
+  ...(await importOriginal()),
+  getEurLexContentService: () => ({
+    fetchIdentifiersNotice: mockFetchIdentifiersNotice,
+    fetchIdentifiersNoticeByWorkUri: mockFetchIdentifiersNoticeByWorkUri,
+  }),
 }));
 
 const GDPR_WORK_URI =
@@ -1304,9 +1313,10 @@ describe('eurlex_get_relations', () => {
     const relSparql = mockQuery.mock.calls
       .map((c) => c[0] as string)
       .find((q) => q.includes('cdm:act_consolidated_based_on_resource_legal'))!;
-    // The related CELEX is required (not OPTIONAL), so CELEX-less artifacts never
-    // enter the page or the truncation count.
-    expect(relSparql).toContain('?relatedWork cdm:resource_legal_id_celex ?relatedCelex .');
+    // The related CELEX is required via a two-arm UNION (direct CELEX or resource/celex/
+    // owl:sameAs alias, #295), so CELEX-less artifacts never enter the page or truncation count.
+    expect(relSparql).toContain('?relatedWork cdm:resource_legal_id_celex ?ownCelex .');
+    expect(relSparql).toContain('http://publications.europa.eu/resource/celex/');
     expect(relSparql).not.toContain(
       'OPTIONAL { ?relatedWork cdm:resource_legal_id_celex ?relatedCelex . }',
     );
@@ -1338,7 +1348,8 @@ describe('eurlex_get_relations', () => {
     const relSparql = mockQuery.mock.calls
       .map((call) => call[0] as string)
       .find((query) => query.includes('cdm:act_consolidated_based_on_resource_legal'))!;
-    expect(relSparql).toContain('?relatedWork cdm:resource_legal_id_celex ?relatedCelex .');
+    expect(relSparql).toContain('?relatedWork cdm:resource_legal_id_celex ?ownCelex .');
+    expect(relSparql).toContain('http://publications.europa.eu/resource/celex/');
     expect(relSparql).not.toContain('REGEX');
   });
 
@@ -2550,8 +2561,6 @@ describe('eurlex_get_relations', () => {
     const HOSTILE_CELEX = '62024CJ0312*_[1]';
     const HOSTILE_RELATED = 'http://publications.europa.eu/resource/cellar/r*1_[x]';
     const HOSTILE_SOURCE = 'http://publications.europa.eu/resource/cellar/s*1_[x](y)';
-    /** What a CommonMark reader gets back: CR/CRLF read as LF. */
-    const asRead = (value: string) => value.replace(/\r\n?/g, '\n');
 
     it('reads every row value back as written, on a work_uri given with Markdown in it', async () => {
       mockQuery.mockImplementation(
@@ -2588,7 +2597,7 @@ describe('eurlex_get_relations', () => {
       expect(read).toContain(`Relations for ${HOSTILE_SOURCE} (1 in this page, offset 0)`);
       expect(read).toContain(`⟨strong⟩Work URI:⟨/strong⟩ ${HOSTILE_SOURCE}`);
       expect(read).toContain(
-        `${HOSTILE_CELEX} (${HOSTILE_RELATED}) · 2026-06-04 · ${asRead(HOSTILE_TITLE)}`,
+        `${HOSTILE_CELEX} (${HOSTILE_RELATED}) · 2026-06-04 · ${HOSTILE_TITLE}`,
       );
       // The title opened no heading, list, or quote of its own: one list item, one heading per group.
       expect(read.match(/⟨list_item_open⟩/g)).toHaveLength(1);
@@ -3026,9 +3035,10 @@ describe('eurlex_get_relations', () => {
         query.includes('cdm:act_consolidated_based_on_resource_legal'),
       )!;
       expect(traversalSparql).not.toContain('REGEX(STR(?relatedCelex)');
-      // The related CELEX stays required, so CELEX-less consolidation artifacts
-      // are still dropped.
-      expect(traversalSparql).toContain('?relatedWork cdm:resource_legal_id_celex ?relatedCelex .');
+      // The related CELEX stays required via the two-arm UNION (#295), so CELEX-less
+      // consolidation artifacts are still dropped.
+      expect(traversalSparql).toContain('?relatedWork cdm:resource_legal_id_celex ?ownCelex .');
+      expect(traversalSparql).toContain('http://publications.europa.eu/resource/celex/');
       expect(result.relations.map((r) => r.related_celex_number)).toEqual(['02016R0679-20160504']);
     });
 
@@ -6458,9 +6468,19 @@ describe('eurlex_get_relations', () => {
       expect(queryOn('cdm:act_consolidated_based_on_resource_legal')).toBe(`${SELECT_PAGE}
   ${SELECT_ARM}
     ?relatedWork cdm:act_consolidated_based_on_resource_legal <${GDPR_WORK_URI}> .
-    ?relatedWork cdm:resource_legal_id_celex ?relatedCelex .
-    ${COPY_EXCLUSION}
-    OPTIONAL { ?relatedWork cdm:work_date_document ?relatedDate . }
+    {
+      ?relatedWork cdm:resource_legal_id_celex ?ownCelex .
+      BIND(STR(?ownCelex) AS ?relatedCelex)
+    }
+    UNION
+    {
+      ?relatedWork <http://www.w3.org/2002/07/owl#sameAs> ?celexAlias .
+      FILTER(STRSTARTS(STR(?celexAlias), "http://publications.europa.eu/resource/celex/"))
+      BIND(STRAFTER(STR(?celexAlias), "http://publications.europa.eu/resource/celex/") AS ?relatedCelex)
+    }
+    OPTIONAL { ?relatedWork cdm:work_date_document ?docDate . }
+    OPTIONAL { ?relatedWork cdm:act_consolidated_date ?consDate . }
+    BIND(COALESCE(STR(?docDate), STR(?consDate)) AS ?relatedDate)
     BIND("incoming" AS ?direction)
   ${PAGING}${TITLE_JOIN}`);
       expect(
@@ -8974,5 +8994,121 @@ describe('eurlex_get_relations unannotated interpreting rulings count (#281)', (
         label,
       ).toEqual([]);
     }
+  });
+
+  // --- #295: consolidated version partial SPARQL replicas ---
+
+  describe('consolidated version partial SPARQL replicas (#295)', () => {
+    const BATTERIES_WORK = `${CELLAR}d0065c31-2ce3-11ee-95a2-01aa75ed71a1`;
+    const PARTIAL_WORK = `${CELLAR}25ae2154-fe55-11f1-b38b-01aa75ed71a1`;
+    const ECB_PARTIAL_WORK = `${CELLAR}700327e1-8af4-437d-bea8-2c575008e4e0`;
+
+    it('consolidated_version uses a two-arm UNION without copyExclusion, falls back related_date to act_consolidated_date, and decodes percent-encoded CELEXes', async () => {
+      mockQuery.mockImplementation(async (q: string) => {
+        if (isResolutionQuery(q)) return resolveRowsFor(q, [makeResolveBinding(BATTERIES_WORK)]);
+        if (q.includes('cdm:act_consolidated_based_on_resource_legal')) {
+          return [
+            {
+              ...makeRelationBinding({
+                relatedWork: PARTIAL_WORK,
+                direction: 'incoming',
+                relatedCelex: '02023R1542-20261111',
+              }),
+              relatedDateMax: { type: 'literal', value: '2026-11-11' },
+              relatedTitleMax: { type: 'literal', value: 'Batteries Regulation' },
+            },
+            {
+              ...makeRelationBinding({
+                relatedWork: ECB_PARTIAL_WORK,
+                direction: 'incoming',
+                relatedCelex: '02014D0029%2801%29-20170822',
+              }),
+              relatedDateMax: { type: 'literal', value: '2017-08-22' },
+            },
+          ];
+        }
+        return [];
+      });
+
+      const response = await runToolContract(eurlex_get_relations, {
+        celex_number: '32023R1542',
+        relation_types: ['consolidated_version'],
+      });
+      expect(response.isError).toBeFalsy();
+      const output = eurlex_get_relations.output.parse(response.structuredContent);
+      expect(output.relations).toEqual([
+        {
+          relation_type: 'consolidated_version',
+          direction: 'incoming',
+          related_work_uri: PARTIAL_WORK,
+          related_celex_number: '02023R1542-20261111',
+          related_date: '2026-11-11',
+          related_title: 'Batteries Regulation',
+        },
+        {
+          relation_type: 'consolidated_version',
+          direction: 'incoming',
+          related_work_uri: ECB_PARTIAL_WORK,
+          related_celex_number: '02014D0029(01)-20170822',
+          related_date: '2017-08-22',
+        },
+      ]);
+      const text = response.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+      expect(text).toContain('02023R1542-20261111');
+      expect(text).toContain('02014D0029(01)-20170822');
+
+      const consQuery = mockQuery.mock.calls
+        .map((c) => c[0] as string)
+        .find((q) => q.includes('cdm:act_consolidated_based_on_resource_legal'))!;
+      // Two-arm UNION (direct CELEX or resource/celex/ owl:sameAs) WITHOUT copyExclusion.
+      expect(consQuery).toContain('UNION');
+      expect(consQuery).toContain('http://publications.europa.eu/resource/celex/');
+      expect(consQuery).toContain('OPTIONAL { ?relatedWork cdm:work_date_document ?docDate . }');
+      expect(consQuery).toContain(
+        'OPTIONAL { ?relatedWork cdm:act_consolidated_date ?consDate . }',
+      );
+      expect(consQuery).toContain('BIND(COALESCE(STR(?docDate), STR(?consDate)) AS ?relatedDate)');
+      expect(consQuery).not.toContain(
+        'FILTER NOT EXISTS { ?relatedWork cdm:resource_legal_id_celex',
+      );
+    });
+
+    it('resolves a partial consolidated CELEX and emits the #277 base-act notice on empty first page', async () => {
+      mockQuery.mockImplementation(async (q: string) => {
+        if (
+          q.includes(
+            '<http://www.w3.org/2002/07/owl#sameAs> <http://publications.europa.eu/resource/celex/02023R1542-20261111>',
+          ) &&
+          q.includes('cdm:act_consolidated_date')
+        ) {
+          return [
+            {
+              celexNumber: { type: 'literal', value: '02023R1542-20261111' },
+              work: { type: 'uri', value: PARTIAL_WORK },
+              canonicalAlias: {
+                type: 'uri',
+                value: 'http://publications.europa.eu/resource/celex/02023R1542-20261111',
+              },
+            },
+          ];
+        }
+        if (q.includes('SELECT ?baseCelex WHERE')) {
+          return [{ baseCelex: { type: 'literal', value: '32023R1542' } }];
+        }
+        return [];
+      });
+
+      const response = await runToolContract(eurlex_get_relations, {
+        celex_number: '02023R1542-20261111',
+        relation_types: ['amended_by'],
+      });
+      expect(response.isError).toBeFalsy();
+      expect(response.structuredContent).toMatchObject({
+        celex_number: '02023R1542-20261111',
+        work_uri: PARTIAL_WORK,
+        relations: [],
+        notice: expect.stringContaining('base act 32023R1542'),
+      });
+    });
   });
 });

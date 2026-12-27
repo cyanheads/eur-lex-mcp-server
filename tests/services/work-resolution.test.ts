@@ -10,10 +10,13 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   aliasRivalPattern,
   canonicalAliasPattern,
+  combineUncheckedDisclosures,
   pickResolvedWork,
+  resolveCelexViaNotice,
   resolveCelexWorkRows,
   resolveCelexWorks,
   resolvedWorkRows,
+  verifyNoticeWork,
 } from '@/services/cellar-sparql/work-resolution.js';
 import {
   CASE_LAW_WORKS,
@@ -269,5 +272,203 @@ describe('resolveCelexWorkRows', () => {
     const query = vi.fn(async (_q: string): Promise<Row[]> => []);
     expect((await resolveCelexWorkRows({ query }, [], ctx, COLUMNS)).size).toBe(0);
     expect(query).not.toHaveBeenCalled();
+  });
+
+  /**
+   * #295 characterization + reproducing tests: non-consolidated copy/summary aliases
+   * stay rejected while partial consolidated replicas resolve without multi-variable
+   * `VALUES (?celex ?alias)` + `UNION` (which degrades on Virtuoso).
+   */
+  it('characterization: rejects non-consolidated copy and summary aliases on CELEX lookup', async () => {
+    const query = vi.fn(async (q: string) => celexWorkRows(q));
+    const resolved = await resolveCelexWorks(
+      { query },
+      ['62025CC0391_1', '62012CJ0131_SUM', '62022TJ0181_1', '62022TJ0181_EXT'],
+      ctx,
+    );
+    expect(resolved.size).toBe(0);
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(query.mock.calls[0]?.[0]).not.toContain('cdm:act_consolidated_date');
+  });
+
+  it('resolves a single partial consolidated CELEX (including percent-encoded) in one direct UNION query (#295)', async () => {
+    const partialWork = `${CELLAR}700327e1-8af4-437d-bea8-2c575008e4e0`;
+    const query = vi.fn(async (sparql: string): Promise<Row[]> => {
+      if (
+        sparql.includes(
+          '<http://www.w3.org/2002/07/owl#sameAs> <http://publications.europa.eu/resource/celex/02014D0029%2801%29-20170822>',
+        ) &&
+        sparql.includes('cdm:act_consolidated_date')
+      ) {
+        return [
+          {
+            celexNumber: { type: 'literal', value: '02014D0029(01)-20170822' },
+            work: { type: 'uri', value: partialWork },
+            canonicalAlias: {
+              type: 'uri',
+              value: 'http://publications.europa.eu/resource/celex/02014D0029%2801%29-20170822',
+            },
+          },
+        ];
+      }
+      return [];
+    });
+
+    const resolved = await resolveCelexWorks({ query }, ['02014D0029(01)-20170822'], ctx);
+
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(resolved.get('02014D0029(01)-20170822')).toBe(partialWork);
+    // Single consolidated lookup must NOT use multi-variable VALUES (?celex ?alias).
+    expect(query.mock.calls[0]?.[0]).not.toMatch(/VALUES\s*\(/);
+  });
+
+  it('resolves partial consolidated members of a mixed batch without multi-variable VALUES + UNION (#295)', async () => {
+    const partialWork = `${CELLAR}25ae2154-fe55-11f1-b38b-01aa75ed71a1`;
+    const query = vi.fn(async (sparql: string): Promise<Row[]> => {
+      if (sparql.includes('VALUES ?celexNumber')) {
+        return celexWorkRows(sparql);
+      }
+      if (
+        sparql.includes('VALUES ?canonicalAlias') &&
+        sparql.includes('http://publications.europa.eu/resource/celex/02023R1542-20261111') &&
+        sparql.includes('cdm:act_consolidated_date')
+      ) {
+        return [
+          {
+            canonicalAlias: {
+              type: 'uri',
+              value: 'http://publications.europa.eu/resource/celex/02023R1542-20261111',
+            },
+            work: { type: 'uri', value: partialWork },
+          },
+        ];
+      }
+      return [];
+    });
+
+    const resolved = await resolveCelexWorks(
+      { query },
+      ['32016R0679', '02023R1542-20261111', '62025CC0391_1'],
+      ctx,
+    );
+
+    expect(resolved.get('32016R0679')).toBe(canonicalWork('32016R0679'));
+    expect(resolved.get('02023R1542-20261111')).toBe(partialWork);
+    expect(resolved.has('62025CC0391_1')).toBe(false);
+    for (const [sparql] of query.mock.calls) {
+      expect(sparql).not.toMatch(/VALUES\s*\(/);
+    }
+  });
+});
+
+describe('verifyNoticeWork, resolveCelexViaNotice, and combineUncheckedDisclosures (#296)', () => {
+  const ctx = createMockContext();
+  const WORK_2870 = `${CELLAR}b508fa82-fe71-11f1-b38b-01aa75ed71a1`;
+  const WORK_COPY = `${CELLAR}d2c1a7b7-fd4a-11f1-b38b-01aa75ed71a1`;
+  const WORK_SUM = `${CELLAR}dc91cd6b-a707-4fe9-a506-80282ecf5b81`;
+  const lit = (value: string) => ({ type: 'literal', value });
+  const iri = (value: string) => ({ type: 'uri', value });
+
+  it('Case (a): returns full when <workUri> carries the requested CELEX in cdm:resource_legal_id_celex', async () => {
+    const query = vi.fn(async () => [
+      {
+        work: iri(WORK_2870),
+        ownCelex: lit('32026R2870'),
+        hasAlias: lit('1'),
+        date: lit('2026-12-22'),
+      },
+    ]);
+    const res = await verifyNoticeWork({ query }, WORK_2870, '32026R2870', ctx, {
+      variables: ['?date'],
+      patterns: ['OPTIONAL { ?work cdm:work_date_document ?date . }'],
+    });
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(res).toMatchObject({ kind: 'full', workUri: WORK_2870 });
+    expect(res.kind === 'full' && res.rows[0]?.date?.value).toBe('2026-12-22');
+  });
+
+  it('Case (b): returns miss for copy (different ownCelex) and summary (owl:sameAs alias without requested CELEX)', async () => {
+    const copyQuery = vi.fn(async () => [
+      { work: iri(WORK_COPY), ownCelex: lit('62025CC0391'), hasAlias: lit('1') },
+    ]);
+    expect(await verifyNoticeWork({ query: copyQuery }, WORK_COPY, '62025CC0391_1', ctx)).toEqual({
+      kind: 'miss',
+    });
+
+    const sumQuery = vi.fn(async () => [{ work: iri(WORK_SUM), hasAlias: lit('1') }]);
+    expect(await verifyNoticeWork({ query: sumQuery }, WORK_SUM, '62012CJ0131_SUM', ctx)).toEqual({
+      kind: 'miss',
+    });
+  });
+
+  it('Case (c): returns partial when <workUri> carries neither ownCelex nor owl:sameAs (partial or unloaded)', async () => {
+    const partialQuery = vi.fn(async () => [{ work: iri(WORK_2870), hasAlias: lit('0') }]);
+    expect(
+      await verifyNoticeWork({ query: partialQuery }, WORK_2870, '32026R2870', ctx),
+    ).toMatchObject({
+      kind: 'partial',
+      workUri: WORK_2870,
+    });
+
+    const unloadedQuery = vi.fn(async () => []);
+    expect(
+      await verifyNoticeWork({ query: unloadedQuery }, WORK_2870, '32026R2870', ctx),
+    ).toMatchObject({
+      kind: 'partial',
+      workUri: WORK_2870,
+    });
+  });
+
+  it('rejects an unsafe workUri without sending a SPARQL query and propagates SPARQL errors untouched', async () => {
+    const query = vi.fn(async () => []);
+    expect(await verifyNoticeWork({ query }, `${WORK_2870}>bad`, '32026R2870', ctx)).toEqual({
+      kind: 'miss',
+    });
+    expect(query).not.toHaveBeenCalled();
+
+    const failing = vi.fn(async () => {
+      throw new Error('SPARQL timeout');
+    });
+    await expect(
+      verifyNoticeWork({ query: failing }, WORK_2870, '32026R2870', ctx),
+    ).rejects.toThrow('SPARQL timeout');
+  });
+
+  it('resolveCelexViaNotice maps not_found, unchecked, miss, partial, and full cleanly', async () => {
+    const sparql = { query: vi.fn(async () => [{ work: iri(WORK_2870), hasAlias: lit('0') }]) };
+    const found = await resolveCelexViaNotice(
+      sparql,
+      {
+        fetchIdentifiersNotice: async () => ({
+          kind: 'found',
+          notice: { workUri: WORK_2870, celexNumbers: ['32026R2870'], elis: [] },
+        }),
+      },
+      '32026R2870',
+      ctx,
+    );
+    expect(found).toMatchObject({ kind: 'partial', workUri: WORK_2870 });
+
+    const unchecked = await resolveCelexViaNotice(
+      sparql,
+      { fetchIdentifiersNotice: async () => ({ kind: 'unchecked', sentence: 'Resolver failed.' }) },
+      '32026R2870',
+      ctx,
+    );
+    expect(unchecked).toEqual({ kind: 'unchecked', sentence: 'Resolver failed.' });
+  });
+
+  it('combineUncheckedDisclosures combines resolver + held unchecked sentences without duplicating boilerplate', () => {
+    const resolver =
+      "CELLAR's content resolver did not answer whether it holds this act; call again to check.";
+    const held =
+      'CELLAR did not answer whether it holds a CELEX one numbering convention away; call again to check.';
+    expect(combineUncheckedDisclosures(undefined, undefined)).toBeUndefined();
+    expect(combineUncheckedDisclosures(resolver, undefined)).toBe(resolver);
+    expect(combineUncheckedDisclosures(undefined, held)).toBe(held);
+    const both = combineUncheckedDisclosures(resolver, held) ?? '';
+    expect(both).toContain('content resolver did not answer');
+    expect(both).toContain('one numbering convention away');
+    expect(both.match(/call again to check/g)).toHaveLength(1);
   });
 });

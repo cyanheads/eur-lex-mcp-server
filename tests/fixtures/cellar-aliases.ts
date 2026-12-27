@@ -20,7 +20,13 @@ type Level = 'work' | 'expression' | 'manifestation' | 'item';
  * (aliased `…_1`) or a second work (aliased `…_EXT`) — so the CELEX resolves to
  * another work.
  */
-type AliasWork = { uri: string; celexes: string[]; copy?: true };
+type AliasWork = {
+  uri: string;
+  celexes: string[];
+  copy?: true;
+  /** Partial consolidated replica (#295): no `cdm:resource_legal_id_celex`, keeps `cdm:act_consolidated_date` and `owl:sameAs` CELEX alias. */
+  partialConsDate?: string;
+};
 
 const RESOURCE = 'http://publications.europa.eu/resource/';
 const CELEX_ALIAS = `${RESOURCE}celex/`;
@@ -63,6 +69,22 @@ export const ALIAS_WORKS = {
     celexes: ['62022TJ0181'],
     copy: true,
   },
+  /** #295: partial consolidated replicas missing cdm:resource_legal_id_celex. */
+  batteriesPartial: {
+    uri: `${CELLAR}25ae2154-fe55-11f1-b38b-01aa75ed71a1`,
+    celexes: ['02023R1542-20261111'],
+    partialConsDate: '2026-11-11',
+  },
+  ecbPartial: {
+    uri: `${CELLAR}700327e1-8af4-437d-bea8-2c575008e4e0`,
+    celexes: ['02014D0029(01)-20170822'],
+    partialConsDate: '2017-08-22',
+  },
+  celexlessCons: {
+    uri: `${CELLAR}fixture-celexless-cons-alias`,
+    celexes: [],
+    partialConsDate: '2026-12-01',
+  },
 } satisfies Record<string, AliasWork>;
 
 const { gdpr } = ALIAS_WORKS;
@@ -74,6 +96,11 @@ export const GDPR_BELOW = {
   item: `${gdpr.uri}.0006.03/DOC_1`,
 } as const;
 
+/** Expression below the partial consolidated Batteries Regulation work (#295). */
+export const BATTERIES_PARTIAL_BELOW = {
+  expression: `${ALIAS_WORKS.batteriesPartial.uri}.0006`,
+} as const;
+
 /** Every CELLAR resource these cases read: its level, and the work it is or belongs to. */
 const RESOURCES = new Map<string, { level: Level; work: AliasWork }>([
   ...Object.values(ALIAS_WORKS).map(
@@ -82,6 +109,7 @@ const RESOURCES = new Map<string, { level: Level; work: AliasWork }>([
   ...(Object.entries(GDPR_BELOW) as [Level, string][]).map(
     ([level, uri]) => [uri, { level, work: gdpr }] as const,
   ),
+  [BATTERIES_PARTIAL_BELOW.expression, { level: 'expression', work: ALIAS_WORKS.batteriesPartial }],
 ]);
 
 /**
@@ -149,6 +177,23 @@ export const ALIASES = {
   /** The CELEX-namespace aliases of T-181/22's copy and second work, naming no CELEX a work carries. */
   t181CopyCelex: { uri: `${CELEX_ALIAS}62022TJ0181_1`, holders: [ALIAS_WORKS.t181Copy.uri] },
   t181ExtCelex: { uri: `${CELEX_ALIAS}62022TJ0181_EXT`, holders: [ALIAS_WORKS.t181Ext.uri] },
+  /** #295: aliases of partial consolidated replicas. */
+  batteriesPartialEli: {
+    uri: `${RESOURCE}eli/reg/2023/1542/2026-11-11`,
+    holders: [ALIAS_WORKS.batteriesPartial.uri],
+  },
+  batteriesPartialCons: {
+    uri: `${RESOURCE}consolidation/2023R1542%2F20261111`,
+    holders: [ALIAS_WORKS.batteriesPartial.uri],
+  },
+  ecbPartialEli: {
+    uri: `${RESOURCE}eli/dec/2014/477/2017-08-22`,
+    holders: [ALIAS_WORKS.ecbPartial.uri],
+  },
+  celexlessConsAlias: {
+    uri: `${RESOURCE}consolidation/2023R1542%2F20261201`,
+    holders: [ALIAS_WORKS.celexlessCons.uri],
+  },
 } satisfies Record<string, { uri: string; holders: string[] }>;
 
 /** An alias no CELLAR resource records: the GDPR's OJ alias one page on. */
@@ -176,19 +221,42 @@ function pathToWork(level: Exclude<Level, 'work'>, subject: string): string {
   }
 }
 
+const encodeAlias = (celex: string) =>
+  encodeURIComponent(celex).replace(
+    /[!'()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+
 /**
  * The owning-work row of `work` under `kind`, its CELEX read the way the sub-SELECT
  * counts them, and `?celexAliasHeld` 1 when the work carries the CELEX alias of a CELEX
  * it carries, as CELLAR computes it (0 otherwise, a work with no CELEX included).
+ * On a partial consolidated replica (#295), `celex` stays unbound and `celexAlias` /
+ * `consDate` bind only when the query projects and reads them.
  */
-function ownerRow(kind: string, work: AliasWork): Row {
+function ownerRow(kind: string, work: AliasWork, query: string): Row {
   const celexes = work.celexes.toSorted();
+  const aliasUri = celexes[0] ? `${CELEX_ALIAS}${encodeAlias(celexes[0])}` : undefined;
+  const projectsAlias = query.includes('AS ?celexAlias)');
+  const projectsConsDate =
+    query.includes('cdm:act_consolidated_date') && query.includes('AS ?consDate)');
+  if (work.partialConsDate) {
+    return {
+      work: uri(work.uri),
+      kind: literal(kind),
+      celexCount: literal('0'),
+      celexAliasHeld: literal('0'),
+      ...(projectsAlias && aliasUri ? { celexAlias: literal(aliasUri) } : {}),
+      ...(projectsConsDate ? { consDate: literal(work.partialConsDate) } : {}),
+    };
+  }
   return {
     work: uri(work.uri),
     kind: literal(kind),
     celexCount: literal(String(celexes.length)),
     celexAliasHeld: literal(celexes.length > 0 && !work.copy ? '1' : '0'),
     ...(celexes[0] ? { celex: literal(celexes[0]) } : {}),
+    ...(projectsAlias && aliasUri && !work.copy ? { celexAlias: literal(aliasUri) } : {}),
   };
 }
 
@@ -207,14 +275,14 @@ function ownerRows(query: string, subject: string): Row[] {
   const own = RESOURCES.get(subject);
   if (own && own.level !== 'work') {
     const arm = `${pathToWork(own.level, `<${subject}>`)} . BIND("${own.level}" AS ?kind)`;
-    if (query.includes(arm)) rows.push(ownerRow(own.level, own.work));
+    if (query.includes(arm)) rows.push(ownerRow(own.level, own.work, query));
   }
   const looksUpAlias = query.includes(`<http://www.w3.org/2002/07/owl#sameAs> <${subject}>`);
   for (const holder of HOLDERS.get(subject) ?? []) {
     const resource = RESOURCES.get(holder);
     if (!resource || !looksUpAlias) continue;
     const kind = `${resource.level} alias`;
-    if (query.includes(`BIND("${kind}" AS ?kind)`)) rows.push(ownerRow(kind, resource.work));
+    if (query.includes(`BIND("${kind}" AS ?kind)`)) rows.push(ownerRow(kind, resource.work, query));
   }
   const limit = Number(/LIMIT (\d+)\s*$/.exec(query)?.[1] ?? rows.length);
   return rows
@@ -232,10 +300,28 @@ export function answerWorkUriLookup(query: string): Row[] | undefined {
   const owned = OWNER_SUBJECT.exec(query)?.[1];
   if (owned) return ownerRows(query, owned);
 
-  const dereferenced = /<([^>]+)> cdm:resource_legal_id_celex \?celexValue \.\n\}/.exec(query)?.[1];
+  const dereferenced = /<([^>]+)> cdm:resource_legal_id_celex \?celexValue \./.exec(query)?.[1];
   if (dereferenced && query.includes('AS ?celexCount')) {
-    const work = RESOURCES.get(dereferenced);
-    const celexes = work?.level === 'work' ? work.work.celexes.toSorted() : [];
+    const resource = RESOURCES.get(dereferenced);
+    const work = resource?.level === 'work' ? resource.work : undefined;
+    if (work?.partialConsDate) {
+      const readsConsFallback =
+        query.includes('cdm:act_consolidated_date') &&
+        query.includes('AS ?celexAlias)') &&
+        query.includes('AS ?consDate)');
+      const aliasUri = work.celexes[0]
+        ? `${CELEX_ALIAS}${encodeAlias(work.celexes[0])}`
+        : undefined;
+      return [
+        {
+          celexCount: literal('0'),
+          ...(readsConsFallback && aliasUri
+            ? { celexAlias: literal(aliasUri), consDate: literal(work.partialConsDate) }
+            : {}),
+        },
+      ];
+    }
+    const celexes = work ? work.celexes.toSorted() : [];
     return [
       {
         celexCount: literal(String(celexes.length)),
@@ -259,12 +345,27 @@ export function answerWorkUriLookup(query: string): Row[] | undefined {
   const identified = /<([^>]+)> cdm:resource_legal_id_celex \?sourceCelex \./.exec(query)?.[1];
   if (identified) {
     const resource = RESOURCES.get(identified);
-    const celexes = resource?.level === 'work' ? resource.work.celexes.toSorted() : [];
+    const work = resource?.level === 'work' ? resource.work : undefined;
+    if (work?.partialConsDate) {
+      const readsAliasArm =
+        query.includes(`<${identified}> cdm:act_consolidated_date`) &&
+        query.includes('http://publications.europa.eu/resource/celex/');
+      const celex = work.celexes[0];
+      if (!readsAliasArm || !celex) return [];
+      const encoded = encodeAlias(celex);
+      return [
+        {
+          sourceCelex: literal(encoded),
+          canonicalAlias: uri(`${CELEX_ALIAS}${encoded}`),
+        },
+      ];
+    }
+    const celexes = work ? work.celexes.toSorted() : [];
     return celexes.slice(0, 2).map((celex) => ({
       sourceCelex: literal(celex),
-      ...(!resource?.work.copy &&
+      ...(!work?.copy &&
       query.includes(`<${identified}> <http://www.w3.org/2002/07/owl#sameAs> ?canonicalAlias`)
-        ? { canonicalAlias: uri(`${CELEX_ALIAS}${celex}`) }
+        ? { canonicalAlias: uri(`${CELEX_ALIAS}${encodeAlias(celex)}`) }
         : {}),
     }));
   }
@@ -275,16 +376,27 @@ export function answerWorkUriLookup(query: string): Row[] | undefined {
  * Answer a CELEX resolution query as CELLAR does: one row per work carrying each
  * requested CELEX, `?canonicalAlias` bound only on the work that carries the CELEX's
  * alias, and no row for a CELEX no work carries — the CELEX a copy-suffixed alias
- * (`…/celex/62022TJ0181_1`) reads as among them.
+ * (`…/celex/62022TJ0181_1`) reads as among them. Partial consolidated replicas match
+ * only when the query looks up their `resource/celex/` `owl:sameAs` alias gated on
+ * `cdm:act_consolidated_date`.
  */
 export function aliasResolutionRows(query: string): Row[] {
   return requestedCelex(query).flatMap((celex) =>
     Object.values(ALIAS_WORKS)
-      .filter((work: AliasWork) => work.celexes.includes(celex))
+      .filter((work: AliasWork) => {
+        if (!work.celexes.includes(celex)) return false;
+        if (!work.partialConsDate) return true;
+        const aliasUri = `${CELEX_ALIAS}${encodeAlias(celex)}`;
+        return (
+          query.includes('cdm:act_consolidated_date') &&
+          (query.includes(`owl#sameAs> <${aliasUri}>`) ||
+            (query.includes('VALUES ?canonicalAlias') && query.includes(`<${aliasUri}>`)))
+        );
+      })
       .map((work: AliasWork) => ({
         celexNumber: literal(celex),
         work: uri(work.uri),
-        ...(work.copy ? {} : { canonicalAlias: uri(`${CELEX_ALIAS}${celex}`) }),
+        ...(work.copy ? {} : { canonicalAlias: uri(`${CELEX_ALIAS}${encodeAlias(celex)}`) }),
       })),
   );
 }

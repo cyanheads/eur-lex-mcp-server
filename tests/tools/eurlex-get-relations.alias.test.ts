@@ -19,6 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { eurlex_get_relations } from '@/mcp-server/tools/definitions/eurlex-get-relations.tool.js';
 import { initCellarSparqlService } from '@/services/cellar-sparql/cellar-sparql-service.js';
 import { SOURCE_WORK_URI_MAX_LENGTH } from '@/services/cellar-sparql/relation-traversal.js';
+import { initEurLexContentService } from '@/services/eurlex-content/eurlex-content-service.js';
 import {
   ALIAS_WORKS,
   ALIASES,
@@ -72,18 +73,24 @@ describe('eurlex_get_relations on a work_uri CELLAR records as an alias (#233)',
 
   beforeEach(() => {
     sparql = [];
-    initCellarSparqlService(
-      {} as AppConfig,
-      {} as StorageService,
-      {
-        cellarSparqlEndpoint: SPARQL_ENDPOINT,
-        sparqlQueryTimeoutMs: 5_000,
-        maxSparqlResults: 100,
-      } as never,
-    );
+    const serverConfig = {
+      cellarSparqlEndpoint: SPARQL_ENDPOINT,
+      eurLexContentBaseUrl: 'http://content.test',
+      sparqlQueryTimeoutMs: 5_000,
+      maxSparqlResults: 100,
+    };
+    initCellarSparqlService({} as AppConfig, {} as StorageService, serverConfig);
+    initEurLexContentService({} as AppConfig, {} as StorageService, serverConfig);
     vi.stubGlobal(
       'fetch',
       vi.fn(async (url: string, init: RequestInit) => {
+        if (
+          url.startsWith('http://content.test/resource/') &&
+          (init.headers as Record<string, string> | undefined)?.Accept ===
+            'application/xml;notice=identifiers'
+        ) {
+          return new Response('Resource not found.', { status: 404 });
+        }
         if (url !== SPARQL_ENDPOINT) throw new Error(`unmocked fetch: ${url}`);
         const query = String(init.body);
         sparql.push(query);
@@ -452,6 +459,24 @@ describe('eurlex_get_relations on a work_uri CELLAR records as an alias (#233)',
       const text = result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
       expect(text).toContain(error.message);
       expect(requestRoles(sparql)).toEqual(['resolution', 'work_owner']);
+    });
+
+    it('traverses a partial consolidated replica by bare work_uri and ELI alias with decoded CELEX (#295)', async () => {
+      const bare = await traverse(ALIAS_WORKS.ecbPartial.uri);
+      expect(bare.output.work_uri).toBe(ALIAS_WORKS.ecbPartial.uri);
+      expect(bare.output.celex_number).toBe('02014D0029(01)-20170822');
+      expect(bare.notice).toContain('is a consolidated text');
+
+      sparql = [];
+      const alias = await traverse(ALIASES.batteriesPartialEli.uri);
+      expect(alias.output.work_uri).toBe(ALIAS_WORKS.batteriesPartial.uri);
+      expect(alias.output.celex_number).toBe('02023R1542-20261111');
+      expect(alias.notice).toContain(
+        `an alias of the CELLAR work ${ALIAS_WORKS.batteriesPartial.uri}`,
+      );
+      expect(alias.notice).toContain('is a consolidated text');
+      // holdsCelexAlias is true, so no redundant CELEX resolution runs.
+      expect(sparql.filter(isResolutionQuery)).toEqual([]);
     });
   });
 });

@@ -31,7 +31,8 @@ const MATCHERS: [role: string, matches: (sparql: string) => boolean][] = [
   ['legal_basis', (q) => q.includes('cdm:resource_legal_based_on_resource_legal')],
   ['eurovoc', (q) => q.includes('cdm:work_is_about_concept_eurovoc')],
   ['languages', (q) => /SELECT DISTINCT \?lang WHERE/.test(q)],
-  // A work_uri's lookups (#34, #158, #228, #233).
+  // A work_uri's lookups (#34, #158, #228, #233, #296).
+  ['work_verify', (q) => q.includes('SELECT ?work ?ownCelex ?hasAlias')],
   ['work_dereference', (q) => q.includes('SELECT (MIN(STR(?celexValue)) AS ?celex)')],
   ['work_owner', (q) => q.includes('SELECT ?work ?kind (MIN(STR(?celexValue)) AS ?celex)')],
   ['work_probe', (q) => q.includes('{ SELECT ?p WHERE {')],

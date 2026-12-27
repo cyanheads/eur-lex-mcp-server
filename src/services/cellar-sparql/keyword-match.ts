@@ -10,7 +10,15 @@
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { ENG_LANGUAGE_URI } from './cdm-labels.js';
 import { CellarSparqlService } from './cellar-sparql-service.js';
-import { CELEX_PATTERN, celexLiteral, DASH_CLASS, escapeSparqlLiteral } from './eli-resolution.js';
+import {
+  CELEX_PATTERN,
+  celexLiteral,
+  DASH_CLASS,
+  escapeSparqlLiteral,
+  FIRST_CELEX_YEAR,
+  isCelexYear,
+  lastCelexYear,
+} from './eli-resolution.js';
 import { SOURCE_CELEX_MAX_LENGTH } from './relation-traversal.js';
 import { queryRequestChunks } from './request-chunks.js';
 import { TITLE_MATCH } from './search-phrase.js';
@@ -81,22 +89,7 @@ export type CelexSector = keyof typeof CELEX_TYPE_CODES;
  */
 export const CELEX_SECTORS = Object.keys(CELEX_TYPE_CODES) as readonly CelexSector[];
 
-/**
- * Earliest year a CELEX carries after its sector character. A live check of the
- * index hits (2026-09-25) found no sector-and-year prefix in 1900–1950, nor any
- * past the current year.
- */
-export const FIRST_CELEX_YEAR = 1951;
-
-/** The latest year a CELEX can carry: next year, since acts are numbered ahead of their year. */
-export function lastCelexYear(): number {
-  return new Date().getUTCFullYear() + 1;
-}
-
-/** Whether `year` runs from {@link FIRST_CELEX_YEAR} through {@link lastCelexYear}. */
-export function isCelexYear(year: number): boolean {
-  return year >= FIRST_CELEX_YEAR && year <= lastCelexYear();
-}
+export { FIRST_CELEX_YEAR, isCelexYear, lastCelexYear };
 
 /**
  * Fewest characters a full-text prefix term may hold before its `*`. CELLAR rejects a

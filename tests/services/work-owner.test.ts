@@ -20,6 +20,7 @@ import {
   otherOwnerNotice,
   readWorkOwners,
   resolveWorkOwners,
+  traversalSource,
   type WorkOwner,
   workOwnerQuery,
 } from '@/services/cellar-sparql/work-owner.js';
@@ -27,6 +28,7 @@ import {
   ALIAS_WORKS,
   ALIASES,
   answerWorkUriLookup,
+  BATTERIES_PARTIAL_BELOW,
   GDPR_BELOW,
   INVENTED_ALIAS,
 } from '../fixtures/cellar-aliases.js';
@@ -269,5 +271,63 @@ describe('resolveWorkOwners', () => {
   it('resolves an alias no resource records, and a work URI, to nothing', async () => {
     expect(await resolve(INVENTED_ALIAS)).toEqual([]);
     expect(await resolve(GDPR)).toEqual([]);
+  });
+
+  /**
+   * #295 reproducing tests: partial consolidated replicas carry `act_consolidated_date`
+   * and an `owl:sameAs` `resource/celex/` alias without `cdm:resource_legal_id_celex`.
+   */
+  it('resolves aliases and expressions of partial consolidated replicas with decoded CELEX and holdsCelexAlias true (#295)', async () => {
+    expect(await resolve(ALIASES.batteriesPartialEli.uri)).toEqual([
+      {
+        work: ALIAS_WORKS.batteriesPartial.uri,
+        kind: 'work alias',
+        celexCount: 1,
+        celex: '02023R1542-20261111',
+        holdsCelexAlias: true,
+      },
+    ]);
+    expect(await resolve(BATTERIES_PARTIAL_BELOW.expression)).toEqual([
+      {
+        work: ALIAS_WORKS.batteriesPartial.uri,
+        kind: 'expression',
+        celexCount: 1,
+        celex: '02023R1542-20261111',
+        holdsCelexAlias: true,
+      },
+    ]);
+    expect(await resolve(ALIASES.ecbPartialEli.uri)).toEqual([
+      {
+        work: ALIAS_WORKS.ecbPartial.uri,
+        kind: 'work alias',
+        celexCount: 1,
+        celex: '02014D0029(01)-20170822',
+        holdsCelexAlias: true,
+      },
+    ]);
+    // A CELEX-less consolidated work (no resource/celex/ alias) stays CELEX-less.
+    expect(await resolve(ALIASES.celexlessConsAlias.uri)).toEqual([
+      {
+        work: ALIAS_WORKS.celexlessCons.uri,
+        kind: 'work alias',
+        celexCount: 0,
+        holdsCelexAlias: false,
+      },
+    ]);
+  });
+
+  it('traversalSource reads partial consolidated bare work URIs via act_consolidated_date + resource/celex/ alias (#295)', async () => {
+    const svc = { ...stubCellar, timeoutMs: 5_000 };
+    expect(await traversalSource(svc, ALIAS_WORKS.batteriesPartial.uri, true, ctx)).toEqual({
+      kind: 'direct',
+      celex: '02023R1542-20261111',
+    });
+    expect(await traversalSource(svc, ALIAS_WORKS.ecbPartial.uri, true, ctx)).toEqual({
+      kind: 'direct',
+      celex: '02014D0029(01)-20170822',
+    });
+    expect(await traversalSource(svc, ALIAS_WORKS.celexlessCons.uri, true, ctx)).toEqual({
+      kind: 'direct',
+    });
   });
 });

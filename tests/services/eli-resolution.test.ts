@@ -12,8 +12,13 @@ import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it, vi } from 'vitest';
 import {
   CELEX_PATTERN,
+  celexAliasUri,
   celexLiteral,
   celexOfAliasUri,
+  decodeCelexAlias,
+  deriveCelexFromEli,
+  eliMatchesNotice,
+  encodeCelexAliasSegment,
   escapeSparqlLiteral,
   extractCelex,
   isPrefixedCaseNumber,
@@ -21,7 +26,9 @@ import {
   isValidCalendarDate,
   normalizeCelex,
   normalizeEli,
+  normalizePublicationsEli,
   normalizeWorkUri,
+  PUBLICATIONS_ELI_NAMESPACE,
   resolveEliToWork,
 } from '@/services/cellar-sparql/eli-resolution.js';
 import { LANGUAGE_TO_ISO_639_2 } from '@/services/eurlex-content/eurlex-content-service.js';
@@ -647,7 +654,7 @@ describe('resolveEliToWork (#197, #202)', () => {
     const sparql = query.mock.calls[0]?.[0] as string;
     expect(sparql).toContain(`?work cdm:resource_legal_eli "${CORRIGENDUM_ELI}"^^xsd:anyURI .`);
     expect(sparql).toMatch(
-      /^\nSELECT \?work \?celexNumber \?type \?date \?title \?inForce \?baseInForce WHERE \{/,
+      /^\nSELECT \?work \?celexNumber \?type \?date \?consDate \?title \?inForce \?baseInForce WHERE \{/,
     );
     expect(sparql).toContain('OPTIONAL { ?work cdm:resource_legal_in-force ?inForce . }');
     expect(sparql).toContain('?expr cdm:expression_belongs_to_work ?work .');
@@ -708,6 +715,93 @@ describe('resolveEliToWork (#197, #202)', () => {
 
     expect(rows).toEqual([]);
     expect(query).toHaveBeenCalledTimes(1);
+  });
+
+  /**
+   * #295 reproducing tests: on a partial consolidated replica, `cdm:resource_legal_eli`
+   * and `cdm:resource_legal_id_celex` are absent while `owl:sameAs` under
+   * `http://publications.europa.eu/resource/eli/` + `http://publications.europa.eu/resource/celex/`
+   * and `cdm:act_consolidated_date` remain present.
+   */
+  it('resolves a partial consolidated ELI via owl:sameAs + act_consolidated_date and decodes percent-encoded CELEX aliases (#295)', async () => {
+    const partialQuery = vi.fn(async (sparql: string) => {
+      const hasAliasArm =
+        sparql.includes(
+          '<http://www.w3.org/2002/07/owl#sameAs> <http://publications.europa.eu/resource/eli/dec/2014/477/2017-08-22>',
+        ) &&
+        sparql.includes('cdm:act_consolidated_date') &&
+        sparql.includes('http://publications.europa.eu/resource/celex/');
+      if (!hasAliasArm) return [];
+      return [
+        {
+          work: {
+            type: 'uri',
+            value:
+              'http://publications.europa.eu/resource/cellar/700327e1-8af4-437d-bea8-2c575008e4e0',
+          },
+          celexNumber: literal('02014D0029%2801%29-20170822'),
+          consDate: literal('2017-08-22'),
+          baseInForce: literal('0'),
+          title: literal('Decision of the European Central Bank of 2 July 2014'),
+        },
+      ];
+    });
+
+    const rows = await resolveEliToWork(
+      { query: partialQuery },
+      'http://data.europa.eu/eli/dec/2014/477/2017-08-22',
+      ctx,
+    );
+
+    expect(partialQuery).toHaveBeenCalledTimes(1);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.celexNumber?.value).toBe('02014D0029(01)-20170822');
+    expect(rows[0]?.consDate?.value).toBe('2017-08-22');
+  });
+
+  it('omits the owl:sameAs ELI IRI arm when the caller ELI carries SPARQL-unsafe IRI characters (#295)', async () => {
+    const query = vi.fn(async (_q: string): Promise<Rows> => []);
+    await resolveEliToWork(
+      { query },
+      'http://data.europa.eu/eli/reg/2023/1542/2026-11-11>bad',
+      ctx,
+    );
+
+    const sparql = query.mock.calls[0]?.[0] as string;
+    expect(sparql).not.toContain('http://publications.europa.eu/resource/eli/');
+  });
+});
+
+describe('CELEX and ELI alias helpers (#295)', () => {
+  it('encodes RFC 3986 / ENCODE_FOR_URI CELEX alias segments and builds alias URIs', () => {
+    expect(encodeCelexAliasSegment('02023R1542-20261111')).toBe('02023R1542-20261111');
+    expect(encodeCelexAliasSegment('02014D0029(01)-20170822')).toBe('02014D0029%2801%29-20170822');
+    expect(encodeCelexAliasSegment('12016E/TXT')).toBe('12016E%2FTXT');
+    expect(encodeCelexAliasSegment("A!'()*")).toBe('A%21%27%28%29%2A');
+    expect(celexAliasUri('02014D0029(01)-20170822')).toBe(
+      'http://publications.europa.eu/resource/celex/02014D0029%2801%29-20170822',
+    );
+  });
+
+  it('decodes CELEX alias suffixes and full URIs safely without throwing on malformed escapes', () => {
+    expect(decodeCelexAlias('02014D0029%2801%29-20170822')).toBe('02014D0029(01)-20170822');
+    expect(
+      decodeCelexAlias('http://publications.europa.eu/resource/celex/02014D0029%2801%29-20170822'),
+    ).toBe('02014D0029(01)-20170822');
+    expect(decodeCelexAlias('02023R1542-20261111')).toBe('02023R1542-20261111');
+    expect(decodeCelexAlias('02014%ZZ-20170822')).toBe('02014%ZZ-20170822');
+  });
+
+  it('rewrites PUBLICATIONS_ELI_NAMESPACE URIs to ELI_NAMESPACE and leaves others unchanged', () => {
+    expect(PUBLICATIONS_ELI_NAMESPACE).toBe('http://publications.europa.eu/resource/eli/');
+    expect(
+      normalizePublicationsEli(
+        'http://publications.europa.eu/resource/eli/reg/2023/1542/2026-11-11',
+      ),
+    ).toBe('http://data.europa.eu/eli/reg/2023/1542/2026-11-11');
+    expect(normalizePublicationsEli('http://data.europa.eu/eli/reg/2023/1542/2026-11-11')).toBe(
+      'http://data.europa.eu/eli/reg/2023/1542/2026-11-11',
+    );
   });
 });
 
@@ -827,6 +921,79 @@ describe('escapeSparqlLiteral runs in linear time', () => {
       expectLinearGrowth((n) => {
         const value = input(n);
         return () => escapeSparqlLiteral(value);
+      }, 50),
+    0,
+  );
+});
+
+describe('deriveCelexFromEli and eliMatchesNotice (#296)', () => {
+  it.each([
+    ['reg /oj', 'http://data.europa.eu/eli/reg/2016/679/oj', '32016R0679'],
+    ['reg bare', 'http://data.europa.eu/eli/reg/2016/679', '32016R0679'],
+    ['reg_impl /oj', 'http://data.europa.eu/eli/reg_impl/2026/2870/oj', '32026R2870'],
+    ['reg_impl bare', 'http://data.europa.eu/eli/reg_impl/2026/2870', '32026R2870'],
+    ['reg_del /oj', 'http://data.europa.eu/eli/reg_del/2026/2330/oj', '32026R2330'],
+    ['dir /oj', 'http://data.europa.eu/eli/dir/1995/46/oj', '31995L0046'],
+    ['dir_impl bare', 'http://data.europa.eu/eli/dir_impl/2020/1', '32020L0001'],
+    ['dir_del /oj', 'http://data.europa.eu/eli/dir_del/2020/12/oj', '32020L0012'],
+    ['dec /oj', 'http://data.europa.eu/eli/dec/2026/2858/oj', '32026D2858'],
+    ['dec_impl bare', 'http://data.europa.eu/eli/dec_impl/2024/123', '32024D0123'],
+    ['dec_del /oj', 'http://data.europa.eu/eli/dec_del/2024/1234/oj', '32024D1234'],
+    [
+      'https eur-lex with language segment',
+      'https://eur-lex.europa.eu/eli/reg_impl/2026/2870/oj/eng',
+      '32026R2870',
+    ],
+  ])('derives CELEX for %s', (_label, eli, expected) => {
+    expect(deriveCelexFromEli(eli)).toBe(expected);
+  });
+
+  it.each([
+    ['consolidated date ELI', 'http://data.europa.eu/eli/reg/2023/1542/2026-11-11'],
+    ['corrigendum ELI', 'http://data.europa.eu/eli/reg/2016/679/corrigendum/2016-11-22/oj'],
+    ['sub-article ELI', 'http://data.europa.eu/eli/reg/2016/679/art_1/oj'],
+    ['format segment after language', 'http://data.europa.eu/eli/reg/2016/679/oj/eng/pdf'],
+    ['reg_financ (CELEX type Q)', 'http://data.europa.eu/eli/reg_financ/1968/313/oj'],
+    ['dec_draft (sector 2)', 'http://data.europa.eu/eli/dec_draft/2025/456/oj'],
+    ['treaty ELI', 'http://data.europa.eu/eli/treaty/tfeu_2012/oj'],
+    ['5-digit number', 'http://data.europa.eu/eli/reg/2026/10000/oj'],
+    ['zero number', 'http://data.europa.eu/eli/reg/2026/0/oj'],
+    ['zero-padded zero number', 'http://data.europa.eu/eli/reg/2026/0000/oj'],
+    ['year before 1951', 'http://data.europa.eu/eli/reg/1950/1/oj'],
+    ['year 0000', 'http://data.europa.eu/eli/reg/0000/1/oj'],
+    ['far-future year', 'http://data.europa.eu/eli/reg/2099/1/oj'],
+    ['non-ELI string', '32026R2870'],
+  ])('returns undefined for %s', (_label, eli) => {
+    expect(deriveCelexFromEli(eli)).toBeUndefined();
+  });
+
+  it('matches exact ELI or bare work-level /oj against normalized notice ELIs only', () => {
+    const noticeElis = ['http://data.europa.eu/eli/reg_impl/2026/2870/oj'];
+    expect(eliMatchesNotice('http://data.europa.eu/eli/reg_impl/2026/2870/oj', noticeElis)).toBe(
+      true,
+    );
+    expect(eliMatchesNotice('http://data.europa.eu/eli/reg_impl/2026/2870', noticeElis)).toBe(true);
+    expect(
+      eliMatchesNotice('https://eur-lex.europa.eu/eli/reg_impl/2026/2870/oj/eng', noticeElis),
+    ).toBe(true);
+    expect(eliMatchesNotice('http://data.europa.eu/eli/reg/2026/2870/oj', noticeElis)).toBe(false);
+    expect(
+      eliMatchesNotice('http://data.europa.eu/eli/reg_impl/2026/2870/2026-12-27', noticeElis),
+    ).toBe(false);
+  });
+
+  it.each([
+    ['LF long tail', (n: number) => `http://data.europa.eu/eli/reg/2026/1/${'a\n'.repeat(n / 2)}`],
+    [
+      'CRLF long tail',
+      (n: number) => `http://data.europa.eu/eli/reg/2026/1/${'a\r\n'.repeat(n / 3)}`,
+    ],
+  ])(
+    'deriveCelexFromEli runs in linear time (%s)',
+    (_label, build) =>
+      expectLinearGrowth((n) => {
+        const value = build(n);
+        return () => deriveCelexFromEli(value);
       }, 50),
     0,
   );

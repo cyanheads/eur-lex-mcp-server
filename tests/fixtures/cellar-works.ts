@@ -65,7 +65,12 @@ export function canonicalWork(celex: string): string {
 
 /** True for the CELEX → work resolution query (the one that reads the `owl:sameAs` alias). */
 export function isResolutionQuery(sparql: string): boolean {
-  return sparql.includes('VALUES ?celexNumber') && sparql.includes('owl#sameAs');
+  return (
+    (sparql.includes('VALUES ?celexNumber') ||
+      sparql.includes('SELECT DISTINCT ?celexNumber ?work ?canonicalAlias') ||
+      sparql.includes('VALUES ?canonicalAlias')) &&
+    sparql.includes('owl#sameAs')
+  );
 }
 
 /** True for the case-law facts query (#178), keyed by the resolved works. */
@@ -75,10 +80,28 @@ export function isCaseLawFactsQuery(sparql: string): boolean {
 
 /** The CELEX values a resolution query asks for, unescaped, in `VALUES` order. */
 export function requestedCelex(sparql: string): string[] {
-  const values = /VALUES \?celexNumber \{([^}]*)\}/.exec(sparql)?.[1] ?? '';
-  return [...values.matchAll(/"((?:[^"\\]|\\.)*)"\^\^xsd:string/g)].map((m) =>
-    (m[1] ?? '').replace(/\\(.)/g, '$1'),
-  );
+  const values = /VALUES \?celexNumber \{([^}]*)\}/.exec(sparql)?.[1];
+  if (values !== undefined) {
+    return [...values.matchAll(/"((?:[^"\\]|\\.)*)"\^\^xsd:string/g)].map((m) =>
+      (m[1] ?? '').replace(/\\(.)/g, '$1'),
+    );
+  }
+  const bound = /BIND\("((?:[^"\\]|\\.)*)"\^\^xsd:string AS \?celexNumber\)/.exec(sparql)?.[1];
+  if (bound !== undefined) return [bound.replace(/\\(.)/g, '$1')];
+  const aliases = /VALUES \?canonicalAlias \{([^}]*)\}/.exec(sparql)?.[1];
+  if (aliases !== undefined) {
+    return [
+      ...aliases.matchAll(/<http:\/\/publications\.europa\.eu\/resource\/celex\/([^>]+)>/g),
+    ].map((m) => {
+      const raw = m[1] ?? '';
+      try {
+        return decodeURIComponent(raw);
+      } catch {
+        return raw;
+      }
+    });
+  }
+  return [];
 }
 
 /**

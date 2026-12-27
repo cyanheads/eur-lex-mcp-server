@@ -27,6 +27,7 @@ import { pagingClauses } from '../helpers/sort-window.js';
 
 // --- Service mock ---
 const mockQuery = vi.fn();
+const mockFetchIdentifiersNotice = vi.fn();
 let mockMaxResults = 100;
 // maxResults mirrors the real service ceiling; the handler clamps the summary cap to it.
 vi.mock('@/services/cellar-sparql/cellar-sparql-service.js', () => ({
@@ -39,6 +40,12 @@ vi.mock('@/services/cellar-sparql/cellar-sparql-service.js', () => ({
     bindingValue: (binding: Record<string, { value?: string }> | undefined, field: string) =>
       binding?.[field]?.value,
   },
+}));
+vi.mock('@/services/eurlex-content/eurlex-content-service.js', async (importOriginal) => ({
+  ...(await importOriginal()),
+  getEurLexContentService: () => ({
+    fetchIdentifiersNotice: mockFetchIdentifiersNotice,
+  }),
 }));
 
 const GDPR_WORK_URI =
@@ -162,6 +169,8 @@ const readOverWire = resourceReader(eurlex_document_relations_resource);
 describe('eurlex_document_relations_resource', () => {
   beforeEach(() => {
     mockQuery.mockReset();
+    mockFetchIdentifiersNotice.mockReset();
+    mockFetchIdentifiersNotice.mockResolvedValue({ kind: 'not_found' });
     mockMaxResults = 100;
   });
 
@@ -1800,6 +1809,79 @@ describe('eurlex_document_relations_resource', () => {
           createMockContext({ errors: eurlex_document_relations_resource.errors }),
         ),
       ).rejects.toThrow('unexpected');
+    });
+
+    it('resolves a partial consolidated CELEX and decodes percent-encoded consolidated_version aliases (#295)', async () => {
+      const partialWork = `${CELLAR}25ae2154-fe55-11f1-b38b-01aa75ed71a1`;
+      mockQuery.mockImplementation(async (q: string) => {
+        if (isBaseQuery(q)) return [{ baseCelex: { type: 'literal', value: '32023R1542' } }];
+        if (
+          q.includes(
+            '<http://www.w3.org/2002/07/owl#sameAs> <http://publications.europa.eu/resource/celex/02023R1542-20261111>',
+          ) &&
+          q.includes('cdm:act_consolidated_date')
+        ) {
+          return [
+            {
+              celexNumber: { type: 'literal', value: '02023R1542-20261111' },
+              work: { type: 'uri', value: partialWork },
+              canonicalAlias: {
+                type: 'uri',
+                value: 'http://publications.europa.eu/resource/celex/02023R1542-20261111',
+              },
+            },
+          ];
+        }
+        return [];
+      });
+
+      const params = eurlex_document_relations_resource.params!.parse({
+        celexNumber: '02023R1542-20261111',
+      });
+      const result = (await eurlex_document_relations_resource.handler(
+        params,
+        createMockContext({ errors: eurlex_document_relations_resource.errors }),
+      )) as Record<string, unknown>;
+
+      expect(result).toMatchObject({
+        celex_number: '02023R1542-20261111',
+        work_uri: partialWork,
+        base_act_celex: '32023R1542',
+      });
+
+      // Base act returns percent-encoded consolidated_version alias decoded.
+      mockQuery.mockReset();
+      mockQuery.mockImplementation(
+        routeQuery({
+          resolve: [makeResolveBinding(`${CELLAR}ba8c0621-0f01-11e4-a7d0-01aa75ed71a1`)],
+          consolidated: [
+            {
+              ...makeRelationBinding({
+                relatedWork: `${CELLAR}700327e1-8af4-437d-bea8-2c575008e4e0`,
+                direction: 'incoming',
+                relatedCelex: '02014D0029%2801%29-20170822',
+              }),
+              relatedDateMax: { type: 'literal', value: '2017-08-22' },
+            },
+          ],
+        }),
+      );
+      const baseParams = eurlex_document_relations_resource.params!.parse({
+        celexNumber: '32014D0029(01)',
+      });
+      const baseResult = (await eurlex_document_relations_resource.handler(
+        baseParams,
+        createMockContext({ errors: eurlex_document_relations_resource.errors }),
+      )) as { relations: Array<Record<string, unknown>> };
+      expect(baseResult.relations).toEqual([
+        {
+          relation_type: 'consolidated_version',
+          direction: 'incoming',
+          related_work_uri: `${CELLAR}700327e1-8af4-437d-bea8-2c575008e4e0`,
+          related_celex_number: '02014D0029(01)-20170822',
+          related_date: '2017-08-22',
+        },
+      ]);
     });
   });
 });

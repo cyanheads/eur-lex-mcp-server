@@ -139,6 +139,9 @@ describe('eurlex_get_document naming the languages a work is held in (#241)', ()
               },
             ]);
           }
+          if (query.includes('cdm:work_has_resource-type')) {
+            return results([{ ownCelex: { type: 'literal', value: 'full-replica' } }]);
+          }
           return results([]);
         }
         if (url.startsWith(`${CONTENT_HOST}/resource/celex/`)) return answerContent(init);

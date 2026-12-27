@@ -41,10 +41,25 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
-import { withRetry } from '@cyanheads/mcp-ts-core/utils';
+import { BoundedCache, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { parse } from 'node-html-parser';
 import type { ServerConfig } from '@/config/server-config.js';
+import {
+  EURLEX_LANGUAGES,
+  type EurLexLanguage,
+  LANGUAGE_TO_ISO_639_2,
+} from '@/services/cellar-sparql/cdm-labels.js';
+import {
+  CELEX_ALIAS_NAMESPACE,
+  decodeCelexAlias,
+  encodeCelexAliasSegment,
+  isSafeSparqlIri,
+  normalizeEli,
+  normalizePublicationsEli,
+  normalizeWorkUri,
+} from '@/services/cellar-sparql/eli-resolution.js';
 import { type ActHeading, type RankedBoundary, readDocumentStructure } from './act-structure.js';
+import { directChildrenByTag } from './dom-elements.js';
 import { readFormexPackage } from './formex-package.js';
 import { convertBody } from './html-to-markdown.js';
 
@@ -60,74 +75,11 @@ export type ContentFormat = 'html' | 'xml' | 'markdown';
  */
 type WireFormat = 'html' | 'xml';
 
-/** Language codes supported by EUR-Lex (24 official EU languages). */
-export const EURLEX_LANGUAGES = [
-  'EN',
-  'FR',
-  'DE',
-  'ES',
-  'IT',
-  'PL',
-  'PT',
-  'NL',
-  'CS',
-  'DA',
-  'EL',
-  'ET',
-  'FI',
-  'HU',
-  'LT',
-  'LV',
-  'MT',
-  'RO',
-  'SK',
-  'SL',
-  'SV',
-  'BG',
-  'HR',
-  'GA',
-] as const;
-
-export type EurLexLanguage = (typeof EURLEX_LANGUAGES)[number];
+export { EURLEX_LANGUAGES, type EurLexLanguage, LANGUAGE_TO_ISO_639_2 };
 
 /** Why an ordinary content fetch completed without a usable body. */
 export type ContentUnavailabilityReason =
   'no_representation' | 'upstream_failure' | 'multipart_incomplete';
-
-/**
- * Map EUR-Lex two-letter language codes to the ISO 639-2/T (terminological,
- * three-letter) codes CELLAR's content-negotiation resolver accepts in
- * `Accept-Language`. CELLAR rejects bibliographic 639-2/B codes (`ger`, `fre`,
- * `dut`, …), so the terminological forms (`deu`, `fra`, `nld`, …) are used. Upper-
- * cased, each is also the code of CELLAR's language authority table (`FRA`), which
- * eurlex_get_document reads an expression title by.
- */
-export const LANGUAGE_TO_ISO_639_2: Record<EurLexLanguage, string> = {
-  EN: 'eng',
-  FR: 'fra',
-  DE: 'deu',
-  ES: 'spa',
-  IT: 'ita',
-  PL: 'pol',
-  PT: 'por',
-  NL: 'nld',
-  CS: 'ces',
-  DA: 'dan',
-  EL: 'ell',
-  ET: 'est',
-  FI: 'fin',
-  HU: 'hun',
-  LT: 'lit',
-  LV: 'lav',
-  MT: 'mlt',
-  RO: 'ron',
-  SK: 'slk',
-  SL: 'slv',
-  SV: 'swe',
-  BG: 'bul',
-  HR: 'hrv',
-  GA: 'gle',
-};
 
 /**
  * The ISO 639-2/B codes that differ from a language's terminological code and name
@@ -186,6 +138,118 @@ const ACCEPT_BY_FORMAT: Record<WireFormat, readonly string[]> = {
 const FORMEX_PACKAGE_ACCEPT = 'application/zip;mtype=fmx4';
 
 /**
+ * Identifiers notice negotiation header (#296): a small (~900 B) XML document
+ * carrying the canonical CELLAR work URI and `<SAMEAS>` CELEX/ELI aliases, served
+ * even while CELLAR's SPARQL replicas have not finished loading a new act's metadata.
+ */
+const IDENTIFIERS_NOTICE_ACCEPT = 'application/xml;notice=identifiers';
+
+/** Fast, single-attempt budget for optional identifiers-notice fallback checks (#296). */
+const IDENTIFIERS_NOTICE_TIMEOUT_MS = 10_000;
+
+/** Sentence disclosing that CELLAR's content resolver did not answer a notice check. */
+export const IDENTIFIERS_NOTICE_UNCHECKED =
+  "CELLAR's content resolver did not answer whether it holds this act; call again to check.";
+
+/** CELLAR work namespace (`http://publications.europa.eu/resource/cellar/`). */
+const CELLAR_WORK_NAMESPACE = 'http://publications.europa.eu/resource/cellar/';
+
+/** Extract a safe bare CELLAR work ID (no `.`, `/`, `?`, `#`, or SPARQL-unsafe chars). */
+function cellarWorkId(uri: string): string | undefined {
+  if (!uri.startsWith(CELLAR_WORK_NAMESPACE)) return undefined;
+  const id = uri.slice(CELLAR_WORK_NAMESPACE.length);
+  return id !== '' && !/[./?#]/.test(id) && isSafeSparqlIri(uri) ? id : undefined;
+}
+
+/** Parsed fields of a CELLAR `<NOTICE type="identifier">` XML document (#296). */
+export interface IdentifiersNotice {
+  /** Unencoded CELEX identifiers listed in `<SAMEAS><URI>` with `<TYPE>celex</TYPE>`. */
+  celexNumbers: string[];
+  /** Canonical `http://data.europa.eu/eli/...` URIs from `<SAMEAS><URI>` with `<TYPE>eli</TYPE>`. */
+  elis: string[];
+  /** Validated `http://publications.europa.eu/resource/cellar/{id}` work URI. */
+  workUri: string;
+}
+
+/** Outcome of a single identifiers-notice GET against CELLAR's content resolver (#296). */
+export type IdentifiersNoticeResult =
+  | { kind: 'found'; notice: IdentifiersNotice }
+  | { kind: 'not_found' }
+  | { kind: 'unchecked'; sentence: string };
+
+/** Read the trimmed text of the first direct child element with lower-case `tag`. */
+function directChildText(
+  el: Parameters<typeof directChildrenByTag>[0],
+  tag: string,
+): string | undefined {
+  const text = directChildrenByTag(el, [tag])[0]?.text.trim();
+  return text ? text : undefined;
+}
+
+/**
+ * Parse a CELLAR `<NOTICE type="identifier">` XML document (#296) into its validated
+ * CELLAR work URI, CELEX identifiers, and canonical `data.europa.eu/eli/...` URIs.
+ * Returns `undefined` for malformed XML, non-identifier notices, or a missing/invalid
+ * CELLAR work URI.
+ */
+export function parseIdentifiersNotice(xml: string): IdentifiersNotice | undefined {
+  const root = parse(xml);
+  const notice = directChildrenByTag(root, ['notice'])[0];
+  if (notice?.getAttribute('type')?.trim().toLowerCase() !== 'identifier') {
+    return undefined;
+  }
+
+  let workUri: string | undefined;
+  for (const uriEl of directChildrenByTag(notice, ['uri'])) {
+    if (directChildText(uriEl, 'type')?.toLowerCase() !== 'cellar') continue;
+    const rawValue = directChildText(uriEl, 'value');
+    if (!rawValue) continue;
+    const candidate = normalizeWorkUri(rawValue);
+    if (cellarWorkId(candidate) !== undefined) {
+      workUri = candidate;
+      break;
+    }
+  }
+  if (!workUri) return undefined;
+
+  const celexNumbers: string[] = [];
+  const seenCelex = new Set<string>();
+  const elis: string[] = [];
+  const seenEli = new Set<string>();
+
+  for (const sameas of directChildrenByTag(notice, ['sameas'])) {
+    for (const uriEl of directChildrenByTag(sameas, ['uri'])) {
+      const kind = directChildText(uriEl, 'type')?.toLowerCase();
+      if (kind === 'celex') {
+        let celex = directChildText(uriEl, 'identifier');
+        if (!celex) {
+          const rawValue = directChildText(uriEl, 'value');
+          const normalized = rawValue ? normalizeWorkUri(rawValue) : '';
+          if (normalized.startsWith(CELEX_ALIAS_NAMESPACE)) {
+            celex = decodeCelexAlias(normalized);
+          }
+        }
+        if (celex && !seenCelex.has(celex.toUpperCase())) {
+          seenCelex.add(celex.toUpperCase());
+          celexNumbers.push(celex);
+        }
+      } else if (kind === 'eli') {
+        const rawValue = directChildText(uriEl, 'value');
+        if (rawValue) {
+          const eli = normalizeEli(normalizePublicationsEli(normalizeWorkUri(rawValue)));
+          if (eli && !seenEli.has(eli)) {
+            seenEli.add(eli);
+            elis.push(eli);
+          }
+        }
+      }
+    }
+  }
+
+  return { workUri, celexNumbers, elis };
+}
+
+/**
  * The PDF locations of a work, negotiated in one request (#227). CELLAR matches each
  * item's stored mime type exactly: bare `application/pdf` misses an item stored as
  * `application/pdf;type=pdfa1b` (the scanned Official Journal acts whose HTML omits
@@ -201,10 +265,12 @@ const BODY_CACHE_TTL_MS = 60 * 60 * 1000;
 
 /**
  * Most characters the body cache retains across all entries (#127). An engine
- * string holds one or two bytes per character, so this bounds the cached text at
- * 32 MB; an entry larger than the cap on its own is not stored.
+ * string holds one or two bytes per character, so `BoundedCache` bounds the
+ * retained text at 32 MB (`BODY_CACHE_MAX_CHARS * 2`); an entry larger than the
+ * cap on its own is not stored.
  */
 const BODY_CACHE_MAX_CHARS = 16_000_000;
+const BODY_CACHE_MAX_BYTES = BODY_CACHE_MAX_CHARS * 2;
 
 /** What an available body leaves out, counted across the full source. */
 export interface ContentOmissions {
@@ -296,52 +362,21 @@ function retainedChars(body: ServedBody): number {
 }
 
 /**
- * In-process LRU of served bodies (#127, #129), shared by every caller: act text
- * is public and the same for each tenant, so this is not `ctx.state`. Entries
- * expire after {@link BODY_CACHE_TTL_MS}, and the least recently used are evicted
- * to keep retained characters within {@link BODY_CACHE_MAX_CHARS}. Only completed
- * calls store, and there is no in-flight sharing, so a cold fetch runs under its
- * own caller's signal alone.
+ * Create the in-process LRU cache of served bodies (#127, #129), shared by every
+ * caller: act text is public and the same for each tenant, so this is not
+ * `ctx.state`. Entries expire after {@link BODY_CACHE_TTL_MS}, and the least
+ * recently used are evicted to keep retained text within
+ * {@link BODY_CACHE_MAX_BYTES}. Only completed calls store via `.get()` /
+ * `.set()` (no in-flight sharing), so a cold fetch runs under its own caller's
+ * signal alone.
  */
-class BodyCache {
-  private readonly entries = new Map<
-    string,
-    { body: ServedBody; chars: number; expiresAt: number }
-  >();
-  private retained = 0;
-
-  get(key: string): ServedBody | undefined {
-    const entry = this.entries.get(key);
-    if (!entry) return;
-    this.remove(key);
-    if (entry.expiresAt <= Date.now()) return;
-    this.entries.set(key, entry);
-    this.retained += entry.chars;
-    return entry.body;
-  }
-
-  set(key: string, body: ServedBody): void {
-    this.remove(key);
-    const chars = retainedChars(body);
-    if (chars > BODY_CACHE_MAX_CHARS) return;
-    const now = Date.now();
-    for (const [stale, entry] of this.entries) {
-      if (entry.expiresAt <= now) this.remove(stale);
-    }
-    for (const oldest of this.entries.keys()) {
-      if (this.retained + chars <= BODY_CACHE_MAX_CHARS) break;
-      this.remove(oldest);
-    }
-    this.entries.set(key, { body, chars, expiresAt: now + BODY_CACHE_TTL_MS });
-    this.retained += chars;
-  }
-
-  private remove(key: string): void {
-    const entry = this.entries.get(key);
-    if (!entry) return;
-    this.entries.delete(key);
-    this.retained -= entry.chars;
-  }
+function createBodyCache(): BoundedCache<ServedBody> {
+  return new BoundedCache<ServedBody>({
+    name: 'eurlex-content-body',
+    maxBytes: BODY_CACHE_MAX_BYTES,
+    ttlMs: BODY_CACHE_TTL_MS,
+    sizeOf: (body) => retainedChars(body) * 2,
+  });
 }
 
 /**
@@ -557,7 +592,7 @@ export interface FetchContentResult {
 export class EurLexContentService {
   private readonly baseUrl: string;
   private readonly timeoutMs: number;
-  private readonly cache = new BodyCache();
+  private readonly cache = createBodyCache();
 
   constructor(_config: AppConfig, _storage: StorageService, serverConfig: ServerConfig) {
     this.baseUrl = serverConfig.eurLexContentBaseUrl.replace(/\/$/, '');
@@ -572,11 +607,83 @@ export class EurLexContentService {
    * `…R%2802%29`. `encodeURIComponent` alone leaves `!'()*` literal.
    */
   buildContentUrl(celexNumber: string): string {
-    const segment = encodeURIComponent(celexNumber).replace(
-      /[!'()*]/g,
-      (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+    return `${this.baseUrl}/resource/celex/${encodeCelexAliasSegment(celexNumber)}`;
+  }
+
+  /**
+   * Fetch CELLAR's identifiers XML notice for a CELEX number (`Accept:
+   * application/xml;notice=identifiers`) on a SPARQL miss (#296). Bounded to 10 s
+   * with 0 retries; confirms the returned notice lists `celexNumber`. Rethrows
+   * caller cancellation (`ctx.signal.aborted`) without degrading.
+   */
+  async fetchIdentifiersNotice(
+    celexNumber: string,
+    ctx: Context,
+  ): Promise<IdentifiersNoticeResult> {
+    const result = await this.fetchIdentifiersNoticeUrl(this.buildContentUrl(celexNumber), ctx);
+    if (result.kind !== 'found') return result;
+    const target = celexNumber.toUpperCase();
+    if (!result.notice.celexNumbers.some((c) => c.toUpperCase() === target)) {
+      return { kind: 'not_found' };
+    }
+    return result;
+  }
+
+  /**
+   * Fetch CELLAR's identifiers XML notice for a bare CELLAR work URI
+   * (`http://publications.europa.eu/resource/cellar/{id}`) on a `work_uri` miss (#296).
+   * Only bare CELLAR work URIs under the configured `baseUrl` are requested (never
+   * arbitrary external URLs). Confirms the notice names the same work URI and carries
+   * at least one CELEX. Rethrows caller cancellation without degrading.
+   */
+  async fetchIdentifiersNoticeByWorkUri(
+    workUri: string,
+    ctx: Context,
+  ): Promise<IdentifiersNoticeResult> {
+    const normalized = normalizeWorkUri(workUri);
+    const id = cellarWorkId(normalized);
+    if (!id) return { kind: 'not_found' };
+    const result = await this.fetchIdentifiersNoticeUrl(
+      `${this.baseUrl}/resource/cellar/${encodeURIComponent(id)}`,
+      ctx,
     );
-    return `${this.baseUrl}/resource/celex/${segment}`;
+    if (result.kind !== 'found') return result;
+    if (result.notice.workUri !== normalized || result.notice.celexNumbers.length === 0) {
+      return { kind: 'not_found' };
+    }
+    return result;
+  }
+
+  /** Single-attempt, 10 s-bounded GET for an identifiers notice; degrades failures to `unchecked`. */
+  private async fetchIdentifiersNoticeUrl(
+    url: string,
+    ctx: Context,
+  ): Promise<IdentifiersNoticeResult> {
+    let response: Response;
+    let text: string;
+    try {
+      response = await fetch(url, {
+        headers: { Accept: IDENTIFIERS_NOTICE_ACCEPT },
+        signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(IDENTIFIERS_NOTICE_TIMEOUT_MS)]),
+        redirect: 'follow',
+      });
+      text = await response.text();
+    } catch (error) {
+      if (ctx.signal.aborted) throw error;
+      return { kind: 'unchecked', sentence: IDENTIFIERS_NOTICE_UNCHECKED };
+    }
+
+    if (isChallengeResponse(text)) {
+      return { kind: 'unchecked', sentence: IDENTIFIERS_NOTICE_UNCHECKED };
+    }
+    if (response.status === 404) return { kind: 'not_found' };
+    if (response.status !== 200) {
+      return { kind: 'unchecked', sentence: IDENTIFIERS_NOTICE_UNCHECKED };
+    }
+
+    const notice = parseIdentifiersNotice(text);
+    if (!notice) return { kind: 'unchecked', sentence: IDENTIFIERS_NOTICE_UNCHECKED };
+    return { kind: 'found', notice };
   }
 
   /**

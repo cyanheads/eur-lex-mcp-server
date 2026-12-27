@@ -22,7 +22,7 @@
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { CellarSparqlService } from './cellar-sparql-service.js';
-import { CELEX_ALIAS_NAMESPACE } from './eli-resolution.js';
+import { CELEX_ALIAS_NAMESPACE, decodeCelexAlias } from './eli-resolution.js';
 import { isDegradableCellarError } from './relation-traversal.js';
 import type { SparqlBinding } from './types.js';
 import { canonicalAliasPattern, isCanonicalRow, resolveCelexWorks } from './work-resolution.js';
@@ -42,7 +42,7 @@ export function isCellarWorkUri(uri: string): boolean {
 }
 
 type TraversalSource =
-  | { kind: 'direct' | 'unverified'; celex?: string }
+  | { kind: 'direct' | 'unverified'; celex?: string; multipleCelex?: boolean }
   | { kind: 'redirect'; celex: string; target: string };
 
 /**
@@ -64,8 +64,18 @@ export async function traversalSource(
 } ORDER BY ?sourceCelex LIMIT 2`;
   const query = bare
     ? `SELECT ?sourceCelex ?canonicalAlias WHERE {
-  { ${identity} }
-  ${canonicalAliasPattern('?sourceCelex', `<${work}>`)}
+  {
+    { ${identity} }
+    ${canonicalAliasPattern('?sourceCelex', `<${work}>`)}
+  }
+  UNION
+  {
+    <${work}> cdm:act_consolidated_date ?_consDateCheck ;
+      ${OWL_SAME_AS} ?canonicalAlias .
+    FILTER NOT EXISTS { <${work}> cdm:resource_legal_id_celex ?_hasCelex . }
+    FILTER(STRSTARTS(STR(?canonicalAlias), "${CELEX_ALIAS_NAMESPACE}"))
+    BIND(STRAFTER(STR(?canonicalAlias), "${CELEX_ALIAS_NAMESPACE}") AS ?sourceCelex)
+  }
 } LIMIT 2`
     : identity;
   // Incoming traversal relies on identity for treaty and national measure filters.
@@ -89,10 +99,14 @@ export async function traversalSource(
   try {
     const rows = required ?? (await bounded.query(query, ctx));
     const values = new Set(
-      rows.flatMap((row) => CellarSparqlService.bindingValue(row, 'sourceCelex') ?? []),
+      rows.flatMap((row) => {
+        const raw = CellarSparqlService.bindingValue(row, 'sourceCelex');
+        return raw ? [decodeCelexAlias(raw)] : [];
+      }),
     );
     const [celex] = values;
-    if (!celex || values.size !== 1) return { kind: 'direct' };
+    if (!celex) return { kind: 'direct' };
+    if (values.size !== 1) return { kind: 'direct', multipleCelex: true };
     identityCelex = celex;
     if (!bare || rows.some(isCanonicalRow)) return { kind: 'direct', celex };
     const target = (await resolveCelexWorks(bounded, [celex], ctx)).get(celex);
@@ -159,7 +173,7 @@ export function workOwnerQuery(safeUri: string): string {
     ),
   ];
   const celexAliasHeld = `(MAX(IF(STR(?ownCelexAlias) = CONCAT("${CELEX_ALIAS_NAMESPACE}", ENCODE_FOR_URI(STR(?celexValue))), 1, 0)) AS ?celexAliasHeld)`;
-  return `SELECT ?work ?kind (MIN(STR(?celexValue)) AS ?celex) (COUNT(DISTINCT ?celexValue) AS ?celexCount) ${celexAliasHeld} WHERE {\n  {\n    SELECT ?work ?kind WHERE {\n      ${arms.join('\n      UNION\n      ')}\n    }\n  }\n  OPTIONAL { ?work cdm:resource_legal_id_celex ?celexValue . }\n  OPTIONAL { ?work ${OWL_SAME_AS} ?ownCelexAlias . FILTER(STRSTARTS(STR(?ownCelexAlias), "${CELEX_ALIAS_NAMESPACE}")) }\n} GROUP BY ?work ?kind ORDER BY ?work LIMIT 2`;
+  return `SELECT ?work ?kind (MIN(STR(?celexValue)) AS ?celex) (COUNT(DISTINCT ?celexValue) AS ?celexCount) ${celexAliasHeld} (MIN(STR(?ownCelexAlias)) AS ?celexAlias) (MIN(STR(?consDate)) AS ?consDate) WHERE {\n  {\n    SELECT ?work ?kind WHERE {\n      ${arms.join('\n      UNION\n      ')}\n    }\n  }\n  OPTIONAL { ?work cdm:resource_legal_id_celex ?celexValue . }\n  OPTIONAL { ?work cdm:act_consolidated_date ?consDate . }\n  OPTIONAL { ?work ${OWL_SAME_AS} ?ownCelexAlias . FILTER(STRSTARTS(STR(?ownCelexAlias), "${CELEX_ALIAS_NAMESPACE}")) }\n} GROUP BY ?work ?kind ORDER BY ?work LIMIT 2`;
 }
 
 /** The work a URI names, and what the URI is relative to it. */
@@ -187,12 +201,22 @@ export function readWorkOwners(bindings: readonly SparqlBinding[]): WorkOwner[] 
     const rawKind = CellarSparqlService.bindingValue(binding, 'kind');
     const kind = OWNER_KINDS.find((candidate) => candidate === rawKind);
     if (!work || !kind || owners.some((owner) => owner.work === work)) continue;
-    const celex = CellarSparqlService.bindingValue(binding, 'celex');
+    const ownCelex = CellarSparqlService.bindingValue(binding, 'celex');
+    const ownCount = Number(CellarSparqlService.bindingValue(binding, 'celexCount'));
+    const celexAlias = CellarSparqlService.bindingValue(binding, 'celexAlias');
+    const consDate = CellarSparqlService.bindingValue(binding, 'consDate');
+    const fallbackCelex =
+      !ownCelex && consDate && celexAlias?.startsWith(CELEX_ALIAS_NAMESPACE)
+        ? decodeCelexAlias(celexAlias)
+        : undefined;
+    const celex = ownCelex ?? (fallbackCelex || undefined);
     owners.push({
       work,
       kind,
-      celexCount: Number(CellarSparqlService.bindingValue(binding, 'celexCount')),
-      holdsCelexAlias: CellarSparqlService.bindingValue(binding, 'celexAliasHeld') === '1',
+      celexCount: ownCelex ? ownCount : fallbackCelex ? 1 : ownCount,
+      holdsCelexAlias: ownCelex
+        ? CellarSparqlService.bindingValue(binding, 'celexAliasHeld') === '1'
+        : Boolean(fallbackCelex),
       ...(celex ? { celex } : {}),
     });
   }

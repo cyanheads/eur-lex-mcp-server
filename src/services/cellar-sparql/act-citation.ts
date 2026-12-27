@@ -12,6 +12,7 @@
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { LANGUAGE_AUTHORITY_URI } from './cdm-labels.js';
 import { CellarSparqlService } from './cellar-sparql-service.js';
+import { normalizePublicationsEli, PUBLICATIONS_ELI_NAMESPACE } from './eli-resolution.js';
 import { BEST_EFFORT_READ_TIMEOUT_MS, isDegradableCellarError } from './relation-traversal.js';
 import { cellarDate } from './sort-window.js';
 import type { SparqlBinding } from './types.js';
@@ -112,6 +113,7 @@ export function actCitationQuery(
   return `
 SELECT
   (MIN(STR(?eliValue)) AS ?eli)
+  (MIN(STR(?eliAliasValue)) AS ?eliAlias)
   (GROUP_CONCAT(DISTINCT CONCAT(STR(?entryIntoForceDate), "|", COALESCE(STR(?effectType), ""), "|", COALESCE(ENCODE_FOR_URI(STR(?effectComment)), "")); separator=" ") AS ?datesOfEffect)
   (GROUP_CONCAT(DISTINCT STR(?transpositionDate); separator=" ") AS ?transposition)
   (MIN(CONCAT(COALESCE(STR(?ojIssueDate), ""), "|", COALESCE(STR(?ojIssueCollection), ""), "|", COALESCE(STR(?ojIssueNumber), ""), "|", COALESCE(STR(?ojIssueClass), ""))) AS ?ojIssue)
@@ -134,6 +136,10 @@ WHERE {
     }
   }
   OPTIONAL { <${servedWork}> cdm:resource_legal_eli ?eliValue . }
+  OPTIONAL {
+    <${servedWork}> <${OWL}sameAs> ?eliAliasValue .
+    FILTER(STRSTARTS(STR(?eliAliasValue), "${PUBLICATIONS_ELI_NAMESPACE}"))
+  }
   OPTIONAL { <${actWork}> cdm:directive_date_transposition ?transpositionDate . }
   OPTIONAL {
     <${actWork}> cdm:resource_legal_published_in_official-journal ?ojIssueWork .
@@ -414,7 +420,12 @@ export function readActCitation(binding: SparqlBinding | undefined): ActCitation
         .flatMap((date) => cellarDate(date.slice(0, 10)) || []),
     ),
   ].sort();
-  const eli = value('eli');
+  const eliAlias = value('eliAlias');
+  const eli =
+    value('eli') ||
+    (eliAlias?.startsWith(PUBLICATIONS_ELI_NAMESPACE)
+      ? normalizePublicationsEli(eliAlias)
+      : undefined);
   return {
     ...(eli ? { eli } : {}),
     ...(ojReference ? { oj_reference: ojReference } : {}),

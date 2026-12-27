@@ -9,8 +9,14 @@
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
+import type { EurLexContentService } from '@/services/eurlex-content/eurlex-content-service.js';
 import { CellarSparqlService } from './cellar-sparql-service.js';
-import { CELEX_ALIAS_NAMESPACE, celexLiteral } from './eli-resolution.js';
+import {
+  CELEX_ALIAS_NAMESPACE,
+  celexAliasUri,
+  celexLiteral,
+  isSafeSparqlIri,
+} from './eli-resolution.js';
 import type { SparqlBinding } from './types.js';
 
 /**
@@ -120,9 +126,17 @@ export interface ResolvedCelexWork {
 /**
  * Resolve each CELEX to its work in one round trip: a `VALUES` join on the typed CELEX
  * literals, one row per work — with `perWork`, one per work and combination of its
- * column values. A CELEX no work holds is absent from the map; an empty list sends no
- * query. The query has no `LIMIT` because the `VALUES` list bounds it — no CELEX has
- * been seen with more than four works.
+ * column values. A single consolidated (sector `0`) CELEX uses a direct literal/IRI
+ * `UNION` gated on `cdm:act_consolidated_date` so partial SPARQL replicas (#295)
+ * resolve in one query; a mixed or multi-CELEX batch keeps the single-variable
+ * `VALUES ?celexNumber` query (avoiding multi-variable `VALUES (?c ?a)` + `UNION`,
+ * which degrades on Virtuoso) and follows up missed consolidated members with one
+ * single-variable `VALUES ?canonicalAlias` query. Non-consolidated CELEXes never touch
+ * the consolidated alias arm, keeping copy/summary aliases rejected.
+ *
+ * A CELEX no work holds is absent from the map; an empty list sends no query. The
+ * query has no `LIMIT` because the key list bounds it — no CELEX has been seen with
+ * more than four works.
  */
 export async function resolveCelexWorkRows(
   svc: Pick<CellarSparqlService, 'query'>,
@@ -135,6 +149,58 @@ export async function resolveCelexWorkRows(
 
   const variables = perWork?.variables.map((v) => ` ${v}`).join('') ?? '';
   const patterns = perWork?.patterns.map((p) => `\n  ${p}`).join('') ?? '';
+  const consolidated = distinct.filter((c) => c.startsWith('0'));
+
+  const resolved = new Map<string, ResolvedCelexWork>();
+  const addRowsByCelex = (rows: SparqlBinding[]) => {
+    const byCelex = Map.groupBy(rows, (b) => CellarSparqlService.bindingValue(b, 'celexNumber'));
+    for (const [celex, celexRows] of byCelex) {
+      if (!celex) continue;
+      const work = pickResolvedWork(celexRows);
+      if (!work) continue;
+      resolved.set(celex, {
+        work,
+        workRows: celexRows.filter((b) => CellarSparqlService.bindingValue(b, 'work') === work),
+        celexRows,
+      });
+    }
+  };
+
+  if (distinct.length === 1 && consolidated.length === 1) {
+    const celex = consolidated[0] as string;
+    const aliasUri = celexAliasUri(celex);
+    if (isSafeSparqlIri(aliasUri)) {
+      const literal = celexLiteral(celex);
+      const unionArms = `{
+      ?work cdm:resource_legal_id_celex ${literal} .
+      ${canonicalAliasPattern(literal)}
+    }
+    UNION
+    {
+      ?work <http://www.w3.org/2002/07/owl#sameAs> <${aliasUri}> ;
+        cdm:act_consolidated_date ?_consDateCheck .
+      BIND(<${aliasUri}> AS ?canonicalAlias)
+    }`;
+      const query = perWork
+        ? `
+SELECT DISTINCT ?celexNumber ?work ?canonicalAlias${variables} WHERE {
+  {
+    SELECT DISTINCT ?work ?canonicalAlias WHERE {
+      ${unionArms}
+    }
+  }
+  BIND(${literal} AS ?celexNumber)${patterns}
+}`
+        : `
+SELECT DISTINCT ?celexNumber ?work ?canonicalAlias WHERE {
+  ${unionArms}
+  BIND(${literal} AS ?celexNumber)
+}`;
+      addRowsByCelex(await svc.query(query, ctx));
+      return resolved;
+    }
+  }
+
   const query = `
 SELECT ?celexNumber ?work ?canonicalAlias${variables} WHERE {
   VALUES ?celexNumber { ${distinct.map(celexLiteral).join(' ')} }
@@ -142,21 +208,30 @@ SELECT ?celexNumber ?work ?canonicalAlias${variables} WHERE {
   ${canonicalAliasPattern('?celexNumber')}${patterns}
 }`;
 
-  const byCelex = Map.groupBy(await svc.query(query, ctx), (b) =>
-    CellarSparqlService.bindingValue(b, 'celexNumber'),
-  );
+  addRowsByCelex(await svc.query(query, ctx));
 
-  const resolved = new Map<string, ResolvedCelexWork>();
-  for (const [celex, rows] of byCelex) {
-    if (!celex) continue;
-    const work = pickResolvedWork(rows);
-    if (!work) continue;
-    resolved.set(celex, {
-      work,
-      workRows: rows.filter((b) => CellarSparqlService.bindingValue(b, 'work') === work),
-      celexRows: rows,
+  // Partial consolidated replicas missed by the typed-CELEX batch: recover via one
+  // single-variable VALUES ?canonicalAlias query (no UNION, indexed on owl:sameAs).
+  const missedConsolidated = consolidated
+    .filter((c) => !resolved.has(c))
+    .map((c) => [c, celexAliasUri(c)] as const)
+    .filter(([, aliasUri]) => isSafeSparqlIri(aliasUri));
+  if (missedConsolidated.length > 0) {
+    const byAlias = new Map(missedConsolidated.map(([c, aliasUri]) => [aliasUri, c]));
+    const aliasQuery = `
+SELECT ?canonicalAlias ?work${variables} WHERE {
+  VALUES ?canonicalAlias { ${missedConsolidated.map(([, uri]) => `<${uri}>`).join(' ')} }
+  ?work <http://www.w3.org/2002/07/owl#sameAs> ?canonicalAlias ;
+    cdm:act_consolidated_date ?_consDateCheck .${patterns}
+}`;
+    const aliasRows = (await svc.query(aliasQuery, ctx)).flatMap((row) => {
+      const alias = CellarSparqlService.bindingValue(row, 'canonicalAlias');
+      const celex = alias ? byAlias.get(alias) : undefined;
+      return celex ? [{ ...row, celexNumber: { type: 'literal', value: celex } }] : [];
     });
+    addRowsByCelex(aliasRows);
   }
+
   return resolved;
 }
 
@@ -168,4 +243,108 @@ export async function resolveCelexWorks(
 ): Promise<Map<string, string>> {
   const resolved = await resolveCelexWorkRows(svc, celexNumbers, ctx);
   return new Map([...resolved].map(([celex, { work }]) => [celex, work]));
+}
+
+/**
+ * Notice emitted when an act is served from a CELLAR SPARQL replica that has not yet
+ * finished loading its metadata (#296).
+ */
+export const PARTIAL_METADATA_NOTICE =
+  "CELLAR has not finished loading this act's metadata across its SPARQL replicas, so missing fields or relations do not establish their absence; retry later for complete metadata.";
+
+/**
+ * Combine an optional content-resolver unchecked disclosure with an optional
+ * `findHeldCelex` unchecked disclosure without duplicating boilerplate (#296).
+ */
+export function combineUncheckedDisclosures(
+  resolverUnchecked: string | undefined,
+  heldUnchecked: string | undefined,
+): string | undefined {
+  if (resolverUnchecked && heldUnchecked) {
+    return "CELLAR's content resolver did not answer whether it holds this act, and CELLAR did not answer whether it holds a CELEX one numbering convention away; call again to check.";
+  }
+  return resolverUnchecked ?? heldUnchecked;
+}
+
+/** Three-way Step 2 verification outcome for a work URI returned by CELLAR's identifiers notice (#296). */
+export type NoticeWorkVerification =
+  | { kind: 'full'; workUri: string; rows: SparqlBinding[] }
+  | { kind: 'partial'; workUri: string; rows: SparqlBinding[] }
+  | { kind: 'miss' };
+
+/**
+ * Step 2 SPARQL verification for a `<workUri>` discovered via CELLAR's identifiers
+ * notice (#296). Queries `<workUri>` once for `cdm:resource_legal_id_celex` and
+ * whether any `owl:sameAs` alias exists (plus optional `perWork` metadata columns for
+ * `eurlex_lookup_celex` in the same round trip):
+ *
+ * - Carries `celexNumber` in `cdm:resource_legal_id_celex` → `full` (serve normally).
+ * - Lacks `celexNumber` and carries any `owl:sameAs` or another `cdm:resource_legal_id_celex`
+ *   → `miss` (keeps copy/summary aliases like `62025CC0391_1`, `62012CJ0131_SUM` rejected).
+ * - Carries neither `cdm:resource_legal_id_celex` nor `owl:sameAs` → `partial` (serve
+ *   with {@link PARTIAL_METADATA_NOTICE}).
+ *
+ * SPARQL failures (timeout, unavailable, abort) propagate rather than serving an
+ * unverified work.
+ */
+export async function verifyNoticeWork(
+  svc: Pick<CellarSparqlService, 'query'>,
+  workUri: string,
+  celexNumber: string,
+  ctx: Context,
+  perWork?: PerWorkColumns,
+): Promise<NoticeWorkVerification> {
+  if (!isSafeSparqlIri(workUri)) return { kind: 'miss' };
+  const variables = perWork?.variables.map((v) => ` ${v}`).join('') ?? '';
+  const patterns = perWork?.patterns.map((p) => `\n  ${p}`).join('') ?? '';
+  const query = `
+SELECT ?work ?ownCelex ?hasAlias${variables} WHERE {
+  VALUES ?work { <${workUri}> }
+  OPTIONAL { ?work cdm:resource_legal_id_celex ?ownCelex . }
+  BIND(IF(EXISTS { <${workUri}> <http://www.w3.org/2002/07/owl#sameAs> ?_alias . }, 1, 0) AS ?hasAlias)${patterns}
+} LIMIT 100`;
+
+  const rows = await svc.query(query, ctx);
+  const target = celexNumber.toUpperCase();
+  const ownCelexes = rows
+    .map((row) => CellarSparqlService.bindingValue(row, 'ownCelex'))
+    .filter((value): value is string => Boolean(value));
+  if (ownCelexes.some((c) => c.toUpperCase() === target)) {
+    return { kind: 'full', workUri, rows };
+  }
+  const hasAnyAlias = rows.some((row) => CellarSparqlService.bindingValue(row, 'hasAlias') === '1');
+  if (ownCelexes.length > 0 || hasAnyAlias) {
+    return { kind: 'miss' };
+  }
+  return { kind: 'partial', workUri, rows };
+}
+
+/** Combined Step 1 (identifiers notice) + Step 2 (SPARQL verification) outcome for a CELEX miss (#296). */
+export type CelexNoticeResolution =
+  | { kind: 'full'; workUri: string; rows: SparqlBinding[] }
+  | { kind: 'partial'; workUri: string; rows: SparqlBinding[] }
+  | { kind: 'not_found' }
+  | { kind: 'unchecked'; sentence: string };
+
+/**
+ * Fallback on a SPARQL CELEX miss (#296): fetch `/resource/celex/{CELEX}` with
+ * `Accept: application/xml;notice=identifiers`, then run {@link verifyNoticeWork}.
+ */
+export async function resolveCelexViaNotice(
+  sparqlSvc: Pick<CellarSparqlService, 'query'>,
+  contentSvc: Pick<EurLexContentService, 'fetchIdentifiersNotice'>,
+  celexNumber: string,
+  ctx: Context,
+  perWork?: PerWorkColumns,
+): Promise<CelexNoticeResolution> {
+  const noticeResult = await contentSvc.fetchIdentifiersNotice(celexNumber, ctx);
+  if (noticeResult.kind !== 'found') return noticeResult;
+  const verified = await verifyNoticeWork(
+    sparqlSvc,
+    noticeResult.notice.workUri,
+    celexNumber,
+    ctx,
+    perWork,
+  );
+  return verified.kind === 'miss' ? { kind: 'not_found' } : verified;
 }

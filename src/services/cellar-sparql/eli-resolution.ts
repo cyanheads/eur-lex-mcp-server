@@ -29,14 +29,17 @@
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
-import { LANGUAGE_TO_ISO_639_2 } from '@/services/eurlex-content/eurlex-content-service.js';
-import { ENG_LANGUAGE_URI } from './cdm-labels.js';
+import { ENG_LANGUAGE_URI, LANGUAGE_TO_ISO_639_2 } from './cdm-labels.js';
 import type { CellarSparqlService } from './cellar-sparql-service.js';
 import { IN_FORCE_PATTERNS, IN_FORCE_VARIABLES } from './in-force.js';
 import type { SparqlBinding } from './types.js';
 
 /** ELI namespace prefix — all European Legislation Identifiers share this root. */
 export const ELI_NAMESPACE = 'http://data.europa.eu/eli/';
+
+/** CELLAR resource-type URI for consolidated texts (`CONS_TEXT`). */
+export const CONS_TEXT_RESOURCE_TYPE_URI =
+  'http://publications.europa.eu/resource/authority/resource-type/CONS_TEXT';
 
 /** Detect ELI URI format: starts with http://data.europa.eu/eli/ */
 export function isEliUri(identifier: string): boolean {
@@ -147,6 +150,47 @@ const CELLAR_RESOURCE_NAMESPACE = 'http://publications.europa.eu/resource/';
 /** Namespace of the CELEX alias URIs CELLAR records as `owl:sameAs` a work. */
 export const CELEX_ALIAS_NAMESPACE = `${CELLAR_RESOURCE_NAMESPACE}celex/`;
 
+/** Namespace of the ELI alias URIs CELLAR records as `owl:sameAs` a work. */
+export const PUBLICATIONS_ELI_NAMESPACE = `${CELLAR_RESOURCE_NAMESPACE}eli/`;
+
+/**
+ * Encode a CELEX segment per RFC 3986 / SPARQL `ENCODE_FOR_URI`: `encodeURIComponent`
+ * plus uppercase percent-encoding of `!'()*`, matching CELLAR `owl:sameAs` aliases
+ * (`02014D0029%2801%29-20170822`) and `buildContentUrl`.
+ */
+export function encodeCelexAliasSegment(celex: string): string {
+  return encodeURIComponent(celex).replace(
+    /[!'()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+/** Canonical CELLAR `resource/celex/{encoded}` alias IRI for a CELEX number. */
+export function celexAliasUri(celex: string): string {
+  return `${CELEX_ALIAS_NAMESPACE}${encodeCelexAliasSegment(celex)}`;
+}
+
+/**
+ * Percent-decode a `resource/celex/` alias suffix (or full alias URI) back to its
+ * CELEX spelling, returning malformed `%` sequences unchanged without throwing.
+ */
+export function decodeCelexAlias(raw: string): string {
+  const segment = raw.startsWith(CELEX_ALIAS_NAMESPACE)
+    ? raw.slice(CELEX_ALIAS_NAMESPACE.length)
+    : raw;
+  return decodeOrKeep(segment);
+}
+
+/**
+ * Rewrite a CELLAR `http://publications.europa.eu/resource/eli/...` alias URI to its
+ * canonical `http://data.europa.eu/eli/...` form; other URIs pass through unchanged.
+ */
+export function normalizePublicationsEli(uri: string): string {
+  return uri.startsWith(PUBLICATIONS_ELI_NAMESPACE)
+    ? `${ELI_NAMESPACE}${uri.slice(PUBLICATIONS_ELI_NAMESPACE.length)}`
+    : uri;
+}
+
 /**
  * A CELLAR work URI in the `http` form CELLAR stores: an `https` scheme or an
  * upper-case scheme or host is rewritten. Every other value is returned trimmed.
@@ -169,7 +213,7 @@ export function normalizeWorkUri(value: string): string {
 export function celexOfAliasUri(uri: string): string | undefined {
   const normalized = normalizeWorkUri(uri);
   if (!normalized.startsWith(CELEX_ALIAS_NAMESPACE)) return undefined;
-  const celex = decodeOrKeep(normalized.slice(CELEX_ALIAS_NAMESPACE.length)).toUpperCase();
+  const celex = decodeCelexAlias(normalized.slice(CELEX_ALIAS_NAMESPACE.length)).toUpperCase();
   return CELEX_PATTERN.test(celex) ? celex : undefined;
 }
 
@@ -205,6 +249,77 @@ export function normalizeCelex(value: string): string {
 
 /** An ELI root in any scheme or host case, on either host that serves ELIs, or with no scheme. */
 const ELI_ROOT = /^(?:https?:\/\/)?(?:data|eur-lex)\.europa\.eu\/eli\//i;
+
+/**
+ * Earliest year a CELEX carries after its sector character. A live check of the
+ * index hits (2026-09-25) found no sector-and-year prefix in 1900–1950, nor any
+ * past the current year.
+ */
+export const FIRST_CELEX_YEAR = 1951;
+
+/** The latest year a CELEX can carry: next year, since acts are numbered ahead of their year. */
+export function lastCelexYear(): number {
+  return new Date().getUTCFullYear() + 1;
+}
+
+/** Whether `year` runs from {@link FIRST_CELEX_YEAR} through {@link lastCelexYear}. */
+export function isCelexYear(year: number): boolean {
+  return year >= FIRST_CELEX_YEAR && year <= lastCelexYear();
+}
+
+/**
+ * Map of the 9 secondary-legislation ELI type segments whose CELEX maps
+ * deterministically to `3{year}{letter}{padded4}` (#296). Excludes `reg_financ`
+ * (CELEX type `Q`) and `dec_draft` (sector `2`), verified against CELLAR's ELI corpus.
+ */
+const SECONDARY_ELI_TYPE_LETTER: Readonly<Record<string, 'R' | 'L' | 'D'>> = {
+  reg: 'R',
+  reg_impl: 'R',
+  reg_del: 'R',
+  dir: 'L',
+  dir_impl: 'L',
+  dir_del: 'L',
+  dec: 'D',
+  dec_impl: 'D',
+  dec_del: 'D',
+};
+
+/**
+ * Work-level or OJ secondary-legislation ELI whose CELEX maps deterministically to
+ * `3{year}{R|L|D}{padded4}` (#296). Anchored with bounded quantifiers so cost stays
+ * linear in input length.
+ */
+const SECONDARY_LEGISLATION_ELI =
+  /^http:\/\/data\.europa\.eu\/eli\/(reg|reg_impl|reg_del|dir|dir_impl|dir_del|dec|dec_impl|dec_del)\/(\d{4})\/(\d{1,4})(?:\/oj)?$/;
+
+/**
+ * Derive a candidate sector-3 CELEX from a secondary-legislation work or OJ ELI
+ * (#296), or `undefined` for any other ELI (consolidated `/YYYY-MM-DD`, corrigenda,
+ * sub-articles, `reg_financ`, `dec_draft`, 5+ digit numbers, zero, or out-of-range
+ * years). Never treated as verified until the identifiers notice confirms the ELI.
+ */
+export function deriveCelexFromEli(eli: string): string | undefined {
+  const normalized = normalizeEli(eli);
+  const match = SECONDARY_LEGISLATION_ELI.exec(normalized);
+  if (!match) return undefined;
+  const [, type = '', yearText = '', numText = ''] = match;
+  const letter = SECONDARY_ELI_TYPE_LETTER[type];
+  const year = Number(yearText);
+  const num = Number(numText);
+  if (!letter || !isCelexYear(year) || num < 1) return undefined;
+  return `3${yearText}${letter}${numText.padStart(4, '0')}`;
+}
+
+/**
+ * True when `noticeElis` (normalized `http://data.europa.eu/eli/...` URIs from a
+ * CELLAR identifiers notice) confirms the requested `eli` — exact match, or
+ * `${normalized}/oj` when the caller passed a bare work-level ELI (#296).
+ */
+export function eliMatchesNotice(eli: string, noticeElis: readonly string[]): boolean {
+  const normalized = normalizeEli(eli);
+  if (noticeElis.includes(normalized)) return true;
+  return isBareWorkLevelEli(normalized) && noticeElis.includes(`${normalized}/oj`);
+}
 
 /**
  * The ISO 639-2/T codes of the 24 EUR-Lex languages, the language segment an ELI
@@ -374,19 +489,44 @@ export function isSafeSparqlIri(value: string): boolean {
 
 /**
  * ELI exact-match query: the work whose canonical ELI literal
- * (`cdm:resource_legal_eli`, an `xsd:anyURI` literal) equals `safeEli`, one row per
- * combination of its types and English titles, each with its CELEX, date, and in-force
- * flag. `safeEli` must be pre-escaped.
+ * (`cdm:resource_legal_eli`, an `xsd:anyURI` literal) equals `safeEli` — or, for a
+ * partial consolidated SPARQL replica (#295) whose `eliAlias` passes
+ * {@link isSafeSparqlIri}, whose `owl:sameAs` carries `<${eliAlias}>` alongside
+ * `cdm:act_consolidated_date` and a `resource/celex/` alias — one row per combination
+ * of its types and English titles, each with its CELEX, date, consolidation date, and
+ * in-force flag. `safeEli` must be pre-escaped.
  *
  * It has no `LIMIT`: every row counts, and the literal bounds the result to one work
  * — CELLAR holds each of its 294,684 ELI literals on one work, and no work carrying
  * an ELI carries two CELEX (2026-11-14).
  */
-export function buildEliQuery(safeEli: string): string {
+export function buildEliQuery(safeEli: string, eliAlias?: string): string {
+  const aliasCandidate =
+    eliAlias ??
+    (safeEli.startsWith(ELI_NAMESPACE)
+      ? `${PUBLICATIONS_ELI_NAMESPACE}${safeEli.slice(ELI_NAMESPACE.length)}`
+      : undefined);
+  const safeAlias =
+    aliasCandidate !== undefined && isSafeSparqlIri(aliasCandidate) ? aliasCandidate : undefined;
+  const match = safeAlias
+    ? `{
+    ?work cdm:resource_legal_eli "${safeEli}"^^xsd:anyURI .
+    ?work cdm:resource_legal_id_celex ?celexNumber .
+  }
+  UNION
+  {
+    ?work <http://www.w3.org/2002/07/owl#sameAs> <${safeAlias}> ;
+      cdm:act_consolidated_date ?_consDateCheck ;
+      <http://www.w3.org/2002/07/owl#sameAs> ?celexAlias .
+    FILTER(STRSTARTS(STR(?celexAlias), "${CELEX_ALIAS_NAMESPACE}"))
+    BIND(STRAFTER(STR(?celexAlias), "${CELEX_ALIAS_NAMESPACE}") AS ?celexNumber)
+  }`
+    : `?work cdm:resource_legal_eli "${safeEli}"^^xsd:anyURI .
+  ?work cdm:resource_legal_id_celex ?celexNumber .`;
   return `
-SELECT ?work ?celexNumber ?type ?date ?title ${IN_FORCE_VARIABLES.join(' ')} WHERE {
-  ?work cdm:resource_legal_eli "${safeEli}"^^xsd:anyURI .
-  ?work cdm:resource_legal_id_celex ?celexNumber .
+SELECT ?work ?celexNumber ?type ?date ?consDate ?title ${IN_FORCE_VARIABLES.join(' ')} WHERE {
+  ${match}
+  OPTIONAL { ?work cdm:act_consolidated_date ?consDate . }
   OPTIONAL { ?work cdm:work_has_resource-type ?type . }
   OPTIONAL { ?work cdm:work_date_document ?date . }
   OPTIONAL {
@@ -401,15 +541,16 @@ SELECT ?work ?celexNumber ?type ?date ?title ${IN_FORCE_VARIABLES.join(' ')} WHE
 /**
  * Resolve an ELI URI to the rows of its CELLAR work.
  *
- * Exact-matches the ELI literal; a bare work-level ELI that misses is retried
- * once with `/oj` appended — a deterministic, one-to-one normalization to the
- * same act's canonical OJ manifestation. The retry is gated to bare work-level
- * ELIs, so a manifestation-suffixed ELI (e.g. a `/YYYY-MM-DD` consolidated
- * version) never silently falls back to the original act.
+ * Exact-matches the ELI literal (and, for consolidated partial replicas, the
+ * `resource/eli/` `owl:sameAs` alias when IRI-safe); a bare work-level ELI that misses
+ * is retried once with `/oj` appended — a deterministic, one-to-one normalization to
+ * the same act's canonical OJ manifestation. The retry is gated to bare work-level
+ * ELIs, so a manifestation-suffixed ELI (e.g. a `/YYYY-MM-DD` consolidated version)
+ * never silently falls back to the original act.
  *
  * Returns every row {@link buildEliQuery} reads (`?work ?celexNumber ?type ?date
- * ?title` and the in-force columns), all of one work, or none when the ELI resolves to
- * no work.
+ * ?consDate ?title` and the in-force columns), with any percent-encoded alias CELEX
+ * decoded via {@link decodeCelexAlias}, or none when the ELI resolves to no work.
  */
 export async function resolveEliToWork(
   svc: Pick<CellarSparqlService, 'query'>,
@@ -417,7 +558,14 @@ export async function resolveEliToWork(
   ctx: Context,
 ): Promise<SparqlBinding[]> {
   const trimmed = eli.trim();
-  let bindings = await svc.query(buildEliQuery(escapeSparqlLiteral(trimmed)), ctx);
+  const aliasFor = (raw: string) =>
+    raw.startsWith(ELI_NAMESPACE)
+      ? `${PUBLICATIONS_ELI_NAMESPACE}${raw.slice(ELI_NAMESPACE.length)}`
+      : undefined;
+  let bindings = await svc.query(
+    buildEliQuery(escapeSparqlLiteral(trimmed), aliasFor(trimmed)),
+    ctx,
+  );
 
   if (bindings.length === 0 && isBareWorkLevelEli(trimmed)) {
     const ojEli = `${trimmed.replace(/\/+$/, '')}/oj`;
@@ -425,8 +573,12 @@ export async function resolveEliToWork(
       eli: trimmed,
       ojEli,
     });
-    bindings = await svc.query(buildEliQuery(escapeSparqlLiteral(ojEli)), ctx);
+    bindings = await svc.query(buildEliQuery(escapeSparqlLiteral(ojEli), aliasFor(ojEli)), ctx);
   }
 
-  return bindings;
+  return bindings.map((binding) => {
+    const term = binding.celexNumber;
+    if (!term?.value.includes('%')) return binding;
+    return { ...binding, celexNumber: { ...term, value: decodeCelexAlias(term.value) } };
+  });
 }

@@ -11,10 +11,18 @@
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { CellarSparqlService } from './cellar-sparql-service.js';
-import { celexLiteral, escapeSparqlLiteral, isValidCalendarDate } from './eli-resolution.js';
+import {
+  CELEX_ALIAS_NAMESPACE,
+  celexLiteral,
+  decodeCelexAlias,
+  encodeCelexAliasSegment,
+  escapeSparqlLiteral,
+  isValidCalendarDate,
+} from './eli-resolution.js';
 import { CELEX_TYPE_CODES, type CelexSector, isCelexYear } from './keyword-match.js';
 import { type ConsolidationBase, treatyVersionCelex } from './relation-traversal.js';
 import type { SparqlBinding } from './types.js';
+import { combineUncheckedDisclosures } from './work-resolution.js';
 
 /**
  * A CELEX read as sector, year, type letters, a number of one to four digits, an
@@ -106,42 +114,59 @@ SELECT DISTINCT ?heldCelex WHERE {
 /**
  * One row per base act CELLAR holds among `reading.bases` with a consolidated
  * version: its newest version on or before today, on or before the requested date,
- * and whether any version's CELEX starts with the requested core. A version is a
- * `date|CELEX` composite, so `MAX` orders by date and then CELEX, as the
- * consolidation lookup does, and reads `""` when no version qualifies. `STRSTARTS`
- * reads only the base act's own versions, never every CELEX literal. Grouped on the
- * CELEX, which bounds the rows by the `VALUES` list.
+ * and whether any version's CELEX starts with the requested core (raw or RFC 3986
+ * percent-encoded, covering partial replicas via `resource/celex/` `owl:sameAs`,
+ * #295). A version is a `date|CELEX|workUri` composite, so `MAX` orders by date and
+ * then CELEX, as the consolidation lookup does, and reads `""` when no version
+ * qualifies. `STRSTARTS` reads only the base act's own versions, never every CELEX
+ * literal. Grouped on the CELEX, which bounds the rows by the `VALUES` list.
  */
 function baseVersionsQuery(
   reading: Extract<CelexMissReading, { kind: 'consolidated' }>,
   today: string,
 ): string {
   const newestBy = (date: string) =>
-    `MAX(IF(STR(?consolidationDate) <= "${date}", CONCAT(STR(?consolidationDate), "|", STR(?consolidationCelex)), ""))`;
+    `MAX(IF(STR(?consolidationDate) <= "${date}", CONCAT(STR(?consolidationDate), "|", ?consolidationCelex, "|", STR(?consolidation)), ""))`;
   const inEffect = reading.date ? `\n  (${newestBy(reading.date)} AS ?inEffect)` : '';
+  const rawPrefix = `${escapeSparqlLiteral(reading.core)}-`;
+  const encodedPrefix = `${escapeSparqlLiteral(encodeCelexAliasSegment(reading.core))}-`;
+  const coreMatch =
+    encodedPrefix === rawPrefix
+      ? `STRSTARTS(?consolidationCelex, "${rawPrefix}")`
+      : `(STRSTARTS(?consolidationCelex, "${rawPrefix}") || STRSTARTS(?consolidationCelex, "${encodedPrefix}"))`;
   return `
 SELECT ?baseCelex (MIN(STR(?baseWork)) AS ?baseWorkUri)
   (${newestBy(today)} AS ?current)${inEffect}
-  (MAX(IF(STRSTARTS(STR(?consolidationCelex), "${escapeSparqlLiteral(reading.core)}-"), 1, 0)) AS ?carriesCore)
+  (MAX(IF(${coreMatch}, 1, 0)) AS ?carriesCore)
 WHERE {
   VALUES ?baseCelex { ${reading.bases.map(celexLiteral).join(' ')} }
   ?baseWork cdm:resource_legal_id_celex ?baseCelex .
   ?consolidation cdm:act_consolidated_based_on_resource_legal ?baseWork ;
-    cdm:resource_legal_id_celex ?consolidationCelex ;
     cdm:act_consolidated_date ?consolidationDate .
+  OPTIONAL { ?consolidation cdm:resource_legal_id_celex ?ownCelex . }
+  OPTIONAL {
+    ?consolidation <http://www.w3.org/2002/07/owl#sameAs> ?celexAlias .
+    FILTER(STRSTARTS(STR(?celexAlias), "${CELEX_ALIAS_NAMESPACE}"))
+  }
+  BIND(COALESCE(STR(?ownCelex), STRAFTER(STR(?celexAlias), "${CELEX_ALIAS_NAMESPACE}")) AS ?consolidationCelex)
+  FILTER(BOUND(?consolidationCelex) && ?consolidationCelex != "")
 } GROUP BY ?baseCelex`;
 }
 
-/** A consolidated version: its CELEX and consolidation date, ISO 8601. */
+/** A consolidated version: its CELEX, consolidation date (ISO 8601), and optional work URI. */
 interface Version {
   asOf: string;
   celex: string;
+  workUri?: string;
 }
 
-/** A `date|CELEX` composite as a version, or undefined for `""`. */
+/** A `date|CELEX` or `date|CELEX|workUri` composite as a version, or undefined for `""`. */
 function readVersion(composite: string | undefined): Version | undefined {
-  const [date, celex] = composite?.split('|') ?? [];
-  return date && celex ? { asOf: date.slice(0, 10), celex } : undefined;
+  const [date, rawCelex, workUri] = composite?.split('|') ?? [];
+  const celex = rawCelex ? decodeCelexAlias(rawCelex) : undefined;
+  return date && celex
+    ? { asOf: date.slice(0, 10), celex, ...(workUri ? { workUri } : {}) }
+    : undefined;
 }
 
 /** What a CELEX miss found one numbering convention away. */
@@ -276,6 +301,7 @@ function heldVersions(
 export function celexMissError(
   message: string,
   held: HeldCelex,
+  resolverUnchecked?: string,
 ): {
   data: { held_celex?: string[] };
   message: string;
@@ -283,12 +309,22 @@ export function celexMissError(
 } {
   switch (held.kind) {
     case 'none':
-      return { message, data: {}, options: {} };
+      return {
+        message: resolverUnchecked ? `${message}. ${resolverUnchecked}` : message,
+        data: {},
+        options: {},
+      };
     case 'unchecked':
-      return { message: `${message}. ${held.sentence}`, data: {}, options: {} };
+      return {
+        message: `${message}. ${combineUncheckedDisclosures(resolverUnchecked, held.sentence)}`,
+        data: {},
+        options: {},
+      };
     case 'held':
       return {
-        message: `${message}. ${held.sentence}`,
+        message: resolverUnchecked
+          ? `${message}. ${held.sentence} ${resolverUnchecked}`
+          : `${message}. ${held.sentence}`,
         data: { held_celex: held.celex },
         options: { literals: held.named },
       };

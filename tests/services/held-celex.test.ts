@@ -106,7 +106,7 @@ async function fakeCellar(sparql: string): Promise<Row[]> {
         .at(-1) ?? ''
     );
   };
-  const prefix = /STRSTARTS\(STR\(\?consolidationCelex\), "([^"]*)"\)/.exec(sparql)?.[1];
+  const prefix = /STRSTARTS\(\?consolidationCelex, "([^"]*)"\)/.exec(sparql)?.[1];
   return valuesOf(sparql, 'baseCelex').flatMap((baseCelex) => {
     const versions = CONSOLIDATIONS[baseCelex];
     if (!versions) return [];
@@ -309,7 +309,7 @@ describe('findHeldCelex', () => {
       '?consolidation cdm:act_consolidated_based_on_resource_legal ?baseWork ;',
     );
     expect(sparql).toContain('STR(?consolidationDate) <= "2026-11-09"');
-    expect(sparql).toContain('STRSTARTS(STR(?consolidationCelex), "02014R0833-")');
+    expect(sparql).toContain('STRSTARTS(?consolidationCelex, "02014R0833-")');
     expect(sparql).not.toContain('AS ?inEffect');
     expect(sparql).toContain('GROUP BY ?baseCelex');
     // Equality on a STR() of a variable scans; no comparison here is one.
@@ -459,6 +459,53 @@ describe('findHeldCelex', () => {
     await expect(
       findHeldCelex(svc, '52026AG0012', createMockContext({ signal: controller.signal })),
     ).rejects.toBe(cancelled);
+  });
+
+  /**
+   * #295 reproducing tests: partial consolidated replicas carry `owl:sameAs` under
+   * `resource/celex/` instead of `cdm:resource_legal_id_celex`, percent-encode `(01)`,
+   * and carry a work URI so `resolve: "current_consolidated"` skips a second lookup.
+   */
+  it('discovers partial consolidated versions (including percent-encoded), decodes CELEXes, and carries workUri (#295)', async () => {
+    const ecbWork = `${CELLAR}700327e1-8af4-437d-bea8-2c575008e4e0`;
+    const ecbBase = `${CELLAR}ba8c0621-0f01-11e4-a7d0-01aa75ed71a1`;
+    query.mockImplementationOnce(async (sparql: string): Promise<Row[]> => {
+      const readsAlias =
+        sparql.includes('<http://www.w3.org/2002/07/owl#sameAs>') &&
+        sparql.includes('http://publications.europa.eu/resource/celex/');
+      const checksEncodedCore = sparql.includes('"02014D0029%2801%29-"');
+      const includesWorkUri = sparql.includes('STR(?consolidation)');
+      if (!readsAlias) return [];
+      const rawCelex = '02014D0029%2801%29-20170822';
+      const composite = includesWorkUri
+        ? `2017-08-22|${rawCelex}|${ecbWork}`
+        : `2017-08-22|${rawCelex}`;
+      return [
+        {
+          baseCelex: { type: 'literal', value: '32014D0029(01)' },
+          baseWorkUri: { type: 'literal', value: ecbBase },
+          current: { type: 'literal', value: composite },
+          inEffect: { type: 'literal', value: '' },
+          carriesCore: { type: 'literal', value: checksEncodedCore ? '1' : '0' },
+        },
+      ];
+    });
+
+    const result = await findHeldCelex(svc, '02014D0029(01)-20170101', createMockContext());
+
+    expect(result).toEqual({
+      kind: 'held',
+      celex: ['02014D0029(01)-20170822'],
+      named: ['02014D0029(01)-20170101', '02014D0029(01)-20170822', '32014D0029(01)'],
+      sentence:
+        'CELLAR holds 02014D0029(01)-20170822, the current consolidated version of 32014D0029(01).',
+      current: {
+        celex: '02014D0029(01)-20170822',
+        asOf: '2017-08-22',
+        workUri: ecbWork,
+        base: { celex: '32014D0029(01)', workUri: ecbBase },
+      },
+    });
   });
 });
 

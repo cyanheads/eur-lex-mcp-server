@@ -46,7 +46,11 @@ describe('eurlex_get_document on a zipped Formex package (#108)', () => {
   beforeEach(() => {
     mockSparqlQuery.mockReset();
     mockSparqlQuery.mockImplementation(async (q: string) =>
-      isResolutionQuery(q) ? resolutionRows(q) : [],
+      isResolutionQuery(q)
+        ? resolutionRows(q)
+        : q.includes('cdm:work_has_resource-type')
+          ? [{ ownCelex: { type: 'literal', value: 'full-replica' } }]
+          : [],
     );
     packageEntries = actByActPackage();
     packageStatus = 200;
@@ -190,14 +194,16 @@ describe('eurlex_get_document on a zipped Formex package (#108)', () => {
     mockSparqlQuery.mockImplementation(async (q: string) =>
       isResolutionQuery(q)
         ? resolutionRows(q)
-        : q.includes('cdm:expression_uses_language ?lang')
-          ? ['ENG', 'FRA'].map((code) => ({
-              lang: {
-                type: 'uri',
-                value: `http://publications.europa.eu/resource/authority/language/${code}`,
-              },
-            }))
-          : [],
+        : q.includes('cdm:work_has_resource-type')
+          ? [{ ownCelex: { type: 'literal', value: '31995L0046' } }]
+          : q.includes('cdm:expression_uses_language ?lang')
+            ? ['ENG', 'FRA'].map((code) => ({
+                lang: {
+                  type: 'uri',
+                  value: `http://publications.europa.eu/resource/authority/language/${code}`,
+                },
+              }))
+            : [],
     );
 
     const { result, text } = await call({ celex_number: '31995L0046' });

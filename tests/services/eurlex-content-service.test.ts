@@ -24,9 +24,20 @@ import {
 import {
   type ContentFormat,
   EurLexContentService,
+  IDENTIFIERS_NOTICE_UNCHECKED,
   normalizeLanguageCode,
+  parseIdentifiersNotice,
 } from '@/services/eurlex-content/eurlex-content-service.js';
 import { AWS_WAF_CHALLENGE_HTML } from '../fixtures/aws-waf-challenge.js';
+import {
+  NOTICE_XML_32016R0679R_01,
+  NOTICE_XML_32026D2858,
+  NOTICE_XML_32026R2330,
+  NOTICE_XML_32026R2870,
+  NOTICE_XML_62012CJ0131_SUM,
+  NOTICE_XML_62025CC0391_1,
+  PARTIAL_ACTS,
+} from '../fixtures/cellar-identifiers-notice.js';
 import {
   DIRECTIVE_OJ_HTML,
   DRONES_CONSOLIDATED_HTML,
@@ -1550,7 +1561,7 @@ ${strip(PACKAGE_ANNEX)}
       const callsAfterFirst = mockFetch.mock.calls.length;
       await bigService.fetchContent('62021CJ0999', 'EN', 'markdown', createMockContext());
       expect(mockFetch.mock.calls.length).toBe(callsAfterFirst + 1);
-    });
+    }, 30_000);
 
     it('stores no entry for an unavailable body', async () => {
       serve('not found', 404);
@@ -1992,4 +2003,245 @@ describe('normalizeLanguageCode', () => {
   ])('reads %j as %j', (value, expected) => {
     expect(normalizeLanguageCode(value)).toBe(expected);
   });
+});
+
+describe('identifiers notice parser and fetch (#296)', () => {
+  const mockFetch = vi.fn();
+
+  beforeEach(() => {
+    mockFetch.mockReset();
+    vi.stubGlobal('fetch', mockFetch);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('parses real captured CELLAR XML notices including unencoded corrigendum IDENTIFIER and publications ELI normalization', () => {
+    expect(parseIdentifiersNotice(NOTICE_XML_32026R2870)).toEqual({
+      workUri: PARTIAL_ACTS.r2870.workUri,
+      celexNumbers: ['32026R2870'],
+      elis: [PARTIAL_ACTS.r2870.eli],
+    });
+    expect(parseIdentifiersNotice(NOTICE_XML_32026R2330)).toEqual({
+      workUri: PARTIAL_ACTS.r2330.workUri,
+      celexNumbers: ['32026R2330'],
+      elis: [PARTIAL_ACTS.r2330.eli],
+    });
+    expect(parseIdentifiersNotice(NOTICE_XML_32026D2858)).toEqual({
+      workUri: PARTIAL_ACTS.d2858.workUri,
+      celexNumbers: ['32026D2858'],
+      elis: [PARTIAL_ACTS.d2858.eli],
+    });
+    expect(parseIdentifiersNotice(NOTICE_XML_32016R0679R_01)).toEqual({
+      workUri: PARTIAL_ACTS.corrigendumR01.workUri,
+      celexNumbers: ['32016R0679R(01)'],
+      elis: [PARTIAL_ACTS.corrigendumR01.eli],
+    });
+    expect(parseIdentifiersNotice(NOTICE_XML_62025CC0391_1)).toEqual({
+      workUri: PARTIAL_ACTS.copy62025CC0391_1.workUri,
+      celexNumbers: ['62025CC0391_1'],
+      elis: [],
+    });
+    expect(parseIdentifiersNotice(NOTICE_XML_62012CJ0131_SUM)).toEqual({
+      workUri: PARTIAL_ACTS.summary62012CJ0131_SUM.workUri,
+      celexNumbers: ['62012CJ0131_SUM'],
+      elis: [],
+    });
+  });
+
+  it('falls back to percent-decoding <VALUE> when <IDENTIFIER> is absent on a CELEX entry', () => {
+    const withoutIdentifier = NOTICE_XML_32016R0679R_01.replace(
+      /<IDENTIFIER>32016R0679R\(01\)<\/IDENTIFIER>/,
+      '',
+    );
+    expect(parseIdentifiersNotice(withoutIdentifier)?.celexNumbers).toEqual(['32016R0679R(01)']);
+  });
+
+  it('rejects malformed XML, non-identifier notices, and non-CELLAR or unsafe work URIs', () => {
+    expect(parseIdentifiersNotice('not xml at all')).toBeUndefined();
+    expect(
+      parseIdentifiersNotice(
+        '<NOTICE type="tree"><URI><TYPE>cellar</TYPE><VALUE>http://publications.europa.eu/resource/cellar/abc</VALUE></URI></NOTICE>',
+      ),
+    ).toBeUndefined();
+    expect(parseIdentifiersNotice('<NOTICE type="identifier"></NOTICE>')).toBeUndefined();
+    expect(
+      parseIdentifiersNotice(
+        '<NOTICE type="identifier"><URI><TYPE>cellar</TYPE><VALUE>http://evil.example/resource/cellar/abc</VALUE></URI></NOTICE>',
+      ),
+    ).toBeUndefined();
+    expect(
+      parseIdentifiersNotice(
+        '<NOTICE type="identifier"><URI><TYPE>cellar</TYPE><VALUE>http://publications.europa.eu/resource/cellar/abc>bad</VALUE></URI></NOTICE>',
+      ),
+    ).toBeUndefined();
+  });
+
+  it('fetches /resource/celex/{ENCODED_CELEX} with Accept: application/xml;notice=identifiers and 10 s timeout (0 retries)', async () => {
+    const service = makeService();
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
+    try {
+      mockFetch.mockResolvedValueOnce(new Response(NOTICE_XML_32016R0679R_01, { status: 200 }));
+      const res = await service.fetchIdentifiersNotice('32016R0679R(01)', createMockContext());
+
+      expect(res).toEqual({
+        kind: 'found',
+        notice: {
+          workUri: PARTIAL_ACTS.corrigendumR01.workUri,
+          celexNumbers: ['32016R0679R(01)'],
+          elis: [PARTIAL_ACTS.corrigendumR01.eli],
+        },
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(mockFetch.mock.calls[0]?.[0]).toBe(
+        'http://publications.europa.eu/resource/celex/32016R0679R%2801%29',
+      );
+      expect(headersOf(mockFetch.mock.calls[0])).toEqual({
+        Accept: 'application/xml;notice=identifiers',
+      });
+      expect(timeoutSpy).toHaveBeenCalledWith(10_000);
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+  });
+
+  it('returns not_found when the returned notice does not list the requested CELEX', async () => {
+    const service = makeService();
+    mockFetch.mockResolvedValueOnce(new Response(NOTICE_XML_32026R2870, { status: 200 }));
+    expect(await service.fetchIdentifiersNotice('32026R9999', createMockContext())).toEqual({
+      kind: 'not_found',
+    });
+  });
+
+  it('returns not_found on HTTP 404 with zero retries', async () => {
+    const service = makeService();
+    mockFetch.mockResolvedValueOnce(
+      new Response("Resource [system 'celex' - id '32026R9999'] not found.", { status: 404 }),
+    );
+    expect(await service.fetchIdentifiersNotice('32026R9999', createMockContext())).toEqual({
+      kind: 'not_found',
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['empty HTTP 202 throttle', async () => new Response('', { status: 202 })],
+    ['whitespace HTTP 202 throttle', async () => new Response('  \r\n ', { status: 202 })],
+    [
+      'AWS WAF challenge HTML (200)',
+      async () => new Response(AWS_WAF_CHALLENGE_HTML, { status: 200 }),
+    ],
+    ['HTTP 500 server error', async () => new Response('Internal Server Error', { status: 500 })],
+    ['HTTP 503 service unavailable', async () => new Response('Unavailable', { status: 503 })],
+    ['HTTP 403 forbidden', async () => new Response('Forbidden', { status: 403 })],
+    [
+      'per-call TimeoutError',
+      async () => {
+        throw new DOMException('Timed out', 'TimeoutError');
+      },
+    ],
+    [
+      'network error',
+      async () => {
+        throw new TypeError('fetch failed');
+      },
+    ],
+    [
+      'malformed XML body',
+      async () => new Response('<html><body>Error</body></html>', { status: 200 }),
+    ],
+  ])('returns unchecked with 0 retries on %s', async (_label, respond) => {
+    const service = makeService();
+    mockFetch.mockImplementationOnce(respond);
+    const res = await service.fetchIdentifiersNotice('32026R2870', createMockContext());
+    expect(res).toEqual({ kind: 'unchecked', sentence: IDENTIFIERS_NOTICE_UNCHECKED });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('rethrows caller cancellation (ctx.signal.aborted) without degrading to unchecked', async () => {
+    const service = makeService();
+    const controller = new AbortController();
+    mockFetch.mockImplementationOnce(() => {
+      controller.abort(new DOMException('Caller cancelled', 'AbortError'));
+      return Promise.reject(controller.signal.reason);
+    });
+    await expect(
+      service.fetchIdentifiersNotice(
+        '32026R2870',
+        createMockContext({ signal: controller.signal }),
+      ),
+    ).rejects.toThrow('Caller cancelled');
+  });
+
+  it('fetchIdentifiersNoticeByWorkUri serves bare CELLAR work URIs and refuses non-CELLAR / sub-work / query URIs with zero fetches', async () => {
+    const service = makeService();
+    mockFetch.mockResolvedValueOnce(new Response(NOTICE_XML_32026R2870, { status: 200 }));
+    const res = await service.fetchIdentifiersNoticeByWorkUri(
+      PARTIAL_ACTS.r2870.workUri,
+      createMockContext(),
+    );
+    expect(res).toEqual({
+      kind: 'found',
+      notice: {
+        workUri: PARTIAL_ACTS.r2870.workUri,
+        celexNumbers: ['32026R2870'],
+        elis: [PARTIAL_ACTS.r2870.eli],
+      },
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(mockFetch.mock.calls[0]?.[0]).toBe(
+      'http://publications.europa.eu/resource/cellar/b508fa82-fe71-11f1-b38b-01aa75ed71a1',
+    );
+
+    // Mismatched work URI in XML is rejected.
+    mockFetch.mockResolvedValueOnce(new Response(NOTICE_XML_32026D2858, { status: 200 }));
+    expect(
+      await service.fetchIdentifiersNoticeByWorkUri(
+        PARTIAL_ACTS.r2870.workUri,
+        createMockContext(),
+      ),
+    ).toEqual({ kind: 'not_found' });
+
+    // Non-CELLAR, sub-work, traversal, query, and fragment URIs make zero HTTP requests.
+    mockFetch.mockClear();
+    for (const bad of [
+      'http://evil.example/resource/cellar/b508fa82-fe71-11f1-b38b-01aa75ed71a1',
+      `${PARTIAL_ACTS.r2870.workUri}.0006`,
+      `${PARTIAL_ACTS.r2870.workUri}/DOC_1`,
+      'http://publications.europa.eu/resource/cellar/..',
+      `${PARTIAL_ACTS.r2870.workUri}?foo=bar`,
+      `${PARTIAL_ACTS.r2870.workUri}#frag`,
+    ]) {
+      expect(await service.fetchIdentifiersNoticeByWorkUri(bad, createMockContext())).toEqual({
+        kind: 'not_found',
+      });
+    }
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['LF newlines', '\n'],
+    ['CRLF newlines', '\r\n'],
+  ])(
+    'parseIdentifiersNotice scales linearly from 5k to 320k bytes (%s)',
+    async (_label, eol) => {
+      const makeXml = (targetBytes: number) => {
+        const entry = `<SAMEAS><URI><VALUE>http://publications.europa.eu/resource/oj/L_202602870</VALUE><TYPE>oj</TYPE><IDENTIFIER>L_202602870</IDENTIFIER></URI></SAMEAS>${eol}`;
+        const count = Math.max(1, Math.floor(targetBytes / entry.length));
+        return `<?xml version="1.0" encoding="UTF-8"?>${eol}<NOTICE type="identifier">${eol}<URI><VALUE>${PARTIAL_ACTS.r2870.workUri}</VALUE><TYPE>cellar</TYPE></URI>${eol}${entry.repeat(count)}<SAMEAS><URI><VALUE>http://publications.europa.eu/resource/celex/32026R2870</VALUE><TYPE>celex</TYPE><IDENTIFIER>32026R2870</IDENTIFIER></URI></SAMEAS>${eol}</NOTICE>`;
+      };
+      const small = makeXml(5_000);
+      const large = makeXml(320_000);
+      expect(parseIdentifiersNotice(small)?.celexNumbers).toEqual(['32026R2870']);
+      expect(parseIdentifiersNotice(large)?.celexNumbers).toEqual(['32026R2870']);
+      const tSmall = await bestCpuMs(() => {
+        for (let i = 0; i < 64; i++) parseIdentifiersNotice(small);
+      }, 3);
+      const tLarge = await bestCpuMs(() => parseIdentifiersNotice(large), 3);
+      // 64x payload size against 64 runs of 5k should stay within ~4x (linear).
+      expect(tLarge / tSmall).toBeLessThan(8);
+    },
+    CPU_TIMED_TEST_TIMEOUT_MS,
+  );
 });

@@ -15,7 +15,6 @@ import { escapeSparqlLiteral } from '@/services/cellar-sparql/eli-resolution.js'
 import {
   ACTS,
   fakeConsolidationCellar,
-  isConsolidationLookup,
   isProcedureLookup,
   WORK,
 } from '../fixtures/cellar-consolidations.js';
@@ -38,6 +37,7 @@ const READ_ROLES = ['core', 'citation', 'agents', 'legal_basis', 'eurovoc'] as c
 
 // --- Service mock ---
 const mockQuery = vi.fn();
+const mockFetchIdentifiersNotice = vi.fn();
 vi.mock('@/services/cellar-sparql/cellar-sparql-service.js', () => ({
   getCellarSparqlService: () => ({ query: mockQuery }),
   CellarSparqlService: {
@@ -51,6 +51,12 @@ vi.mock('@/services/cellar-sparql/cellar-sparql-service.js', () => ({
           : undefined,
   },
 }));
+vi.mock('@/services/eurlex-content/eurlex-content-service.js', async (importOriginal) => ({
+  ...(await importOriginal()),
+  getEurLexContentService: () => ({
+    fetchIdentifiersNotice: mockFetchIdentifiersNotice,
+  }),
+}));
 
 function makeMetaBinding(opts: {
   celex: string;
@@ -59,6 +65,7 @@ function makeMetaBinding(opts: {
   date?: string;
   title?: string;
   inForce?: string;
+  ownCelex?: string | null;
 }): Record<string, { type: string; value: string }> {
   const b: Record<string, { type: string; value: string }> = {
     celexNumber: { type: 'literal', value: opts.celex },
@@ -67,6 +74,9 @@ function makeMetaBinding(opts: {
       value: opts.workUri ?? `http://publications.europa.eu/resource/cellar/${opts.celex}`,
     },
   };
+  if (opts.ownCelex !== null) {
+    b.ownCelex = { type: 'literal', value: opts.ownCelex ?? opts.celex };
+  }
   if (opts.type) b.type = { type: 'uri', value: opts.type };
   if (opts.date) b.date = { type: 'literal', value: opts.date };
   if (opts.title) b.title = { type: 'literal', value: opts.title };
@@ -103,6 +113,8 @@ const readOverWire = resourceReader(eurlex_document_resource);
 describe('eurlex_document_resource', () => {
   beforeEach(() => {
     mockQuery.mockReset();
+    mockFetchIdentifiersNotice.mockReset();
+    mockFetchIdentifiersNotice.mockResolvedValue({ kind: 'not_found' });
   });
 
   // --- Happy path ---
@@ -536,11 +548,9 @@ describe('eurlex_document_resource', () => {
       expect(error?.message).toBe(
         'No CELLAR work found for CELEX: 02006R1907-20260101. CELLAR holds 02006R1907-20251023, the consolidated version of 32006R1907 in effect on 2026-01-01, and 02006R1907-20260622, its current one.',
       );
-      // One held query beside the resolution and the consolidation lookup it runs with.
+      // One held query beside the single consolidation lookup (sector 0 resolves in one read, #295).
       expect(queries().filter(isHeldQuery)).toHaveLength(1);
-      expect(queryRoles(queries().filter((q) => !isHeldQuery(q)))).toEqual(
-        roles('resolution', 'consolidation'),
-      );
+      expect(queryRoles(queries().filter((q) => !isHeldQuery(q)))).toEqual(roles('consolidation'));
     });
 
     it('keeps the not_found of a CELEX whose forms CELLAR does not hold', async () => {
@@ -1022,33 +1032,12 @@ describe('eurlex_document_resource', () => {
       expect(queryRoles(queries)).toEqual(roles('resolution', ...READ_ROLES, 'procedures'));
     });
 
-    it('runs the base lookup concurrently with CELEX resolution for a sector-0 CELEX', async () => {
-      let markLookup!: () => void;
-      const lookupIssued = new Promise<void>((resolve) => {
-        markLookup = resolve;
-      });
-      mockQuery.mockImplementation(async (q: string) => {
-        if (isConsolidationLookup(q)) markLookup();
-        if (isResolutionQuery(q)) {
-          await Promise.race([
-            lookupIssued,
-            new Promise((_, reject) =>
-              setTimeout(
-                () => reject(new Error('lookup was not issued alongside resolution')),
-                200,
-              ),
-            ),
-          ]);
-        }
-        return fakeConsolidationCellar(q);
-      });
-
-      const params = eurlex_document_resource.params!.parse({ celexNumber: '02024R1689-20240712' });
-      const result = (await eurlex_document_resource.handler(
-        params,
-        createMockContext({ errors: eurlex_document_resource.errors }),
-      )) as Record<string, unknown>;
+    it('resolves a sector-0 CELEX and its base act in one consolidation lookup without a separate resolution query (#295)', async () => {
+      const result = await read('02024R1689-20240712');
       expect(result.base_act_celex).toBe('32024R1689');
+      expect(queryRoles(mockQuery.mock.calls.map((c) => c[0] as string))).toEqual(
+        roles('consolidation', ...READ_ROLES, 'procedures'),
+      );
     });
 
     it('keeps a consolidated text under its own CELEX, work, title, date, and type', async () => {
@@ -1059,6 +1048,56 @@ describe('eurlex_document_resource', () => {
       expect(result.title).toBe('Consolidated text of 2026-07-27');
       expect(result.date).toBe('2026-07-27');
       expect(result.resource_type).toBe('Consolidated Text');
+    });
+
+    /**
+     * #295 reproducing tests: partial consolidated replicas return full metadata
+     * (base_act_celex, date, resource_type, eli, title, base-act fields) in ONE
+     * consolidation/resolution read before the metadata batch (7 queries total).
+     */
+    it('reads a partial consolidated replica in one consolidation read before metadata, with fallback date, type, and ELI (#295)', async () => {
+      const result = await read('02023R1542-20261111');
+
+      expect(result).toMatchObject({
+        celex_number: '02023R1542-20261111',
+        work_uri: WORK.batteriesPartialCons,
+        base_act_celex: '32023R1542',
+        date: '2026-11-11',
+        resource_type: 'Consolidated Text',
+        eli: 'http://data.europa.eu/eli/reg/2023/1542/2026-11-11',
+        in_force: true,
+        oj_reference: 'OJ L 191, 28.7.2023, p. 1–117',
+      });
+      const queries = mockQuery.mock.calls.map((c) => c[0] as string);
+      // One consolidation/resolution read + 6 metadata queries = 7 queries (no separate resolution).
+      expect(queryRoles(queries)).toEqual(roles('consolidation', ...READ_ROLES, 'procedures'));
+    });
+
+    it('reads an unlinked partial consolidated replica and a percent-encoded partial replica (#295)', async () => {
+      const unlinked = await read('02097R9997-20260101');
+      expect(unlinked).toMatchObject({
+        celex_number: '02097R9997-20260101',
+        work_uri: WORK.unlinkedPartialCons,
+        date: '2026-01-01',
+        resource_type: 'Consolidated Text',
+        eli: 'http://data.europa.eu/eli/reg/2097/9997/2026-01-01',
+      });
+      expect(unlinked).not.toHaveProperty('base_act_celex');
+
+      mockQuery.mockClear();
+      const encoded = await read('02014D0029(01)-20170822');
+      expect(encoded).toMatchObject({
+        celex_number: '02014D0029(01)-20170822',
+        work_uri: WORK.ecbSupervisoryPartialCons,
+        base_act_celex: '32014D0029(01)',
+        date: '2017-08-22',
+        resource_type: 'Consolidated Text',
+        eli: 'http://data.europa.eu/eli/dec/2014/477/2017-08-22',
+        in_force: false,
+      });
+      expect(queryRoles(mockQuery.mock.calls.map((c) => c[0] as string))).toEqual(
+        roles('consolidation', ...READ_ROLES, 'procedures'),
+      );
     });
   });
 
@@ -1311,9 +1350,7 @@ describe('eurlex_document_resource', () => {
 
     it('a consolidated text sends one added query, keyed on its base act', async () => {
       await read('02016R0679-20160504');
-      expect(queryRoles(sent())).toEqual(
-        roles('resolution', 'consolidation', ...READ_ROLES, 'procedures'),
-      );
+      expect(queryRoles(sent())).toEqual(roles('consolidation', ...READ_ROLES, 'procedures'));
       expect(sent().find(isProcedureLookup)).toContain(
         `<${WORK.gdpr}> cdm:work_part_of_dossier ?procedure .`,
       );
@@ -1416,7 +1453,7 @@ describe('eurlex_document_resource', () => {
         expect(result.declared_void_by).toEqual(declaredVoid);
         expect(result.declared_void_by_set_aside).toEqual(setAside);
         const expectedRoles = celex.startsWith('0')
-          ? roles('resolution', 'consolidation', ...READ_ROLES, 'procedures')
+          ? roles('consolidation', ...READ_ROLES, 'procedures')
           : roles('resolution', ...READ_ROLES, 'procedures');
         expect(queryRoles(sent())).toEqual(expectedRoles);
       },
