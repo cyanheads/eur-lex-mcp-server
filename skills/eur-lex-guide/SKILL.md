@@ -4,7 +4,7 @@ description: Identifier chains, conclusion gates, and CELLAR SPARQL vocabulary f
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.9"
+  version: "1.10"
 ---
 
 ## Scope
@@ -52,6 +52,7 @@ Not covered:
 - **A ruling is not final until its outcome edges are read.** Before relying on a ruling, read `appeals`, `declared_void_by`, and `confirmed_by` on `eurlex_get_document` or any `eurlex_get_cases` row; `appeals` values are case numbers `eurlex_get_cases` takes, and CELLAR can record both `declared_void_by` and `confirmed_by` on one ruling (Intel, `62009TJ0286`), so read both. Before relying on an act, check `declared_void_by`, `declared_void_by_set_aside`, and `declared_invalid_by` on `eurlex_get_document`, whatever `in_force` says: `declared_void_by_set_aside` (and `notice`) names any appellate ruling setting an annulling ruling aside, so read both before concluding whether the act stands; `notice` names the provisions CELLAR records, and with none recorded only the ruling says what it voids.
 - **Confirm the language served before attributing text to it.** A body falls back to English when the requested language has none. Read `language` and `language_fallback` before presenting text as a given language version. On `no_representation`, read `available_languages` and pass one as `language`; when the requested language (or English after the fallback) is listed, the format is what is missing, so switch it; `[]` means none of the 24, and an absent field means the lookup did not answer. The `keyword` of `eurlex_search_documents` and `eurlex_get_cases` matches English titles only, whatever language you read in.
 - **Spell names with their accents.** An accented `keyword` also finds the unaccented spellings (`Møller` reaches `Moller` and `Moeller`; a single word of three letters or fewer is matched as typed; an accented common word such as `général` also matches every `General`, filling the page, so search the whole name or phrase), but an unaccented one misses accented titles, so retry with the accent when a page is empty. `eurlex_browse_subjects` matches EuroVoc labels as written (`vie privée`), with any dash matching any other.
+- **Treat missing metadata on a newly published act as still loading when `notice` says so.** For days after publication, CELLAR's SPARQL servers can hold partial records while the content resolver already serves the act and its full text; `eurlex_get_document`, `eurlex_lookup_celex`, `eurlex_get_relations`, and both `eurlex://document` resources recover the act and attach a `notice` stating CELLAR has not finished loading its metadata. When that notice appears, absent fields or empty relation pages do not prove the metadata or relations do not exist — read the body text if needed and retry later for complete metadata.
 
 ## Core chains
 
