@@ -5421,3 +5421,327 @@ describe('verify fix round: Roman ranges, Greek/Bulgarian single-letter annexes,
     CPU_TIMED_TEST_TIMEOUT_MS,
   );
 });
+
+describe('Romanian unnumbered ANEXĂ (#292)', () => {
+  const inBody = (lines: string[]) => `<html><body>\n${lines.join('\n')}\n</body></html>`;
+  const outline = (html: string, language: EurLexLanguage = 'RO') => {
+    const md = htmlToMarkdown(html);
+    return {
+      md,
+      htmlHeadings: parseActStructure(html, 'html', language),
+      mdHeadings: parseActStructure(md, 'markdown', language, html),
+      mdStandalone: parseActStructure(md, 'markdown', language),
+    };
+  };
+
+  it('characterization: keeps numbered Romanian ANEXA I–XVII and omits plural ANEXE/ANEXELE across HTML, Markdown, XML, and selectors', () => {
+    const mdrRoHtml = inBody([
+      '<div id="L_2017117RO.01009301"><div class="eli-container">',
+      '  <p class="oj-doc-ti" id="d1e32-93-1">ANEXE</p>',
+      '  <div class="oj-enumeration-spacing"><p style="display: inline;">I</p><p style="display: inline;"><span>Cerințe generale</span></p></div>',
+      '</div></div>',
+      '<div id="anx_E"><p class="oj-doc-ti">ANEXELE</p></div>',
+      '<div id="L_2017117RO.01009401"><div class="eli-container" id="anx_I">',
+      '  <p class="oj-doc-ti" id="d1e32-94-1">ANEXA I</p>',
+      '  <p id="d1e38-94-1" class="oj-ti-grseq-1"><span class="oj-bold">CERINȚELE GENERALE</span></p>',
+      '  <p id="d1e44-94-1" class="oj-ti-grseq-1">CAPITOLUL I</p>',
+      '  <p class="oj-normal">Body I.</p>',
+      '</div></div>',
+      '<div class="eli-container" id="anx_XVII">',
+      '  <p class="oj-doc-ti">ANEXA XVII</p>',
+      '  <p class="oj-ti-grseq-1">TABEL DE CORESPONDENȚĂ</p>',
+      '  <p class="oj-normal">Body XVII.</p>',
+      '</div>',
+    ]);
+    const mdrRoXml = [
+      '<formex-multipart parts="3">',
+      '<ANNEX><TITLE><TI><P>ANEXE</P></TI></TITLE><CONTENTS><P>Index.</P></CONTENTS></ANNEX>',
+      '<ANNEX><TITLE><TI><P>ANEXA I</P></TI><STI><P>CERINȚELE GENERALE</P></STI></TITLE><CONTENTS><P>Body I.</P></CONTENTS></ANNEX>',
+      '<ANNEX><TITLE><TI><P>ANEXA XVII</P></TI></TITLE><CONTENTS><P>Body XVII.</P></CONTENTS></ANNEX>',
+      '</formex-multipart>',
+    ].join('\n');
+
+    const { htmlHeadings, mdHeadings } = outline(mdrRoHtml, 'RO');
+    expect(htmlHeadings.map((h) => [h.kind, h.number, h.label, h.title])).toEqual([
+      ['annex', 'I', 'ANNEX I', 'CERINȚELE GENERALE'],
+      ['annex', 'XVII', 'ANNEX XVII', 'TABEL DE CORESPONDENȚĂ'],
+    ]);
+    expect(mdHeadings.map((h) => [h.kind, h.number, h.label, h.title])).toEqual([
+      ['annex', 'I', 'ANNEX I', 'CERINȚELE GENERALE'],
+      ['annex', 'XVII', 'ANNEX XVII', 'TABEL DE CORESPONDENȚĂ'],
+    ]);
+    expect(parseActStructure(mdrRoXml, 'xml', 'RO').map((h) => [h.label, h.title])).toEqual([
+      ['ANNEX I', 'CERINȚELE GENERALE'],
+      ['ANNEX XVII', undefined],
+    ]);
+    expect(readSelectorString('ANEXA I')).toEqual({ annexes: 'I' });
+    expect(readSelectorString('Anexa XVII')).toEqual({ annexes: 'XVII' });
+    expect(readSelectorString('ANEXE')).toBeUndefined();
+    expect(readSelectorString('ANEXELE')).toBeUndefined();
+    expect(
+      extractSections(mdrRoHtml, htmlHeadings, { annexes: 'ANEXA I, Anexa XVII, ANEXE' }, 'RO'),
+    ).toMatchObject({
+      matched: ['ANNEX I', 'ANNEX XVII'],
+      missed: ['ANNEX ANEXE'],
+    });
+  });
+
+  it('characterization: other EU languages already outline unnumbered single annexes in HTML and Markdown', () => {
+    for (const [lang, heading] of [
+      ['EN', 'ANNEX'],
+      ['FR', 'ANNEXE'],
+      ['DE', 'ANHANG'],
+      ['NL', 'BIJLAGE'],
+      ['HU', 'MELLÉKLET'],
+      ['EL', 'ΠΑΡΑΡΤΗΜΑ'],
+    ] as const) {
+      const html = inBody([
+        '<div class="eli-container" id="anx_1">',
+        `  <p class="oj-doc-ti">${heading}</p>`,
+        '  <p class="oj-normal">Body.</p>',
+        '</div>',
+      ]);
+      const { htmlHeadings, mdHeadings } = outline(html, lang);
+      expect(htmlHeadings.map((h) => [h.kind, h.number, h.label])).toEqual([
+        ['annex', '', 'ANNEX'],
+      ]);
+      expect(mdHeadings.map((h) => [h.kind, h.number, h.label])).toEqual([['annex', '', 'ANNEX']]);
+    }
+  });
+
+  it('outlines and selects unnumbered Romanian ANEXĂ in 32019L1937 RO across HTML, Markdown, XML, and selector forms', () => {
+    const ojRoHtml = inBody([
+      '<div class="eli-subdivision" id="art_29">',
+      '  <p id="d1e2628-17-1" class="oj-ti-art">Articolul 29</p>',
+      '  <div class="eli-title" id="art_29.tit_1"><p class="oj-sti-art">Destinatari</p></div>',
+      '  <p class="oj-normal">Prezenta directivă se adresează statelor membre.</p>',
+      '</div>',
+      '<div class="eli-subdivision" id="fnp_1"><div class="oj-final"><p class="oj-normal">Adoptată la Strasbourg, 23 octombrie 2019.</p></div></div>',
+      '<hr class="oj-doc-sep"/>',
+      '<div id="L_2019305RO.01004701"><div class="eli-container" id="anx_1">',
+      '  <p class="oj-doc-ti" id="d1e32-47-1">ANEXĂ</p>',
+      '  <p id="d1e38-47-1" class="oj-ti-grseq-1"><span class="oj-bold">Partea I</span></p>',
+      '  <p class="oj-normal">Norme de procedură pentru achizițiile publice.</p>',
+      '</div></div>',
+    ]);
+    const ojRoXml = [
+      '<formex-multipart parts="2">',
+      '<ACT><ENACTING.TERMS><ARTICLE IDENTIFIER="029"><TI.ART>Articolul 29</TI.ART><STI.ART>Destinatari</STI.ART><ALINEA>Prezenta directivă se adresează statelor membre.</ALINEA></ARTICLE></ENACTING.TERMS><FINAL><P>Adoptată la Strasbourg.</P></FINAL></ACT>',
+      '<ANNEX><BIB.INSTANCE><LG.DOC>RO</LG.DOC></BIB.INSTANCE><TITLE><TI><P>ANEXĂ</P></TI></TITLE><CONTENTS><GR.SEQ LEVEL="1"><TITLE><TI><P><HT TYPE="BOLD">Partea I</HT></P></TI></TITLE><P>Norme de procedură.</P></GR.SEQ><GR.SEQ LEVEL="1"><TITLE><TI><P><HT TYPE="BOLD">Partea II</HT></P></TI></TITLE><P>Servicii financiare.</P></GR.SEQ></CONTENTS></ANNEX>',
+      '</formex-multipart>',
+    ].join('\n');
+
+    const { md, htmlHeadings, mdHeadings, mdStandalone } = outline(ojRoHtml, 'RO');
+    for (const headings of [htmlHeadings, mdHeadings, mdStandalone]) {
+      expect(headings.map((h) => [h.kind, h.number, h.label, h.title])).toEqual([
+        ['article', '29', 'Article 29', 'Destinatari'],
+        ['annex', '', 'ANNEX', 'Partea I'],
+      ]);
+    }
+
+    const xmlHeadings = parseActStructure(ojRoXml, 'xml', 'RO');
+    expect(xmlHeadings.map((h) => [h.kind, h.number, h.label, h.title])).toEqual([
+      ['article', '29', 'Article 29', 'Destinatari'],
+      ['annex', '', 'ANNEX', undefined],
+    ]);
+
+    for (const token of ['ANNEX', 'ANEXĂ', 'ANEXA', 'Anexă', 'anexă', 'Anexa']) {
+      for (const [body, headings] of [
+        [ojRoHtml, htmlHeadings],
+        [md, mdHeadings],
+        [ojRoXml, xmlHeadings],
+      ] as const) {
+        const sel = extractSections(body, headings, { annexes: token }, 'RO');
+        expect(sel.matched, token).toEqual(['ANNEX']);
+        expect(sel.missed, token).toEqual([]);
+        expect(sel.text, token).toContain('Norme de procedură');
+      }
+    }
+
+    // Numeric "1" intentionally misses on an unnumbered annex, matching English.
+    expect(extractSections(md, mdHeadings, { annexes: '1' }, 'RO')).toMatchObject({
+      matched: [],
+      missed: ['ANNEX 1'],
+      text: '',
+    });
+
+    expect(readSelectorString('ANEXĂ')).toEqual({ annexes: 'ANNEX' });
+    expect(readSelectorString('Anexă')).toEqual({ annexes: 'ANNEX' });
+    expect(readSelectorString('anexă')).toEqual({ annexes: 'ANNEX' });
+    expect(readSelectorString('ANEXA')).toEqual({ annexes: 'ANNEX' });
+    expect(readSelectorString('Anexa')).toEqual({ annexes: 'ANNEX' });
+    expect(readSelectorString('ANEXĂ I')).toEqual({ annexes: 'I' });
+    expect(readSelectorString('Anexă II')).toEqual({ annexes: 'II' });
+    expect(readSelectorString('ANEXE')).toBeUndefined();
+    expect(readSelectorString('ANEXELE')).toBeUndefined();
+  });
+
+  it('stops consolidated 02014L0059-20260511 RO Article 132 at ANEXĂ without leaking annex SECȚIUNEA A–C', () => {
+    const consRoHtml = inBody([
+      '<div class="eli-subdivision" id="art_132">',
+      '  <p class="title-article-norm">Articolul 132</p>',
+      '  <div class="eli-title" id="art_132.tit_1"><p class="stitle-article-norm">Destinatari</p></div>',
+      '  <p class="norm">Prezenta directivă se adresează statelor membre.</p>',
+      '</div>',
+      '<div id="anx_1">',
+      '  <p><br/></p><hr class="separator-annex"/><p><br/></p>',
+      '  <p class="title-annex-1">ANEXĂ</p>',
+      '  <p class="title-gr-seq-level-1">SECȚIUNEA A</p>',
+      '  <p class="title-gr-seq-level-1"><span class="boldface">Informații care trebuie incluse în planurile de redresare</span></p>',
+      '  <p class="norm">Planul de redresare include cel puțin următoarele informații.</p>',
+      '  <p class="title-gr-seq-level-1">SECȚIUNEA B</p>',
+      '  <p class="norm">Informații privind rezoluția.</p>',
+      '  <p class="title-gr-seq-level-1">SECȚIUNEA C</p>',
+      '  <p class="norm">Aspecte legate de posibilitatea de soluționare.</p>',
+      '</div>',
+    ]);
+    const consRoXml = [
+      '<ACT><ENACTING.TERMS><DIVISION>',
+      '<ARTICLE IDENTIFIER="132"><TI.ART>Articolul 132</TI.ART><STI.ART>Destinatari</STI.ART><ALINEA>Prezenta directivă se adresează statelor membre.</ALINEA></ARTICLE>',
+      '</DIVISION></ENACTING.TERMS>',
+      '<CONS.ANNEX><TITLE><TI><P>ANEXĂ</P></TI></TITLE><CONTENTS>',
+      '<GR.SEQ LEVEL="1"><TITLE><TI><P>SECȚIUNEA A</P></TI></TITLE><P>Planul de redresare.</P></GR.SEQ>',
+      '</CONTENTS></CONS.ANNEX></ACT>',
+    ].join('');
+
+    const md = htmlToMarkdown(consRoHtml);
+    const htmlStruct = readActStructure(consRoHtml, 'html', 'RO');
+    const mdStruct = readActStructure(md, 'markdown', 'RO', consRoHtml);
+    const xmlStruct = readActStructure(consRoXml, 'xml', 'RO');
+
+    for (const struct of [htmlStruct, mdStruct, xmlStruct]) {
+      expect(struct.headings.map((h) => [h.kind, h.number, h.label, h.title])).toEqual([
+        ['article', '132', 'Article 132', 'Destinatari'],
+        ['annex', '', 'ANNEX', 'SECȚIUNEA A'],
+      ]);
+    }
+
+    for (const [body, struct] of [
+      [consRoHtml, htmlStruct],
+      [md, mdStruct],
+      [consRoXml, xmlStruct],
+    ] as const) {
+      const art132 = extractSections(
+        body,
+        struct.headings,
+        { articles: '132' },
+        'RO',
+        struct.boundaries,
+        struct.rankedBoundaries,
+      );
+      expect(art132.matched).toEqual(['Article 132']);
+      expect(art132.text).toContain('Prezenta directivă se adresează statelor membre.');
+      expect(art132.text).not.toContain('ANEXĂ');
+      expect(art132.text).not.toContain('SECȚIUNEA A');
+      expect(art132.text).not.toContain('Planul de redresare');
+
+      const combined = extractSections(
+        body,
+        struct.headings,
+        { articles: '132', annexes: 'ANEXĂ' },
+        'RO',
+        struct.boundaries,
+        struct.rankedBoundaries,
+      );
+      expect(combined.matched).toEqual(['Article 132', 'ANNEX']);
+      expect(combined.missed).toEqual([]);
+      expect(combined.text).toContain('Prezenta directivă se adresează statelor membre.');
+      expect(combined.text).toContain('Planul de redresare');
+    }
+  });
+
+  it('handles mixed-case and footnoted Anexă in HTML/XML while rejecting prose and plural ANEXE/ANEXELE', () => {
+    const html = inBody([
+      '<div class="eli-container" id="anx_1"><p class="oj-doc-ti">Anexă</p><p class="oj-normal">Mixed case body.</p></div>',
+      '<div class="eli-container" id="anx_2"><p class="oj-doc-ti">ANEXĂ (1)</p><p class="oj-normal">Footnoted body.</p></div>',
+      '<div class="eli-container" id="anx_E"><p class="oj-doc-ti">ANEXE</p></div>',
+      '<div class="eli-container" id="anx_EL"><p class="oj-doc-ti">ANEXELE</p></div>',
+      '<div class="eli-container" id="anx_bad"><p class="oj-doc-ti">Anexă în regulament</p></div>',
+    ]);
+    expect(parseActStructure(html, 'html', 'RO').map((h) => [h.kind, h.number, h.label])).toEqual([
+      ['annex', '', 'ANNEX'],
+      ['annex', '', 'ANNEX'],
+    ]);
+
+    const xml = [
+      '<formex-multipart parts="3">',
+      '<ANNEX><TITLE><TI><P>Anexă</P></TI></TITLE><CONTENTS><P>Mixed case XML.</P></CONTENTS></ANNEX>',
+      '<ANNEX><TITLE><TI><P>ANEXĂ (1)</P></TI></TITLE><CONTENTS><P>Footnoted XML.</P></CONTENTS></ANNEX>',
+      '<ANNEX><TITLE><TI><P>ANEXELE</P></TI></TITLE><CONTENTS><P>Plural index.</P></CONTENTS></ANNEX>',
+      '</formex-multipart>',
+    ].join('\n');
+    expect(parseActStructure(xml, 'xml', 'RO').map((h) => [h.kind, h.number, h.label])).toEqual([
+      ['annex', '', 'ANNEX'],
+      ['annex', '', 'ANNEX'],
+    ]);
+
+    // Standalone Markdown keeps case-sensitive annex lines so prose "Anexă ..." never false-matches.
+    const proseMd = 'Anexă la prezenta directivă\n\nANEXE\n\nANEXELE\n\nANEXĂ\n\nBody.\n';
+    expect(parseActStructure(proseMd, 'markdown', 'RO').map((h) => [h.label, h.title])).toEqual([
+      ['ANNEX', 'Body.'],
+    ]);
+  });
+
+  describe('linear-time bounds for Romanian ANEX[AĂ] (#292)', () => {
+    const fill = (unit: string, n: number) => unit.repeat(Math.ceil(n / unit.length)).slice(0, n);
+
+    async function assertLinearPair(label: string, runFor: (n: number) => () => unknown) {
+      let bestRatio = Number.POSITIVE_INFINITY;
+      let worstLargeMs = 0;
+      const baseRun = runFor(5_000);
+      const largeRun = runFor(320_000);
+      for (let pair = 0; pair < 3; pair++) {
+        const base = Math.max(0.01, await bestCpuMs(baseRun, 3));
+        const large = await bestCpuMs(largeRun, 3);
+        bestRatio = Math.min(bestRatio, large / base);
+        worstLargeMs = Math.max(worstLargeMs, large);
+      }
+      const info = `${label}: ratio=${bestRatio.toFixed(1)}x, max320k=${worstLargeMs.toFixed(2)}ms`;
+      expect(bestRatio, info).toBeLessThan(256);
+      expect(worstLargeMs, info).toBeLessThan(1_000);
+    }
+
+    it.each<[string, (n: number) => [string, ContentFormat, EurLexLanguage]]>([
+      [
+        'one long line ending in newline + y (RO ANEXĂ)',
+        (n) => [`ANEXĂ — ${'a'.repeat(n)}\ny`, 'markdown', 'RO'],
+      ],
+      [
+        'repeated CRLF lines (RO ANEXĂ)',
+        (n) => [`ANEXĂ\n${fill('  \r\n', n)}ANEXA I`, 'markdown', 'RO'],
+      ],
+      [
+        'repeated ANEXĂ headings with unclosed footnote parens (RO HTML)',
+        (n) => [
+          `<html><body><div class="eli-container" id="anx_1"><p class="oj-doc-ti">ANEXĂ ${'(1) '.repeat(Math.floor(n / 4))}(${'1'.repeat(16)}</p></div></body></html>`,
+          'html',
+          'RO',
+        ],
+      ],
+    ])('parseActStructure stays linear on %s', { timeout: 0 }, async (label, build) => {
+      await assertLinearPair(label, (n) => {
+        const [content, format, lang] = build(n);
+        return () => parseActStructure(content, format, lang);
+      });
+    });
+
+    it.each<[string, (n: number) => string]>([
+      ['long line ending in newline + y in RO ANEXĂ selector', (n) => `ANEXĂ ${'a'.repeat(n)}\ny`],
+      ['repeated CRLF in RO ANEXĂ selector', (n) => `ANEXĂ${fill('  \r\n', n)}I`],
+    ])(
+      'extractSections and readSelectorString stay linear on %s',
+      { timeout: 0 },
+      async (label, buildToken) => {
+        const md = 'ANEXĂ\n\nBody.';
+        const headings = parseActStructure(md, 'markdown', 'RO');
+        await assertLinearPair(label, (n) => {
+          const token = buildToken(n);
+          return () => {
+            readSelectorString(token);
+            extractSections(md, headings, { annexes: token }, 'RO');
+          };
+        });
+      },
+    );
+  });
+});

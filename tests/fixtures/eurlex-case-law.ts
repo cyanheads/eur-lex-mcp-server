@@ -1440,3 +1440,167 @@ export const JUDGMENT_FORMEX_LEVEL1 = `<?xml version="1.0" encoding="UTF-8"?>
  */
 export const AG_OPINION_FORMEX_LEVEL1 = `<?xml version="1.0" encoding="UTF-8"?>
 <CONCLUSION><CONTENTS.CONCLUSION><GR.SEQ LEVEL="1"><TITLE><TI><NP><NO.P><HT TYPE="BOLD">I.</HT></NO.P><TXT><HT TYPE="BOLD">Legal framework</HT></TXT></NP></TI></TITLE><NP.ECR IDENTIFIER="NP0001"><NO.P>1.</NO.P><TXT>Article 4 of Regulation 2016/679 defines personal data breach.</TXT></NP.ECR></GR.SEQ><GR.SEQ LEVEL="1"><TITLE><TI><NP><NO.P><HT TYPE="BOLD">II.</HT></NO.P><TXT><HT TYPE="BOLD">Facts, main proceedings and questions referred for a preliminary ruling</HT></TXT></NP></TI></TITLE><NP.ECR IDENTIFIER="NP0006"><NO.P>6.</NO.P><TXT>Unauthorised access to the agency\u2019s database occurred in July 2019.</TXT></NP.ECR></GR.SEQ><GR.SEQ LEVEL="1"><TITLE><TI><NP><NO.P><HT TYPE="BOLD">III.</HT></NO.P><TXT><HT TYPE="BOLD">Legal analysis</HT></TXT></NP></TI></TITLE><GR.SEQ LEVEL="2"><TITLE><TI><NP><NO.P><HT TYPE="BOLD"><HT TYPE="ITALIC">A.</HT></HT></NO.P><TXT><HT TYPE="BOLD"><HT TYPE="ITALIC">Preliminary observations</HT></HT></TXT></NP></TI></TITLE><NP.ECR IDENTIFIER="NP0014"><NO.P>14.</NO.P><TXT>The GDPR establishes a comprehensive accountability regime.</TXT></NP.ECR></GR.SEQ></GR.SEQ><GR.SEQ LEVEL="1"><TITLE><TI><NP><NO.P><HT TYPE="BOLD">IV.</HT></NO.P><TXT><HT TYPE="BOLD">Conclusion</HT></TXT></NP></TI></TITLE><NP.ECR IDENTIFIER="NP0084"><NO.P>84.</NO.P><TXT>In the light of the above considerations, I propose that the Court answer as follows.</TXT></NP.ECR></GR.SEQ></CONTENTS.CONCLUSION></CONCLUSION>`;
+
+/**
+ * `62017TJ0612` EN (Google Shopping), trimmed from the live `coj-` General Court
+ * judgment (`application/xhtml+xml`): both level-1 Roman headings (`I.`–`V.`) and
+ * level-2 lettered subheadings (`A.`–`D.`) render as plain outside-table
+ * `<p class="coj-normal">` with two `<span class="coj-bold">` spans and no
+ * `coj-italic`, followed by `On those grounds,` and a trailing `Table of contents` (#293).
+ */
+export const GC_JUDGMENT_COJ_62017TJ0612 = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "xhtml-strict.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml">
+<!-- fmx2xhtml # converter_version:9.8.0 # generated_on:20221208-1122 -->
+<head>
+   <meta http-equiv="content-type" content="text/html; charset=utf-8"/>
+   <link type="text/css" rel="stylesheet" href="cj-convex.css"/>
+   <title>62017TJ0612</title>
+</head>
+<body>
+  <p class="coj-sum-title-1">
+      <a id="judgment">\u00a0</a>JUDGMENT OF THE GENERAL COURT (Ninth Chamber, Extended Composition)</p>
+  <p class="coj-sum-title-1">10\u00a0November 2021\u00a0(<span class="coj-note">
+         <a id="c-ECR_62017TJ0612_EN_01-E0001" href="#t-ECR_62017TJ0612_EN_01-E0001">*1</a>
+      </span>)</p>
+  <p class="coj-sum-title-1">
+      <span class="coj-bold">Judgment</span>
+   </p>
+  <p class="coj-normal">
+      <span class="coj-bold">I.</span>\u00a0<span class="coj-bold">Background to the dispute</span>
+   </p>
+  <p class="coj-normal">
+      <span class="coj-bold">A.</span>\u00a0<span class="coj-bold">Context</span>
+   </p>
+  <table><tr><td><p class="coj-count" id="point1">1</p></td><td><p class="coj-normal">Google LLC is a US company specialising in internet-related products and services.</p></td></tr></table>
+  <p class="coj-normal">
+      <span class="coj-bold">B.</span>\u00a0<span class="coj-bold">Administrative procedure</span>
+   </p>
+  <p class="coj-normal">
+      <span class="coj-bold">C.</span>\u00a0<span class="coj-bold">The contested decision</span>
+   </p>
+  <table><tr><td><p class="coj-count" id="point42">42</p></td><td><p class="coj-normal">In the contested decision, the Commission found an infringement of Article 102 TFEU.</p></td></tr></table>
+  <p class="coj-normal">
+      <span class="coj-bold">II.</span>\u00a0<span class="coj-bold">Procedure</span>
+   </p>
+  <p class="coj-normal">
+      <span class="coj-bold">III.</span>\u00a0<span class="coj-bold">Forms of order sought</span>
+   </p>
+  <p class="coj-normal">
+      <span class="coj-bold">IV.</span>\u00a0<span class="coj-bold">Law</span>
+   </p>
+  <p class="coj-normal">
+      <span class="coj-bold">A.</span>\u00a0<span class="coj-bold">Preliminary considerations</span>
+   </p>
+  <p class="coj-normal">
+      <span class="coj-bold">B.</span>\u00a0<span class="coj-bold">Principal claim for annulment of the contested decision</span>
+   </p>
+  <p class="coj-normal">
+      <span class="coj-bold">C.</span>\u00a0<span class="coj-bold">Claim submitted in the alternative, concerning the principle and the amount of the fine</span>
+   </p>
+  <p class="coj-normal">
+      <span class="coj-bold">D.</span>\u00a0<span class="coj-bold">General conclusion</span>
+   </p>
+  <p class="coj-normal">
+      <span class="coj-bold">V.</span>\u00a0<span class="coj-bold">Costs</span>
+   </p>
+  <table><tr><td>&#160;</td><td><p class="coj-normal">On those grounds,</p></td></tr></table>
+  <p class="coj-sum-title-1">Table of contents</p>
+</body></html>`;
+
+/**
+ * `62018TJ0604` EN (Google Android), trimmed from the live `coj-` General Court
+ * judgment (`application/xhtml+xml`): four level-1 Roman sections (`I.`–`IV.`)
+ * with plain bold lettered subheadings reaching `G.` (three `C.`, one `D.`) (#293).
+ */
+export const GC_JUDGMENT_COJ_62018TJ0604 = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "xhtml-strict.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml">
+<!-- fmx2xhtml # converter_version:9.8.0 # generated_on:20221108-1356 -->
+<head>
+   <meta http-equiv="content-type" content="text/html; charset=utf-8"/>
+   <link type="text/css" rel="stylesheet" href="cj-convex.css"/>
+   <title>62018TJ0604</title>
+</head>
+<body>
+  <p class="coj-sum-title-1">
+      <a id="judgment">\u00a0</a>JUDGMENT OF THE GENERAL COURT (Sixth Chamber, Extended Composition)</p>
+  <p class="coj-sum-title-1">14\u00a0September 2022\u00a0(<span class="coj-note">
+         <a id="c-ECR_62018TJ0604_EN_01-E0001" href="#t-ECR_62018TJ0604_EN_01-E0001">*1</a>
+      </span>)</p>
+  <p class="coj-sum-title-1">
+      <span class="coj-bold">Judgment</span>
+   </p>
+  <table><tr><td><p class="coj-count" id="point1">1</p></td><td><p class="coj-normal">Google LLC develops the Android operating system.</p></td></tr></table>
+  <p class="coj-normal">
+      <span class="coj-bold">I.</span>\u00a0<span class="coj-bold">Background to the dispute</span>
+   </p>
+  <p class="coj-normal">
+      <span class="coj-bold">A.</span>\u00a0<span class="coj-bold">Context of the case</span>
+   </p>
+  <p class="coj-normal">
+      <span class="coj-bold">B.</span>\u00a0<span class="coj-bold">Procedure before the Commission</span>
+   </p>
+  <p class="coj-normal">
+      <span class="coj-bold">C.</span>\u00a0<span class="coj-bold">Contested decision</span>
+   </p>
+  <table><tr><td><p class="coj-count" id="point25">25</p></td><td><p class="coj-normal">The Commission adopted the contested decision on 18 July 2018.</p></td></tr></table>
+  <p class="coj-normal">
+      <span class="coj-bold">II.</span>\u00a0<span class="coj-bold">Procedure and forms of order sought</span>
+   </p>
+  <p class="coj-normal">
+      <span class="coj-bold">A.</span>\u00a0<span class="coj-bold">Applications to intervene</span>
+   </p>
+  <p class="coj-normal">
+      <span class="coj-bold">B.</span>\u00a0<span class="coj-bold">Conduct of the proceedings, principal requests for confidential treatment and preparation of the case</span>
+   </p>
+  <p class="coj-normal">
+      <span class="coj-bold">C.</span>\u00a0<span class="coj-bold">Forms of order sought</span>
+   </p>
+  <p class="coj-normal">
+      <span class="coj-bold">III.</span>\u00a0<span class="coj-bold">Law</span>
+   </p>
+  <p class="coj-normal">
+      <span class="coj-bold">A.</span>\u00a0<span class="coj-bold">Preliminary observations</span>
+   </p>
+  <p class="coj-normal">
+      <span class="coj-bold">B.</span>\u00a0<span class="coj-bold">The first plea, alleging that the assessment of the definition of the relevant market and dominance is incorrect</span>
+   </p>
+  <p class="coj-normal">
+      <span class="coj-bold">C.</span>\u00a0<span class="coj-bold">The second plea, concerning the first abuses, alleging that the finding that the MADA pre-installation conditions are abusive is incorrect</span>
+   </p>
+  <p class="coj-normal">
+      <span class="coj-bold">D.</span>\u00a0<span class="coj-bold">The third plea, alleging that the finding that the sole pre-installation condition included in the portfolio-based RSAs was abusive is incorrect</span>
+   </p>
+  <p class="coj-normal">
+      <span class="coj-bold">E.</span>\u00a0<span class="coj-bold">The fourth plea, alleging that the finding that it was abusive for the Play Store and Google Search licences to be made conditional on compliance with the anti-fragmentation obligations is incorrect</span>
+   </p>
+  <p class="coj-normal">
+      <span class="coj-bold">F.</span>\u00a0<span class="coj-bold">The fifth plea in law, alleging infringement of the rights of the defence</span>
+   </p>
+  <p class="coj-normal">
+      <span class="coj-bold">G.</span>\u00a0<span class="coj-bold">The consequences of the examination of the first five pleas, and the sixth plea in law</span>
+   </p>
+  <p class="coj-normal">
+      <span class="coj-bold">IV.</span>\u00a0<span class="coj-bold">Costs</span>
+   </p>
+  <table><tr><td>&#160;</td><td><p class="coj-normal">On those grounds,</p></td></tr></table>
+  <p class="coj-sum-title-1">Table of contents</p>
+</body></html>`;
+
+/**
+ * `62014CJ0362` EN (Schrems I), trimmed from the live Formex 05.55 judgment XML:
+ * one own `<GR.SEQ LEVEL="1">` ("Judgment") wrapping four `<GR.SEQ LEVEL="2">`
+ * sections, with inline `<QUOT.START>`/`<QUOT.END>` marks and `<NP.ECR IDENTIFIER="NP0010">`
+ * quoting Commission Decision 2000/520 Annex IV containing `<GR.SEQ LEVEL="1">`
+ * ("B. Explicit Legal Authorisations") inside `<QUOT.S LEVEL="1">` (#294).
+ */
+export const JUDGMENT_FORMEX_QUOTED_L1 = `<?xml version="1.0" encoding="UTF-8"?><JUDGMENT xmlns:fmx="http://opoce" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://formex.publications.europa.eu/schema/formex-05.55-20141201.xd"><BIB.JUDGMENT><REF.CASE FILE="n.a."><NO.CASE>C\u2011362/14</NO.CASE></REF.CASE><NO.CELEX>62014CJ0362</NO.CELEX><NO.ECLI ECLI="ECLI:EU:C:2015:650">EU:C:2015:650</NO.ECLI></BIB.JUDGMENT><CONTENTS.JUDGMENT>
+<GR.SEQ LEVEL="1"><TITLE><TI><P><HT TYPE="BOLD">Judgment</HT></P></TI></TITLE><NP.ECR IDENTIFIER="NP0001"><NO.P>1</NO.P><TXT>This request for a preliminary ruling relates to the interpretation, in the light of Articles\u00a07, 8 and\u00a047 of the Charter of Fundamental Rights of the European Union (<QUOT.START CODE="2018" ID="QS0001" REF.END="QE0001"/>the Charter<QUOT.END REF.START="QS0001" CODE="2019" ID="QE0001"/>), of Articles\u00a025(6) and\u00a028 of Directive 95/46/EC.</TXT></NP.ECR>
+<GR.SEQ LEVEL="2"><TITLE><TI><P><HT TYPE="BOLD">Legal context</HT></P></TI></TITLE><GR.SEQ LEVEL="3"><TITLE><TI><P><HT TYPE="ITALIC">Directive 95/46</HT></P></TI></TITLE></GR.SEQ>
+<NP.ECR IDENTIFIER="NP0010"><NO.P>10</NO.P><TXT>Annex\u00a0IV to Decision 2000/520 states:</TXT><P><QUOT.S LEVEL="1"><P><QUOT.START CODE="2018" ID="QS0023" REF.END="QE0023"/>Damages for Breaches of Privacy, Legal Authorisations and Mergers and Takeovers in US Law</P><P>...</P><GR.SEQ LEVEL="1"><TITLE><TI><NP><NO.P>B.</NO.P><TXT>Explicit Legal Authorisations</TXT></NP></TI></TITLE><P>The safe harbour principles contain an exception where statute, regulation or case-law create <QUOT.START CODE="201C" ID="QS0025" REF.END="QE0025"/>conflicting obligations or explicit authorisations<QUOT.END REF.START="QS0025" CODE="201D" ID="QE0025"/>.</P><P>...<QUOT.END REF.START="QS0023" CODE="2019" ID="QE0023"/></P></GR.SEQ></QUOT.S></P></NP.ECR>
+</GR.SEQ>
+<GR.SEQ LEVEL="2"><TITLE><TI><P><HT TYPE="BOLD">The dispute in the main proceedings and the questions referred for a preliminary ruling</HT></P></TI></TITLE><NP.ECR IDENTIFIER="NP0026"><NO.P>26</NO.P><TXT>Mr Schrems, an Austrian national residing in Austria, has been a user of the Facebook social network (<QUOT.START CODE="2018" ID="QS0058" REF.END="QE0058"/>Facebook<QUOT.END REF.START="QS0058" CODE="2019" ID="QE0058"/>) since 2008.</TXT></NP.ECR></GR.SEQ>
+<GR.SEQ LEVEL="2"><TITLE><TI><P><HT TYPE="BOLD">Consideration of the questions referred</HT></P></TI></TITLE><NP.ECR IDENTIFIER="NP0037"><NO.P>37</NO.P><TXT>By its questions, which it is appropriate to examine together, the referring court asks whether Decision 2000/520 prevents a supervisory authority from examining a claim.</TXT></NP.ECR></GR.SEQ>
+<GR.SEQ LEVEL="2"><TITLE><TI><P><HT TYPE="BOLD">Costs</HT></P></TI></TITLE><NP.ECR IDENTIFIER="NP0107"><NO.P>107</NO.P><TXT>Since these proceedings are, for the parties to the main proceedings, a step in the action pending before the referring court, the decision on costs is a matter for that court.</TXT></NP.ECR></GR.SEQ></GR.SEQ>
+<JURISDICTION><INTRO>On those grounds, the Court (Grand Chamber) hereby rules:</INTRO><LIST TYPE="ARAB"><ITEM><NP><NO.P><HT TYPE="BOLD">1.</HT></NO.P><TXT><HT TYPE="BOLD">Article\u00a025(6) of Directive 95/46/EC must be interpreted as meaning that Decision 2000/520 does not prevent a supervisory authority from examining the claim.</HT></TXT></NP></ITEM><ITEM><NP><NO.P><HT TYPE="BOLD">2.</HT></NO.P><TXT><HT TYPE="BOLD">Decision 2000/520 is invalid.</HT></TXT></NP></ITEM></LIST></JURISDICTION></CONTENTS.JUDGMENT><SIGNATURE.CASE><SIGNATORY><P>[Signatures]</P></SIGNATORY></SIGNATURE.CASE></JUDGMENT>`;

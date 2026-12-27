@@ -22,6 +22,8 @@ import {
   AG_OPINION_COJ_NUMBERED,
   AG_OPINION_FORMEX_LEVEL1,
   AG_OPINION_LEGACY,
+  GC_JUDGMENT_COJ_62017TJ0612,
+  GC_JUDGMENT_COJ_62018TJ0604,
   GC_JUDGMENT_CONVEX,
   GC_JUDGMENT_WORD,
   GC_JUDGMENT_WORD_NUMBERED,
@@ -32,6 +34,7 @@ import {
   JUDGMENT_CONVEX_FR,
   JUDGMENT_FORMEX,
   JUDGMENT_FORMEX_LEVEL1,
+  JUDGMENT_FORMEX_QUOTED_L1,
   LEGACY_JUDGMENT,
   LEGACY_ORDER,
   ORDER_WORD,
@@ -1110,5 +1113,425 @@ describe('numbered Word-export and coj-normal headings, and Formex level-1 outli
       },
       CPU_TIMED_TEST_TIMEOUT_MS,
     );
+  });
+});
+
+describe('General Court coj-normal subheading filtering (#293)', () => {
+  it('characterization: keeps sequential coj-normal Roman headings I.–V. and rejects plain bold A./B./E.–H. and italic C./D.', () => {
+    const html = `<html><body>
+      <p class="coj-sum-title-1"><span class="coj-bold">Judgment</span></p>
+      <table><tr><td><p class="coj-count" id="point1">1</p></td><td><p class="coj-normal">Intro.</p></td></tr></table>
+      <p class="coj-normal"><span class="coj-bold">I.</span>\u00a0<span class="coj-bold">Background</span></p>
+      <p class="coj-normal"><span class="coj-bold">A.</span>\u00a0<span class="coj-bold">Context</span></p>
+      <p class="coj-normal"><span class="coj-bold">B.</span>\u00a0<span class="coj-bold">Procedure</span></p>
+      <p class="coj-normal"><span class="coj-bold"><span class="coj-italic">C.</span></span>\u00a0<span class="coj-bold"><span class="coj-italic">Italic C</span></span></p>
+      <p class="coj-normal"><span class="coj-bold">E.</span>\u00a0<span class="coj-bold">Sub E</span></p>
+      <p class="coj-normal"><span class="coj-bold">F.</span>\u00a0<span class="coj-bold">Sub F</span></p>
+      <p class="coj-normal"><span class="coj-bold">G.</span>\u00a0<span class="coj-bold">Sub G</span></p>
+      <p class="coj-normal"><span class="coj-bold">H.</span>\u00a0<span class="coj-bold">Sub H</span></p>
+      <p class="coj-normal"><span class="coj-bold">II.</span>\u00a0<span class="coj-bold">Law</span></p>
+      <p class="coj-normal"><span class="coj-bold">V.</span>\u00a0<span class="coj-bold">Costs</span></p>
+      <table><tr><td>&#160;</td><td><p class="coj-normal">On those grounds,</p></td></tr></table>
+    </body></html>`;
+    const md = htmlToMarkdown(html);
+    for (const [format, body, src] of [
+      ['html', html, undefined],
+      ['markdown', md, html],
+    ] as const) {
+      expect(entries(parseDocumentStructure('62017TJ0612', body, format, 'EN', src))).toEqual(
+        outline(['I. Background', 'II. Law', 'V. Costs'], true),
+      );
+    }
+  });
+
+  it('excludes bold C. and D. level-2 subheadings in 62017TJ0612 HTML and Markdown and keeps full Section I', () => {
+    const expected = [
+      'I. Background to the dispute',
+      'II. Procedure',
+      'III. Forms of order sought',
+      'IV. Law',
+      'V. Costs',
+    ];
+    const md = htmlToMarkdown(GC_JUDGMENT_COJ_62017TJ0612);
+    for (const [format, body, src] of [
+      ['html', GC_JUDGMENT_COJ_62017TJ0612, undefined],
+      ['markdown', md, GC_JUDGMENT_COJ_62017TJ0612],
+    ] as const) {
+      const s = readDocumentStructure('62017TJ0612', body, format, 'EN', src);
+      expect(entries(s.headings)).toEqual(outline(expected, true));
+
+      const h1 = extractSections(body, s.headings, { headings: '1' }, 'EN', s.boundaries);
+      expect(h1.matched).toEqual(['I. Background to the dispute']);
+      expect(h1.text).toContain('The contested decision');
+      expect(h1.text).toContain('infringement of Article 102 TFEU');
+      expect(h1.text).not.toContain('Procedure');
+
+      const h4 = extractSections(body, s.headings, { headings: '4' }, 'EN', s.boundaries);
+      expect(h4.matched).toEqual(['IV. Law']);
+      expect(h4.text).toContain('Claim submitted in the alternative');
+      expect(h4.text).toContain('General conclusion');
+      expect(h4.text).not.toContain('V. Costs');
+
+      const miss = extractSections(body, s.headings, { headings: '6' }, 'EN', s.boundaries);
+      expect(miss).toMatchObject({ matched: [], missed: ['Heading 6'], text: '' });
+    }
+  });
+
+  it('excludes repeated C. and D. subheadings in 62018TJ0604 HTML and Markdown and keeps full Section I', () => {
+    const expected = [
+      'I. Background to the dispute',
+      'II. Procedure and forms of order sought',
+      'III. Law',
+      'IV. Costs',
+    ];
+    const md = htmlToMarkdown(GC_JUDGMENT_COJ_62018TJ0604);
+    for (const [format, body, src] of [
+      ['html', GC_JUDGMENT_COJ_62018TJ0604, undefined],
+      ['markdown', md, GC_JUDGMENT_COJ_62018TJ0604],
+    ] as const) {
+      const s = readDocumentStructure('62018TJ0604', body, format, 'EN', src);
+      expect(entries(s.headings)).toEqual(outline(expected, true));
+
+      const h1 = extractSections(body, s.headings, { headings: '1' }, 'EN', s.boundaries);
+      expect(h1.matched).toEqual(['I. Background to the dispute']);
+      expect(h1.text).toContain('Contested decision');
+      expect(h1.text).toContain('adopted the contested decision on 18 July 2018');
+      expect(h1.text).not.toContain('Procedure and forms of order sought');
+    }
+  });
+
+  it('rejects bold C./D./L./M., non-canonical Roman numerals, and ninth subheading I. while keeping strictly increasing Extracts headings', () => {
+    const subheadingHtml = `<html><body>
+      <p class="coj-sum-title-1"><span class="coj-bold">Judgment</span></p>
+      <table><tr><td><p class="coj-count" id="point1">1</p></td><td><p class="coj-normal">Intro.</p></td></tr></table>
+      <p class="coj-normal"><span class="coj-bold">C.</span>\u00a0<span class="coj-bold">Pre-section C</span></p>
+      <p class="coj-normal"><span class="coj-bold">I.</span>\u00a0<span class="coj-bold">First section</span></p>
+      <p class="coj-normal"><span class="coj-bold">C.</span>\u00a0<span class="coj-bold">Sub C</span></p>
+      <p class="coj-normal"><span class="coj-bold">D.</span>\u00a0<span class="coj-bold">Sub D</span></p>
+      <p class="coj-normal"><span class="coj-bold">I.</span>\u00a0<span class="coj-bold">Ninth subheading under I</span></p>
+      <p class="coj-normal"><span class="coj-bold">L.</span>\u00a0<span class="coj-bold">Sub L</span></p>
+      <p class="coj-normal"><span class="coj-bold">M.</span>\u00a0<span class="coj-bold">Sub M</span></p>
+      <p class="coj-normal"><span class="coj-bold">IIII.</span>\u00a0<span class="coj-bold">Malformed four I</span></p>
+      <p class="coj-normal"><span class="coj-bold">VX.</span>\u00a0<span class="coj-bold">Malformed VX</span></p>
+      <p class="coj-normal"><span class="coj-bold">VV.</span>\u00a0<span class="coj-bold">Malformed VV</span></p>
+      <p class="coj-normal"><span class="coj-bold">XXXX.</span>\u00a0<span class="coj-bold">Malformed 40</span></p>
+      <p class="coj-normal"><span class="coj-bold">II.</span>\u00a0<span class="coj-bold">Second section</span></p>
+      <p class="coj-normal"><span class="coj-bold">II.</span>\u00a0<span class="coj-bold">Duplicate II rejected</span></p>
+      <p class="coj-normal"><span class="coj-bold">I.</span>\u00a0<span class="coj-bold">Ninth subheading under II</span></p>
+      <p class="coj-normal"><span class="coj-bold">XXXIX.</span>\u00a0<span class="coj-bold">Thirty-ninth section</span></p>
+      <table><tr><td>&#160;</td><td><p class="coj-normal">On those grounds,</p></td></tr></table>
+    </body></html>`;
+    const subheadingMd = htmlToMarkdown(subheadingHtml);
+    for (const [format, body, src] of [
+      ['html', subheadingHtml, undefined],
+      ['markdown', subheadingMd, subheadingHtml],
+    ] as const) {
+      expect(entries(parseDocumentStructure('62017TJ0612', body, format, 'EN', src))).toEqual(
+        outline(['I. First section', 'II. Second section', 'XXXIX. Thirty-ninth section'], true),
+      );
+    }
+
+    // (Extracts) judgments skipping intermediate Roman sections remain outlined.
+    const extractsHtml = `<html><body>
+      <p class="coj-sum-title-1"><span class="coj-bold">Judgment</span></p>
+      <table><tr><td><p class="coj-count" id="point1">1</p></td><td><p class="coj-normal">Intro.</p></td></tr></table>
+      <p class="coj-normal"><span class="coj-bold">I.</span>\u00a0<span class="coj-bold">Background</span></p>
+      <p class="coj-normal"><span class="coj-bold">III.</span>\u00a0<span class="coj-bold">Law</span></p>
+      <p class="coj-normal"><span class="coj-bold">IV.</span>\u00a0<span class="coj-bold">Costs</span></p>
+      <table><tr><td>&#160;</td><td><p class="coj-normal">On those grounds,</p></td></tr></table>
+    </body></html>`;
+    const extractsMd = htmlToMarkdown(extractsHtml);
+    for (const [format, body, src] of [
+      ['html', extractsHtml, undefined],
+      ['markdown', extractsMd, extractsHtml],
+    ] as const) {
+      expect(entries(parseDocumentStructure('62017TJ0612', body, format, 'EN', src))).toEqual(
+        outline(['I. Background', 'III. Law', 'IV. Costs'], true),
+      );
+    }
+
+    const extractsFromTwoHtml = `<html><body>
+      <p class="coj-normal"><span class="coj-bold">II.</span>\u00a0<span class="coj-bold">Procedure</span></p>
+      <p class="coj-normal"><span class="coj-bold">I.</span>\u00a0<span class="coj-bold">Ninth subheading</span></p>
+      <table><tr><td><p class="coj-normal"><span class="coj-bold">IV.</span>\u00a0<span class="coj-bold">Quoted inside table</span></p></td></tr></table>
+      <p class="coj-normal"><span class="coj-bold">IV.</span>\u00a0<span class="coj-bold">Costs</span></p>
+    </body></html>`;
+    expect(
+      entries(parseDocumentStructure('62017TJ0612', extractsFromTwoHtml, 'html', 'EN')),
+    ).toEqual(outline(['II. Procedure', 'IV. Costs'], false));
+
+    // When a judgment uses coj-sum-title-1 for top-level sections, a 9th bold lettered
+    // coj-normal subheading `I.` under a section must not promote to a top-level heading.
+    const sumTitleWithISubheadingHtml = `<html><body>
+      <p class="coj-sum-title-1"><span class="coj-bold">Judgment</span></p>
+      <p class="coj-sum-title-1"><span class="coj-bold">Background to the dispute</span></p>
+      <table><tr><td><p class="coj-count" id="point1">1</p></td><td><p class="coj-normal">Para 1.</p></td></tr></table>
+      <p class="coj-sum-title-1"><span class="coj-bold">Law</span></p>
+      <p class="coj-normal"><span class="coj-bold">A.</span>\u00a0<span class="coj-bold">Subheading A</span></p>
+      <p class="coj-normal"><span class="coj-bold">H.</span>\u00a0<span class="coj-bold">Subheading H</span></p>
+      <p class="coj-normal"><span class="coj-bold">I.</span>\u00a0<span class="coj-bold">Ninth lettered subheading</span></p>
+      <p class="coj-sum-title-1"><span class="coj-bold">Costs</span></p>
+      <table><tr><td>&#160;</td><td><p class="coj-normal">On those grounds,</p></td></tr></table>
+    </body></html>`;
+    const sumTitleWithISubheadingMd = htmlToMarkdown(sumTitleWithISubheadingHtml);
+    for (const [format, body, src] of [
+      ['html', sumTitleWithISubheadingHtml, undefined],
+      ['markdown', sumTitleWithISubheadingMd, sumTitleWithISubheadingHtml],
+    ] as const) {
+      expect(entries(parseDocumentStructure('62017TJ0612', body, format, 'EN', src))).toEqual(
+        outline(['Background to the dispute', 'Law', 'Costs'], true),
+      );
+    }
+
+    // Same when there is no pre-point-1 "Judgment" title and the first coj-sum-title-1 is after point1.
+    const postPointSumTitleHtml = `<html><body>
+      <table><tr><td><p class="coj-count" id="point1">1</p></td><td><p class="coj-normal">Para 1.</p></td></tr></table>
+      <p class="coj-sum-title-1"><span class="coj-bold">Law</span></p>
+      <p class="coj-normal"><span class="coj-bold">I.</span>\u00a0<span class="coj-bold">Ninth lettered subheading</span></p>
+      <p class="coj-sum-title-1"><span class="coj-bold">Costs</span></p>
+    </body></html>`;
+    expect(
+      entries(parseDocumentStructure('62017TJ0612', postPointSumTitleHtml, 'html', 'EN')),
+    ).toEqual(outline(['Law', 'Costs'], false));
+  });
+
+  it('stays linear on long runs of bold lettered subheadings and malformed Roman spans (#293)', {
+    timeout: 0,
+  }, async () => {
+    const fill = (unit: string, n: number) => unit.repeat(Math.ceil(n / unit.length)).slice(0, n);
+    const cases: [string, (n: number) => () => unknown][] = [
+      [
+        'repeated bold C./D./L./M./I. subheadings',
+        (n) => {
+          const html = `<p class="coj-normal"><span class="coj-bold">I.</span>\u00a0<span class="coj-bold">Top</span></p>${fill('<p class="coj-normal"><span class="coj-bold">C.</span>\u00a0<span class="coj-bold">Sub</span></p><p class="coj-normal"><span class="coj-bold">I.</span>\u00a0<span class="coj-bold">Nine</span></p>', n)}`;
+          return () => readDocumentStructure('62017TJ0612', html, 'html', 'EN');
+        },
+      ],
+      [
+        'unclosed coj-bold spans after valid Roman numeral',
+        (n) => {
+          const html = `<p class="coj-normal"><span class="coj-bold">I.</span>\u00a0${fill('<span class="coj-bold"', n)}</p>`;
+          return () => readDocumentStructure('62017TJ0612', html, 'html', 'EN');
+        },
+      ],
+      [
+        'long malformed Roman numeral inside coj-bold + long line ending in newline',
+        (n) => {
+          const html = `<p class="coj-normal"><span class="coj-bold">${'I'.repeat(n / 2)}.</span>\u00a0<span class="coj-bold">${'a'.repeat(n / 2)}\ny</span></p>`;
+          return () => readDocumentStructure('62017TJ0612', html, 'html', 'EN');
+        },
+      ],
+      [
+        'repeated CRLF breaks inside bold C. subheadings',
+        (n) => {
+          const html = `<p class="coj-normal"><span class="coj-bold">C.</span>${fill('  \r\n', n)}<span class="coj-bold">End</span></p>`;
+          return () => readDocumentStructure('62017TJ0612', html, 'html', 'EN');
+        },
+      ],
+    ];
+    for (const [label, runFor] of cases) {
+      let bestRatio = Number.POSITIVE_INFINITY;
+      let worstLargeMs = 0;
+      const baseRun = runFor(5_000);
+      const largeRun = runFor(320_000);
+      for (let pair = 0; pair < 3; pair++) {
+        const base = Math.max(0.01, await bestCpuMs(baseRun, 3));
+        const large = await bestCpuMs(largeRun, 3);
+        bestRatio = Math.min(bestRatio, large / base);
+        worstLargeMs = Math.max(worstLargeMs, large);
+      }
+      const info = `${label}: ratio=${bestRatio.toFixed(1)}x, max320k=${worstLargeMs.toFixed(2)}ms`;
+      expect(bestRatio, info).toBeLessThan(256);
+      expect(worstLargeMs, info).toBeLessThan(1_000);
+    }
+  });
+});
+
+describe('Formex case-law nesting and jurisdiction guards (#294)', () => {
+  it('characterization: preserves inline <QUOT.START>/<QUOT.END> inside real headings and keeps unquoted Formex 05.55 and 05.58+ outlines', () => {
+    const inlineQuoteXml = `<?xml version="1.0" encoding="UTF-8"?>
+<JUDGMENT><CONTENTS.JUDGMENT>
+<GR.SEQ LEVEL="1"><TITLE><TI><P><HT TYPE="BOLD">Judgment</HT></P></TI></TITLE>
+<NP.ECR IDENTIFIER="NP0001"><NO.P>1</NO.P><TXT>Intro mentioning <QUOT.START CODE="2018"/>the Charter<QUOT.END CODE="2019"/>.</TXT></NP.ECR>
+<GR.SEQ LEVEL="2"><TITLE><TI><P><HT TYPE="BOLD">Meaning of <QUOT.START CODE="2018"/>adequacy<QUOT.END CODE="2019"/></HT></P></TI></TITLE><NP.ECR IDENTIFIER="NP0002"><NO.P>2</NO.P><TXT>Body.</TXT></NP.ECR></GR.SEQ>
+<GR.SEQ LEVEL="2"><TITLE><TI><P><HT TYPE="BOLD">Costs</HT></P></TI></TITLE><NP.ECR IDENTIFIER="NP0003"><NO.P>3</NO.P><TXT>Costs body.</TXT></NP.ECR></GR.SEQ>
+</GR.SEQ>
+<JURISDICTION><INTRO>On those grounds, the Court hereby rules:</INTRO></JURISDICTION>
+</CONTENTS.JUDGMENT></JUDGMENT>`;
+    expect(entries(parseDocumentStructure('62014CJ0362', inlineQuoteXml, 'xml', 'EN'))).toEqual(
+      outline(['Meaning of \u2018adequacy\u2019', 'Costs'], true),
+    );
+    expect(entries(parseDocumentStructure('62012CJ0131', JUDGMENT_FORMEX, 'xml', 'EN'))).toEqual(
+      outline(GOOGLE_SPAIN_EN, true),
+    );
+    expect(
+      entries(parseDocumentStructure('62021CJ0340', JUDGMENT_FORMEX_LEVEL1, 'xml', 'EN')),
+    ).toEqual(outline(GOOGLE_SPAIN_EN, true));
+  });
+
+  it('excludes quoted <GR.SEQ LEVEL="1"> in 62014CJ0362 Formex 05.55 XML and matches HTML outline and Heading 1 span', () => {
+    const s = readDocumentStructure('62014CJ0362', JUDGMENT_FORMEX_QUOTED_L1, 'xml', 'EN');
+    expect(entries(s.headings)).toEqual(outline(GOOGLE_SPAIN_EN, true));
+    expect(s.paragraphs?.map((p) => p.number)).toEqual(['1', '10', '26', '37', '107']);
+
+    const h1 = extractSections(
+      JUDGMENT_FORMEX_QUOTED_L1,
+      s.headings,
+      { headings: '1' },
+      'EN',
+      s.boundaries,
+      s.rankedBoundaries,
+      s.paragraphs,
+    );
+    expect(h1.matched).toEqual(['Legal context']);
+    expect(h1.missed).toEqual([]);
+    expect(h1.text).toMatch(
+      /^<GR\.SEQ LEVEL="2"><TITLE><TI><P><HT TYPE="BOLD">Legal context<\/HT><\/P><\/TI><\/TITLE>/,
+    );
+    expect(h1.text).toContain('Explicit Legal Authorisations');
+    expect(h1.text).not.toContain('The dispute in the main proceedings');
+
+    const miss = extractSections(JUDGMENT_FORMEX_QUOTED_L1, s.headings, { headings: '5' }, 'EN');
+    expect(miss).toMatchObject({ matched: [], missed: ['Heading 5'], text: '' });
+  });
+
+  it('skips quoted <GR.SEQ LEVEL="1|2"> across nested <QUOT.S> in Formex 05.55, Formex 05.58+ rulings, and AG opinions', () => {
+    const nested0555 = `<?xml version="1.0" encoding="UTF-8"?>
+<JUDGMENT><CONTENTS.JUDGMENT>
+<GR.SEQ LEVEL="1"><TITLE><TI><P><HT TYPE="BOLD">Judgment</HT></P></TI></TITLE>
+<NP.ECR IDENTIFIER="NP0001"><NO.P>1</NO.P><TXT>Intro.</TXT></NP.ECR>
+<GR.SEQ LEVEL="2"><TITLE><TI><P><HT TYPE="BOLD">Legal context</HT></P></TI></TITLE>
+<NP.ECR IDENTIFIER="NP0002"><NO.P>2</NO.P><TXT>Nested quote:</TXT><P>
+  <QUOT.S LEVEL="1">
+    <P>Outer start</P>
+    <QUOT.S LEVEL="2">
+      <GR.SEQ LEVEL="1"><TITLE><TI><P>Deep quoted L1</P></TI></TITLE></GR.SEQ>
+      <GR.SEQ LEVEL="2"><TITLE><TI><P>Deep quoted L2</P></TI></TITLE></GR.SEQ>
+    </QUOT.S>
+    <GR.SEQ LEVEL="1"><TITLE><TI><P>Outer quoted L1 after inner close</P></TI></TITLE></GR.SEQ>
+    <GR.SEQ LEVEL="2"><TITLE><TI><P>Outer quoted L2 after inner close</P></TI></TITLE></GR.SEQ>
+  </QUOT.S>
+</P></NP.ECR>
+</GR.SEQ>
+<GR.SEQ LEVEL="2"><TITLE><TI><P><HT TYPE="BOLD">Costs</HT></P></TI></TITLE><NP.ECR IDENTIFIER="NP0003"><NO.P>3</NO.P><TXT>Costs.</TXT></NP.ECR></GR.SEQ>
+</GR.SEQ>
+<JURISDICTION><INTRO>On those grounds, the Court hereby rules:</INTRO></JURISDICTION>
+</CONTENTS.JUDGMENT></JUDGMENT>`;
+    expect(entries(parseDocumentStructure('62014CJ0362', nested0555, 'xml', 'EN'))).toEqual(
+      outline(['Legal context', 'Costs'], true),
+    );
+
+    const quoted0558Ruling = `<?xml version="1.0" encoding="UTF-8"?>
+<JUDGMENT><CONTENTS.JUDGMENT>
+<GR.SEQ LEVEL="1"><TITLE><TI><P><HT TYPE="BOLD">Judgment</HT></P></TI></TITLE><NP.ECR IDENTIFIER="NP0001"><NO.P>1</NO.P><TXT>Intro.</TXT></NP.ECR></GR.SEQ>
+<GR.SEQ LEVEL="1"><TITLE><TI><P><HT TYPE="BOLD">Legal context</HT></P></TI></TITLE><NP.ECR IDENTIFIER="NP0002"><NO.P>2</NO.P><TXT>Quote:</TXT><P><QUOT.S LEVEL="1"><GR.SEQ LEVEL="1"><TITLE><TI><P>Quoted L1 in 05.58</P></TI></TITLE></GR.SEQ></QUOT.S></P></NP.ECR></GR.SEQ>
+<GR.SEQ LEVEL="1"><TITLE><TI><P><HT TYPE="BOLD">Costs</HT></P></TI></TITLE><NP.ECR IDENTIFIER="NP0003"><NO.P>3</NO.P><TXT>Costs.</TXT></NP.ECR></GR.SEQ>
+<JURISDICTION><INTRO>On those grounds, the Court hereby rules:</INTRO></JURISDICTION>
+</CONTENTS.JUDGMENT></JUDGMENT>`;
+    expect(entries(parseDocumentStructure('62021CJ0340', quoted0558Ruling, 'xml', 'EN'))).toEqual(
+      outline(['Legal context', 'Costs'], true),
+    );
+
+    const opinionWithQuoteAndAnnex = `<?xml version="1.0" encoding="UTF-8"?>
+<CONCLUSION><CONTENTS.CONCLUSION>
+<GR.SEQ LEVEL="1"><TITLE><TI><P><HT TYPE="BOLD">I. Legal framework</HT></P></TI></TITLE><NP.ECR IDENTIFIER="NP0001"><NO.P>1.</NO.P><TXT>Text.</TXT><P><QUOT.S LEVEL="1"><GR.SEQ LEVEL="1"><TITLE><TI><P>Quoted opinion L1</P></TI></TITLE></GR.SEQ></QUOT.S></P></NP.ECR></GR.SEQ>
+<GR.SEQ LEVEL="1"><TITLE><TI><P><HT TYPE="BOLD">II. Conclusion</HT></P></TI></TITLE><NP.ECR IDENTIFIER="NP0002"><NO.P>2.</NO.P><TXT>Done.</TXT></NP.ECR></GR.SEQ>
+</CONTENTS.CONCLUSION>
+<ANNEX><CONTENTS><GR.SEQ LEVEL="1"><TITLE><TI><P>Annex schedule L1</P></TI></TITLE></GR.SEQ><GR.SEQ LEVEL="2"><TITLE><TI><P>Annex schedule L2</P></TI></TITLE></GR.SEQ></CONTENTS></ANNEX>
+<CONS.ANNEX><CONTENTS><GR.SEQ LEVEL="1"><TITLE><TI><P>Cons annex L1</P></TI></TITLE></GR.SEQ></CONTENTS></CONS.ANNEX>
+</CONCLUSION>`;
+    expect(
+      entries(parseDocumentStructure('62021CC0340', opinionWithQuoteAndAnnex, 'xml', 'EN')),
+    ).toEqual(outline(['I. Legal framework', 'II. Conclusion'], false));
+  });
+
+  it('ignores post-<JURISDICTION> <GR.SEQ LEVEL="1"> during level selection, ignores quoted <JURISDICTION>, and never treats <QUOT.START> as a container', () => {
+    const postJurisdiction = `<?xml version="1.0" encoding="UTF-8"?>
+<JUDGMENT><CONTENTS.JUDGMENT>
+<GR.SEQ LEVEL="1"><TITLE><TI><P><HT TYPE="BOLD">Judgment</HT></P></TI></TITLE>
+<NP.ECR IDENTIFIER="NP0001"><NO.P>1</NO.P><TXT>Intro with unpaired <QUOT.START CODE="2018"/> mark.</TXT></NP.ECR>
+<GR.SEQ LEVEL="2"><TITLE><TI><P><HT TYPE="BOLD">Legal context</HT></P></TI></TITLE>
+<NP.ECR IDENTIFIER="NP0002"><NO.P>2</NO.P><TXT>Earlier ruling:</TXT><P><QUOT.S LEVEL="1"><JURISDICTION><INTRO>Quoted ruling:</INTRO></JURISDICTION></QUOT.S></P></NP.ECR>
+</GR.SEQ>
+<GR.SEQ LEVEL="2"><TITLE><TI><P><HT TYPE="BOLD">Costs</HT></P></TI></TITLE><NP.ECR IDENTIFIER="NP0003"><NO.P>3</NO.P><TXT>Costs.</TXT></NP.ECR></GR.SEQ>
+</GR.SEQ>
+<JURISDICTION><INTRO>On those grounds, the Court hereby rules:</INTRO></JURISDICTION>
+<GR.SEQ LEVEL="1"><TITLE><TI><P><HT TYPE="BOLD">Annexed list of applicants</HT></P></TI></TITLE></GR.SEQ>
+</CONTENTS.JUDGMENT></JUDGMENT>`;
+    const s = readDocumentStructure('62014CJ0362', postJurisdiction, 'xml', 'EN');
+    expect(entries(s.headings)).toEqual(outline(['Legal context', 'Costs'], true));
+    expect(s.paragraphs?.map((p) => p.number)).toEqual(['1', '2', '3']);
+    const op = s.headings.find((h) => h.kind === 'operative_part');
+    expect(postJurisdiction.slice(op!.offset)).toMatch(/^<JURISDICTION><INTRO>On those grounds/);
+
+    // A judgment whose only <JURISDICTION> is inside <QUOT.S> emits no operative_part.
+    const quotedJurisOnly = `<?xml version="1.0" encoding="UTF-8"?>
+<JUDGMENT><CONTENTS.JUDGMENT>
+<GR.SEQ LEVEL="1"><TITLE><TI><P><HT TYPE="BOLD">Judgment</HT></P></TI></TITLE>
+<GR.SEQ LEVEL="2"><TITLE><TI><P><HT TYPE="BOLD">Grounds</HT></P></TI></TITLE><NP.ECR IDENTIFIER="NP0001"><NO.P>1</NO.P><TXT>Quoted:</TXT><P><QUOT.S LEVEL="1"><JURISDICTION><INTRO>Quoted only</INTRO></QUOT.S></P></NP.ECR></GR.SEQ>
+<GR.SEQ LEVEL="2"><TITLE><TI><P><HT TYPE="BOLD">Costs</HT></P></TI></TITLE><NP.ECR IDENTIFIER="NP0002"><NO.P>2</NO.P><TXT>Costs after unclosed quoted jurisdiction.</TXT></NP.ECR></GR.SEQ>
+</GR.SEQ>
+</CONTENTS.JUDGMENT></JUDGMENT>`;
+    const qOnly = readDocumentStructure('62014CJ0362', quotedJurisOnly, 'xml', 'EN');
+    expect(entries(qOnly.headings)).toEqual(outline(['Grounds', 'Costs'], false));
+    expect(qOnly.paragraphs?.map((p) => p.number)).toEqual(['1', '2']);
+  });
+
+  it('stays linear on worst-case nested/unclosed <QUOT.S>, <ANNEX>, and <GR.SEQ> in Formex case-law XML (#294)', {
+    timeout: 0,
+  }, async () => {
+    const fill = (unit: string, n: number) => unit.repeat(Math.ceil(n / unit.length)).slice(0, n);
+    const cases: [string, (n: number) => () => unknown][] = [
+      [
+        'nested unclosed <QUOT.S> wrapping <GR.SEQ LEVEL="1">',
+        (n) => {
+          const xml = `<JUDGMENT>${fill('<QUOT.S LEVEL="1"><GR.SEQ LEVEL="1"><TITLE><TI><P>Q</P></TI></TITLE>', n)}</JUDGMENT>`;
+          return () => readDocumentStructure('62014CJ0362', xml, 'xml', 'EN');
+        },
+      ],
+      [
+        'nested unclosed <ANNEX> wrapping <GR.SEQ LEVEL="1">',
+        (n) => {
+          const xml = `<CONCLUSION>${fill('<ANNEX><GR.SEQ LEVEL="1"><TITLE><TI><P>A</P></TI></TITLE>', n)}</CONCLUSION>`;
+          return () => readDocumentStructure('62021CC0340', xml, 'xml', 'EN');
+        },
+      ],
+      [
+        'overlapping <QUOT.START<QUOT.S prefixes + stray closers',
+        (n) => {
+          const xml = `<JUDGMENT>${fill('<QUOT.START<QUOT.S</QUOT.S></ANNEX><GR.SEQ LEVEL="1"><TITLE><TI><P>X</P></TI></TITLE>', n)}</JUDGMENT>`;
+          return () => readDocumentStructure('62014CJ0362', xml, 'xml', 'EN');
+        },
+      ],
+      [
+        'one long line ending in newline + y (Formex XML)',
+        (n) => {
+          const xml = `<JUDGMENT><QUOT.S LEVEL="1">${'a'.repeat(n)}\ny</QUOT.S><GR.SEQ LEVEL="2"><TITLE><TI><P>End</P></TI></TITLE></GR.SEQ></JUDGMENT>`;
+          return () => readDocumentStructure('62014CJ0362', xml, 'xml', 'EN');
+        },
+      ],
+      [
+        'repeated CRLF breaks inside <QUOT.S> and <ANNEX> (Formex XML)',
+        (n) => {
+          const xml = `<JUDGMENT><QUOT.S LEVEL="1">${fill('  \r\n', n)}</QUOT.S><ANNEX><GR.SEQ LEVEL="1"><TITLE><TI><P>A</P></TI></TITLE></GR.SEQ></ANNEX></JUDGMENT>`;
+          return () => readDocumentStructure('62014CJ0362', xml, 'xml', 'EN');
+        },
+      ],
+    ];
+    for (const [label, runFor] of cases) {
+      let bestRatio = Number.POSITIVE_INFINITY;
+      let worstLargeMs = 0;
+      const baseRun = runFor(5_000);
+      const largeRun = runFor(320_000);
+      for (let pair = 0; pair < 3; pair++) {
+        const base = Math.max(0.01, await bestCpuMs(baseRun, 3));
+        const large = await bestCpuMs(largeRun, 3);
+        bestRatio = Math.min(bestRatio, large / base);
+        worstLargeMs = Math.max(worstLargeMs, large);
+      }
+      const info = `${label}: ratio=${bestRatio.toFixed(1)}x, max320k=${worstLargeMs.toFixed(2)}ms`;
+      expect(bestRatio, info).toBeLessThan(256);
+      expect(worstLargeMs, info).toBeLessThan(1_000);
+    }
   });
 });

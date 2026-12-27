@@ -576,15 +576,18 @@ const GREEK_TONOS: Record<string, string> = {
 
 /**
  * A keyword as a pattern source. Greek capitals drop the accent their lower case
- * carries (`ΤΜΗΜΑ` / `Τμήμα`), Formex writes some headings in title case, and Dutch
- * OJ HTML uses the Unicode ligature `Ĳ` (`BĲLAGE III`), so each unaccented Greek
- * capital vowel admits its accented form and `IJ` admits `Ĳ`.
+ * carries (`ΤΜΗΜΑ` / `Τμήμα`), Formex writes some headings in title case, Dutch
+ * OJ HTML uses the Unicode ligature `Ĳ` (`BĲLAGE III`), and unnumbered Romanian
+ * annexes use the indefinite singular `ANEXĂ` alongside definite `ANEXA` (#292),
+ * so each unaccented Greek capital vowel admits its accented form, `IJ` admits
+ * `Ĳ`, and `ANEXA` admits `ANEX[AĂ]`.
  */
 function keywordSource(keyword: string): string {
   return keyword
     .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     .replace(/[ΑΕΗΙΟΥΩ]/g, (vowel) => `[${vowel}${GREEK_TONOS[vowel]}]`)
-    .replaceAll('IJ', '(?:IJ|Ĳ)');
+    .replaceAll('IJ', '(?:IJ|Ĳ)')
+    .replaceAll('ANEXA', 'ANEX[AĂ]');
 }
 
 /**
@@ -3169,8 +3172,12 @@ const COJ_BOLD_OPEN_RE = /^\s*<span\b[^<>]*\bclass\s*=\s*"[^"]*\bcoj-bold\b/i;
 /** Opening `<span ...>` at the start of a `coj-normal` paragraph's inner HTML (#285). */
 const COJ_SPAN_OPEN_RE = /^\s*<span\b([^<>]*)>/i;
 
-/** Sticky uppercase Roman numeral closing the first bold span of a `coj-normal` heading (#285). */
-const COJ_ROMAN_NUMERAL_CLOSE_RE = /\s*[IVXLCDM]+\.\s*<\/span>/y;
+/**
+ * Sticky uppercase Roman numeral (`I`–`XXXIX`) closing the first bold span of a
+ * `coj-normal` heading (#285, #293). Restricting to `[IVX]+` excludes lettered
+ * General Court level-2 subheadings `C.`, `D.`, `L.`, and `M.`.
+ */
+const COJ_ROMAN_NUMERAL_CLOSE_RE = /\s*([IVX]+)\.\s*<\/span>/y;
 
 /** Sticky whitespace/NBSP (raw or entity) between the numeral and title bold spans (#285). */
 const COJ_NBSP_SEP_RE = /[\s\u00a0]*(?:(?:&nbsp;|&#(?:160|x0*a0);)[\s\u00a0]*)*/iy;
@@ -3184,24 +3191,33 @@ function hasCojBoldClass(attrs: string): boolean {
 }
 
 /**
- * True when an outside-table `<p class="coj-normal">` opens with a bold uppercase
- * Roman numeral span followed by a bold title span (`<span class="coj-bold">I.</span>`
+ * Parse the top-level Roman section number (`1`–`39`) when an outside-table
+ * `<p class="coj-normal">` opens with a bold canonical uppercase Roman numeral
+ * span (`I.`–`XXXIX.`) followed by a bold title span (`<span class="coj-bold">I.</span>`
  * + whitespace/NBSP + `<span class="coj-bold">…</span>`), as `fmx2xhtml` renders
- * numbered `<GR.SEQ LEVEL="1">` AG opinion headings (#285). Italicized `A.`/`B.`/`C.`
- * subheadings wrap `<span class="coj-italic">` inside `coj-bold`, and judgment party
- * names lack a Roman numeral + second bold span, so both return false. Every step
- * uses an anchored or sticky single-pass match, keeping scanning linear in `inner`.
+ * numbered `<GR.SEQ LEVEL="1">` headings (#285, #293). Italicized `A.`/`B.`/`C.`
+ * subheadings wrap `<span class="coj-italic">` inside `coj-bold`, General Court
+ * plain bold `C.`/`D.`/`L.`/`M.` subheadings fail `[IVX]+`, malformed numerals
+ * (`IIII.`, `VX.`) fail {@link CANONICAL_ROMAN_RE}, and judgment party names lack
+ * a Roman numeral + second bold span, so all return `null`. Every step uses an
+ * anchored or sticky single-pass match and bounds canonical validation to ≤7 chars
+ * (`XXXVIII`), keeping scanning linear in `inner`.
  */
-function isCojRomanHeading(inner: string): boolean {
+function cojRomanHeadingNumber(inner: string): number | null {
   const first = COJ_SPAN_OPEN_RE.exec(inner);
-  if (!first || !hasCojBoldClass(first[1] ?? '')) return false;
+  if (!first || !hasCojBoldClass(first[1] ?? '')) return null;
   COJ_ROMAN_NUMERAL_CLOSE_RE.lastIndex = first[0].length;
-  if (!COJ_ROMAN_NUMERAL_CLOSE_RE.exec(inner)) return false;
+  const romanMatch = COJ_ROMAN_NUMERAL_CLOSE_RE.exec(inner);
+  const numeral = romanMatch?.[1];
+  if (!romanMatch || !numeral || numeral.length > 7 || !CANONICAL_ROMAN_RE.test(numeral)) {
+    return null;
+  }
   COJ_NBSP_SEP_RE.lastIndex = COJ_ROMAN_NUMERAL_CLOSE_RE.lastIndex;
   COJ_NBSP_SEP_RE.exec(inner);
   COJ_SPAN_OPEN_STICKY_RE.lastIndex = COJ_NBSP_SEP_RE.lastIndex;
   const second = COJ_SPAN_OPEN_STICKY_RE.exec(inner);
-  return second !== null && hasCojBoldClass(second[1] ?? '');
+  if (!second || !hasCojBoldClass(second[1] ?? '')) return null;
+  return romanToInt(numeral);
 }
 
 /** The first numbered paragraph: `id="point1"` in CONVEX, `NAME="point1"` in the Word export. */
@@ -3285,7 +3301,8 @@ function sequence<T extends ActHeading>(headings: readonly T[], operative: T | u
 /**
  * The landmarks of a case-law HTML body. Each heading is a block of heading markup
  * ({@link CASE_HEADING_CLASSES}, `<h2>`, or an outside-table `<p class="coj-normal">`
- * opening with a bold uppercase Roman numeral + bold title span per #285), labeled
+ * opening with a strictly increasing bold canonical uppercase Roman numeral `I.`–`XXXIX.`
+ * + bold title span per #285/#293), labeled
  * with its visible text. A `coj-sum-title-1` heading must open with a bold span,
  * which leaves out the document header, and in a judgment or order the first one
  * before paragraph 1 is the document's title ("Judgment", "Arrêt"), not a section.
@@ -3304,8 +3321,12 @@ function htmlLandmarks(content: string, formula: RegExp, ruling: boolean): Landm
   const closerOf = blockCloser(content);
   let tableAt: ((at: number) => number | undefined) | undefined;
   const headings: (Landmark & { coj: boolean })[] = [];
+  const pointOne = FIRST_POINT_RE.exec(content)?.index;
   let lastFormula: number | undefined;
   let formulaText = '';
+  let seenBoldCoj = false;
+  let hasCojSectionTitle = false;
+  let lastCojRoman = 0;
   for (const open of content.matchAll(CASE_BLOCK_OPEN_RE)) {
     const tag = (open[1] ?? '').toLowerCase() === 'h2' ? 'h2' : 'p';
     const start = open.index + open[0].length;
@@ -3315,9 +3336,15 @@ function htmlLandmarks(content: string, formula: RegExp, ruling: boolean): Landm
     const classes = parseClassList(open[2] ?? '');
     const coj = classes.includes('coj-sum-title-1');
     let cojNormalHeading = false;
-    if (tag === 'p' && classes.includes('coj-normal')) {
+    if (tag === 'p' && classes.includes('coj-normal') && !hasCojSectionTitle) {
       tableAt ??= outermostOpenTableTracker(content);
-      cojNormalHeading = tableAt(open.index) === undefined && isCojRomanHeading(inner);
+      if (tableAt(open.index) === undefined) {
+        const roman = cojRomanHeadingNumber(inner);
+        if (roman !== null && roman > lastCojRoman) {
+          cojNormalHeading = true;
+          lastCojRoman = roman;
+        }
+      }
     }
     const heading =
       tag === 'h2' ||
@@ -3326,6 +3353,12 @@ function htmlLandmarks(content: string, formula: RegExp, ruling: boolean): Landm
     if (!heading && !ruling) continue;
     const text = visibleText(inner);
     if (heading && text) {
+      if (coj) {
+        const isDocTitle =
+          !seenBoldCoj && ruling && pointOne !== undefined && open.index < pointOne;
+        seenBoldCoj = true;
+        if (!isDocTitle) hasCojSectionTitle = true;
+      }
       headings.push({
         kind: 'heading',
         number: '',
@@ -3360,7 +3393,6 @@ function htmlLandmarks(content: string, formula: RegExp, ruling: boolean): Landm
     };
   }
 
-  const pointOne = FIRST_POINT_RE.exec(content)?.index;
   const firstCoj = headings.find((h) => h.coj);
   const [first] = headings;
   const opinionAnchor = ruling ? undefined : LEGACY_OPINION_ANCHOR_RE.exec(content);
@@ -3772,7 +3804,7 @@ const FORMEX_GR_SEQ_LEVEL_RE = /\bLEVEL="([12])"/;
 const FORMEX_SECTION_TITLE_RE = /\s*<TITLE>\s*<TI>/y;
 
 /** A Formex judgment's or order's operative part, `<JURISDICTION>`. */
-const FORMEX_JURISDICTION_RE = /<JURISDICTION\b[^<>]*>/g;
+const FORMEX_JURISDICTION_RE = /<JURISDICTION(?=[\s/>])[^<>]*>/g;
 
 /** Formex case-law container and paragraph tags for single-pass depth tracking (#280). */
 const FORMEX_CASE_PARA_TAG_RE = /<(\/?)(NP\.ECR|NP|QUOT\.S|LIST|JURISDICTION)(?=[\s/>])([^<>]*)>/g;
@@ -3790,15 +3822,19 @@ const FORMEX_NP_ECR_ID_RE = /\bIDENTIFIER\s*=\s*"NP0*([1-9]\d*)"/i;
  * The landmarks and numbered paragraphs of a case-law Formex body. Formex 05.58+
  * puts top-level sections directly at `<GR.SEQ LEVEL="1">` (with subheadings at
  * `LEVEL="2"`), whereas older Formex 05.55 (`62012CJ0131`) wraps the entire body
- * in a single `<GR.SEQ LEVEL="1">` "Judgment" around `LEVEL="2"` sections. When
- * more than one `LEVEL="1"` section is present, `LEVEL="1"` is used — dropping a
- * leading `LEVEL="1"` before the first paragraph when `ruling` is true (mirroring
+ * in a single `<GR.SEQ LEVEL="1">` "Judgment" around `LEVEL="2"` sections. Both
+ * `<GR.SEQ>` scanning and `<JURISDICTION>` resolution skip blocks inside `<QUOT.S>`
+ * and `<ANNEX>`/`<CONS.ANNEX>` at any nesting depth (without treating inline
+ * `<QUOT.START>`/`<QUOT.END>` punctuation marks as containers), and `<GR.SEQ>`
+ * scanning stops at the last non-quoted `<JURISDICTION>` before deciding whether
+ * more than one `LEVEL="1"` section is present (#294). When more than one
+ * `LEVEL="1"` section is present, `LEVEL="1"` is used — dropping a leading
+ * `LEVEL="1"` before the first paragraph when `ruling` is true (mirroring
  * {@link htmlLandmarks} dropping "Judgment"); otherwise `LEVEL="2"` is kept.
- * Also reads a judgment's or order's `<JURISDICTION>`, and numbered paragraphs
- * from either modern `<NP.ECR IDENTIFIER="NP0001">` or older top-level numeric
- * `<NP><NO.P>N</NO.P>` outside `<QUOT.S>`, `<LIST>`, and `<JURISDICTION>` (#280).
- * Each paragraph also emits a rank-scoped boundary at its closing tag so trailing
- * structural closers or footnotes are excluded.
+ * Also reads numbered paragraphs from either modern `<NP.ECR IDENTIFIER="NP0001">`
+ * or older top-level numeric `<NP><NO.P>N</NO.P>` outside `<QUOT.S>`, `<LIST>`,
+ * and `<JURISDICTION>` (#280). Each paragraph also emits a rank-scoped boundary
+ * at its closing tag so trailing structural closers or footnotes are excluded.
  */
 function formexCaseLawStructure(
   content: string,
@@ -3808,10 +3844,28 @@ function formexCaseLawStructure(
   paragraphs: ActHeading[];
   rankedBoundaries: RankedBoundary[];
 } {
+  const quoteEvents = nestingEvents(content, FORMEX_QUOT_S_TAG_RE);
+  const annexEvents = nestingEvents(content, FORMEX_ANNEX_TAG_RE);
+
+  let jurisdictionOffset: number | undefined;
+  if (ruling) {
+    const jurisQuoteDepth = nestingDepthFrom(quoteEvents);
+    const jurisAnnexDepth = nestingDepthFrom(annexEvents);
+    for (const m of content.matchAll(FORMEX_JURISDICTION_RE)) {
+      if (jurisQuoteDepth(m.index) === 0 && jurisAnnexDepth(m.index) === 0) {
+        jurisdictionOffset = m.index;
+      }
+    }
+  }
+
   const nextTiClose = forwardFinder(content, '</TI>');
+  const grSeqQuoteDepth = nestingDepthFrom(quoteEvents);
+  const grSeqAnnexDepth = nestingDepthFrom(annexEvents);
   const level1: ActHeading[] = [];
   const level2: ActHeading[] = [];
   for (const open of content.matchAll(FORMEX_GR_SEQ_OPEN_RE)) {
+    if (jurisdictionOffset !== undefined && open.index >= jurisdictionOffset) break;
+    if (grSeqQuoteDepth(open.index) > 0 || grSeqAnnexDepth(open.index) > 0) continue;
     const level = FORMEX_GR_SEQ_LEVEL_RE.exec(open[1] ?? '')?.[1];
     if (!level) continue;
     FORMEX_SECTION_TITLE_RE.lastIndex = open.index + open[0].length;
@@ -3859,7 +3913,7 @@ function formexCaseLawStructure(
       continue;
     }
     if (name === 'JURISDICTION') {
-      if (!self) jurisDepth = Math.max(0, jurisDepth + (close ? -1 : 1));
+      if (!self && quotDepth === 0) jurisDepth = Math.max(0, jurisDepth + (close ? -1 : 1));
       continue;
     }
     if (name === 'NP.ECR') {
@@ -3920,8 +3974,10 @@ function formexCaseLawStructure(
       level1[0].offset < firstParagraphOffset;
     rawHeadings = dropLeadingTitle ? level1.slice(1) : level1;
   }
-  const jurisdiction = ruling ? [...content.matchAll(FORMEX_JURISDICTION_RE)].at(-1) : undefined;
-  const sequenced = sequence(rawHeadings, jurisdiction && operativePart(jurisdiction.index));
+  const sequenced = sequence(
+    rawHeadings,
+    jurisdictionOffset !== undefined ? operativePart(jurisdictionOffset) : undefined,
+  );
 
   const paragraphs: ActHeading[] = chosen.map((p) => ({
     kind: 'paragraph',
