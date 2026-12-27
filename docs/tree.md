@@ -1,6 +1,6 @@
 # eur-lex-mcp-server - Directory Structure
 
-Generated on: 2026-12-21 22:23:29
+Generated on: 2026-12-27 18:48:13
 
 ```text
 eur-lex-mcp-server/
@@ -153,7 +153,6 @@ eur-lex-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -238,6 +237,7 @@ eur-lex-mcp-server/
 │   │   ├── cellar-aliases.ts
 │   │   ├── cellar-consolidations.ts
 │   │   ├── cellar-corrigenda.ts
+│   │   ├── cellar-identifiers-notice.ts
 │   │   ├── cellar-works.ts
 │   │   ├── eurlex-act-boundaries.ts
 │   │   ├── eurlex-act-headings.ts
@@ -316,6 +316,7 @@ eur-lex-mcp-server/
 │   │   ├── eurlex-query-sparql.trailing-values.test.ts
 │   │   ├── eurlex-search-documents.folding.test.ts
 │   │   ├── eurlex-search-documents.tool.test.ts
+│   │   ├── partial-replica-fallback.test.ts
 │   │   ├── request-too-large.test.ts
 │   │   └── timeout-alternative.test.ts
 │   ├── published-skills.test.ts

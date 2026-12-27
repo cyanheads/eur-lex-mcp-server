@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.21.8](changelog/0.21.x/0.21.8.md) — 2026-12-27
+
+Recovers partial consolidated and newly published CELLAR replicas across tools and resources, fixes Romanian ANEXĂ and General Court/Formex case-law outlines, adopts BoundedCache and @cyanheads/mcp-ts-core 0.13.29, and updates runtime and Docker builds to Bun 1.5.0.
+
 ## [0.21.7](changelog/0.21.x/0.21.7.md) — 2026-12-25
 
 Extracts manifest-less single-file zipped Formex packages, restores missed case-law headings and amended article titles, drops false annex-index and cross-reference headings, and normalizes separated, Greek Milesian, and Bulgarian division suffixes.
