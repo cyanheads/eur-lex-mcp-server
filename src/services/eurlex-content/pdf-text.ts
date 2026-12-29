@@ -23,7 +23,7 @@ export function isPdfItem(url: string): boolean {
 
 type PdfRead = { kind: 'content'; text: string } | { kind: 'failed'; notice: string };
 
-/** The file came, and holds no text this server can read: a later call reads the same. */
+/** CELLAR refused the file, or it holds no text this server can read: a later call reads the same. */
 const UNREADABLE = {
   kind: 'failed',
   notice: 'The text of the PDF could not be read. Consult the linked PDF.',

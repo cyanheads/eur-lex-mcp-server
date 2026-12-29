@@ -76,7 +76,8 @@ export function citedReference(stored: string): string {
 }
 
 /**
- * A linked interinstitutional dossier without its reference (#302). The alias
+ * A linked interinstitutional dossier without its reference (#302), flagged as `?_partial`,
+ * with the reference bound to `?procedureRef` where there is one. The alias
  * survives on partial records, but drops the procedure type, so it can signal
  * missing data only. A dossier a replica has not loaded yet holds only its
  * `cdm:dossier` class and a modification date: a loaded one always has an alias

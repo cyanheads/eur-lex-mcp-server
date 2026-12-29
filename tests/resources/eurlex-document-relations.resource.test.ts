@@ -675,7 +675,7 @@ describe('eurlex_document_relations_resource', () => {
     const queries = mockQuery.mock.calls
       .map((c) => c[0] as string)
       .filter((q) => q.includes('?relatedWork'));
-    // Twenty-three relation queries, the adopts predicate once in each direction.
+    // Twenty-seven relation queries, the adopts predicate once in each direction.
     expect(queries).toHaveLength(27);
     for (const edge of [
       `<${GDPR_WORK_URI}> cdm:resource_legal_adopts_resource_legal ?relatedWork`,
