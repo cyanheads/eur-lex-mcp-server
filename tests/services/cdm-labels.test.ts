@@ -850,6 +850,35 @@ const LABELS_192: Record<string, string> = {
 };
 
 describe('resolveResourceTypeLabel', () => {
+  // The types only a procedure's other documents carry (#312), as the authority table labels them.
+  it.each([
+    ['ACT_LEGIS', 'Legislative Acts'],
+    ['ADOPT_TEXT', 'Texts Adopted'],
+    ['AGENDA_DRAFT_CONSIL', 'Provisional Agenda'],
+    ['AGREE_PROV', 'Provisional Agreement'],
+    ['AMEND_LIST_EP', 'EP List of Amendments'],
+    ['ITEM_A_NOTE', '‘A’ Item Note'],
+    ['ITEM_I_NOTE', '‘I’ Item Note'],
+    ['ITEM_IA_NOTE', '‘I/A’ Item Note'],
+    ['MINUTES_DRAFT', 'Draft Minutes'],
+    ['NOTE_INFO', 'Information Note'],
+    ['OPIN_EP_CMT', 'Parliamentary Committee Opinion'],
+    ['OPIN_LETTER_EP_CMT', 'Parliamentary Committee Opinion in the Form of a Letter'],
+    ['OPIN_REAS_NP', 'National Parliament’s Reasoned Opinion'],
+    ['PLENARY_AGENDA_EP', 'EP Plenary Sitting Agenda'],
+    ['PLENARY_MINUTES_EP', 'EP Plenary Sitting Minutes'],
+    ['REPORT_DRAFT_EP_CMT', 'Parliamentary Committee Draft Report'],
+    ['REPORT_EP', 'Report Tabled for EP Plenary'],
+    ['STAT_REASON_DRAFT', 'Draft Statement of Reasons'],
+    ['VOTING_RES', 'Voting Result'],
+  ])('labels the procedure document type %s as %s', (code, label) => {
+    expect(
+      resolveResourceTypeLabel(
+        `http://publications.europa.eu/resource/authority/resource-type/${code}`,
+      ),
+    ).toBe(label);
+  });
+
   it('resolves a Commission Implementing Regulation to its label, not the raw REG_IMPL code (issue #43)', () => {
     expect(resolveResourceTypeLabel(REG_IMPL_URI)).toBe('Implementing Regulation');
     // Regression guard: the real CELLAR code must not fall through to the raw path segment.

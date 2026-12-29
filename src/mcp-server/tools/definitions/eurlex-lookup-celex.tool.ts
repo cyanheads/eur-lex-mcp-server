@@ -16,6 +16,7 @@ import {
   ENG_LANGUAGE_URI,
   resolveResourceTypeLabels,
 } from '@/services/cellar-sparql/cdm-labels.js';
+import { SOURCE_CELEX_MAX_LENGTH } from '@/services/cellar-sparql/cellar-read.js';
 import {
   CellarSparqlService,
   getCellarSparqlService,
@@ -64,12 +65,13 @@ import {
   currentTreatyArticleCelex,
   isConsolidatedCelex,
   type LisbonTreaty,
-  SOURCE_CELEX_MAX_LENGTH,
 } from '@/services/cellar-sparql/relation-traversal.js';
 import { cellarDate, UNDATED_PLACEHOLDER } from '@/services/cellar-sparql/sort-window.js';
 import type { SparqlBinding } from '@/services/cellar-sparql/types.js';
 import {
+  COPY_COLUMNS,
   canonicalAliasPattern,
+  checkCopy,
   columnValues,
   combineUncheckedDisclosures,
   isCanonicalRow,
@@ -77,6 +79,7 @@ import {
   type PerWorkColumns,
   resolveCelexViaNotice,
   resolvedWorkRows,
+  selectedCopy,
   verifyNoticeWork,
 } from '@/services/cellar-sparql/work-resolution.js';
 import { getEurLexContentService } from '@/services/eurlex-content/eurlex-content-service.js';
@@ -510,7 +513,7 @@ function preparatoryNotice(
       ? 'CELLAR records no initiating act with a CELEX for that procedure'
       : document
         ? 'CELLAR holds no work under that number'
-        : 'CELLAR holds no such procedure';
+        : 'this CELLAR response contains no matching dossier. Procedure metadata may be incomplete, so retry later';
   return `No CELLAR work matches ${document ? 'Commission document' : 'procedure'} ${quoted}: ${reason}. A Commission document resolves when it names its series (COM, SEC, SWD, or JOIN), year, and number (e.g. "COM(2021) 206 final"), and a procedure reference when it names its year, number, and type (e.g. "2021/0106(COD)"). To find the act by title words, use eurlex_search_documents with keyword.`;
 }
 
@@ -598,10 +601,11 @@ SELECT DISTINCT ?work ?celexNumber ?type ?date ?consDate ?ecli ?canonicalAlias ?
   ?work cdm:resource_legal_id_celex ?celexNumber .`
     : `?work cdm:resource_legal_id_celex ${literal} .
   BIND(${literal} AS ?celexNumber)`;
+  const checkCopy = celex.length <= SOURCE_CELEX_MAX_LENGTH;
   return `
-SELECT ?work ?celexNumber ?type ?date ?ecli ?canonicalAlias ?title ${IN_FORCE_VARIABLES.join(' ')} WHERE {
+SELECT ?work ?celexNumber ?type ?date ?ecli ?canonicalAlias ?title ${IN_FORCE_VARIABLES.join(' ')}${checkCopy ? ' ?doNotIndex' : ''} WHERE {
   ${match}
-  ${canonicalAliasPattern(several ? '?celexNumber' : literal)}
+  ${canonicalAliasPattern(several ? '?celexNumber' : literal)}${checkCopy ? COPY_COLUMNS.patterns[0] : ''}
   OPTIONAL { ?work cdm:work_has_resource-type ?type . }
   OPTIONAL { ?work cdm:work_date_document ?date . }
   OPTIONAL { ?work cdm:case-law_ecli ?ecli . }
@@ -1075,6 +1079,20 @@ export const eurlex_lookup_celex = tool('eurlex_lookup_celex', {
         }
       }
     }
+    let copyNotice: string | undefined;
+    const copyCelex = CellarSparqlService.bindingValue(rows[0], 'celexNumber');
+    if (copyCelex && selectedCopy(rows)) {
+      const checked = await checkCopy(svc, copyCelex, ctx, LOOKUP_PER_WORK_COLUMNS);
+      if (checked.kind === 'copy') {
+        copyNotice = checked.notice;
+      } else {
+        rows = checked.rows;
+        fallbackCelex = copyCelex;
+        fallbackWorkUri = checked.workUri;
+        partialMetadata = checked.kind === 'partial';
+        [ecli] = columnValues(rows, 'ecli');
+      }
+    }
     const [resolved] = rows;
     const hasMatch = resolved !== undefined || fallbackWorkUri !== undefined;
 
@@ -1146,6 +1164,7 @@ export const eurlex_lookup_celex = tool('eurlex_lookup_celex', {
     const notice = [
       citationSwap,
       filedUnderB,
+      copyNotice,
       partialMetadata ? PARTIAL_METADATA_NOTICE : undefined,
     ]
       .filter(Boolean)

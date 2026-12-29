@@ -7,8 +7,8 @@
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
+import { BEST_EFFORT_READ_TIMEOUT_MS, isDegradableCellarError } from './cellar-read.js';
 import { CellarSparqlService } from './cellar-sparql-service.js';
-import { BEST_EFFORT_READ_TIMEOUT_MS, isDegradableCellarError } from './relation-traversal.js';
 import type { SparqlBinding } from './types.js';
 
 /**

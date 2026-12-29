@@ -9,12 +9,12 @@ import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, expect, it, vi } from 'vitest';
 import { eurlex_get_relations } from '@/mcp-server/tools/definitions/eurlex-get-relations.tool.js';
+import { SOURCE_WORK_URI_MAX_LENGTH } from '@/services/cellar-sparql/cellar-read.js';
 import { initCellarSparqlService } from '@/services/cellar-sparql/cellar-sparql-service.js';
 import { CELEX_SECTORS } from '@/services/cellar-sparql/keyword-match.js';
 import {
   MEMBER_STATE_CODES,
   RELATION_TYPES,
-  SOURCE_WORK_URI_MAX_LENGTH,
   traverseRelations,
 } from '@/services/cellar-sparql/relation-traversal.js';
 import {
@@ -36,7 +36,7 @@ function initService() {
   });
 }
 
-it('walks actual-service multi-direction pages to exhaustion and preserves omitted/all equivalence', async () => {
+function multiDirectionPages() {
   initService();
   const title = 'é漢😀"\\\r\n'.repeat(300);
   const bindings = (direction: string, count: number) =>
@@ -65,13 +65,23 @@ it('walks actual-service multi-direction pages to exhaustion and preserves omitt
       );
     }),
   );
-  const input = { work_uri: 'http://example.test/source' };
+  return { input: { work_uri: 'http://example.test/source' }, title, queries };
+}
+
+it('preserves omitted/all equivalence on actual-service multi-direction pages', async () => {
+  const { input, queries } = multiDirectionPages();
   const first = await runToolContract(eurlex_get_relations, input);
+  expect(first.isError).not.toBe(true);
   const explicit = await runToolContract(eurlex_get_relations, {
     ...input,
     relation_types: [...RELATION_TYPES],
   });
   expect(explicit).toEqual(first);
+  expect(queries.every((query) => query.startsWith('PREFIX'))).toBe(true);
+});
+
+it('walks actual-service multi-direction pages to exhaustion', async () => {
+  const { input, title, queries } = multiDirectionPages();
   const keys: string[] = [];
   let offset = 0;
   let calls = 0;
@@ -84,15 +94,14 @@ it('walks actual-service multi-direction pages to exhaustion and preserves omitt
       has_more: boolean;
       cap?: number;
     };
+    const rendered = result.content.flatMap((block) =>
+      block.type === 'text' ? [readCommonMark(block.text)] : [],
+    );
     for (const row of page.relations) {
       keys.push(`${row.direction}:${row.related_work_uri}`);
       expect(row.related_title).toBe(title);
       // content[] carries the title escaped; a CommonMark reader gets it back verbatim (CR preserved).
-      expect(
-        result.content.some(
-          (block) => block.type === 'text' && readCommonMark(block.text).includes(title),
-        ),
-      ).toBe(true);
+      expect(rendered.some((text) => text.includes(title))).toBe(true);
     }
     if (offset >= 4) expect(page.relations.every((row) => row.direction === 'incoming')).toBe(true);
     if (!page.has_more) break;
@@ -437,13 +446,12 @@ it('adds the case-law outcome pairs to an omitted relation_types: the fifteen qu
   const all = await relationQueriesFor({ celex_number: '32016R0679' });
 
   // Every query of the fifteen is sent as before; the six types add twelve, and the
-  // corrigendum pair (#242) two more.
+  // corrigendum pair (#242) two more. Four new pages (#310–312) also read
+  // provisions on notices and procedures and adopters on proposals.
   expect(all.filter((q) => fifteen.includes(q)).toSorted()).toEqual(fifteen.toSorted());
   const added = all.filter((q) => !fifteen.includes(q));
-  expect(added).toHaveLength(14);
-  expect(
-    added.filter((q) => !q.includes('cdm:resource_legal_corrects_resource_legal')),
-  ).toHaveLength(12);
+  expect(added).toHaveLength(21);
+  expect(added.filter((q) => /cdm:case-law_(declares_void|confirms)/.test(q))).toHaveLength(12);
   const gdpr = `${CELLAR}work-32016R0679`;
   for (const predicate of [
     'cdm:case-law_declares_void_resource_legal',
@@ -1349,9 +1357,9 @@ it('keeps every relation page and continuation query within CELLAR’s 8,192-byt
       continuations.push(...end.windowEnds.map((w) => w.continuationQuery));
     }
   }
-  // The largest is cites, which carries the exclusion in both of its arms.
-  expect(largestPage).toContain('cdm:work_cites_work');
-  expect(copyExclusionVariables(largestPage, '?relatedWork')).toHaveLength(2);
+  // The biggest query repeats the version values for the reference and partial reads.
+  expect(largestPage).toContain('cdm:dossier_contains_work');
+  expect(copyExclusionVariables(largestPage, '?relatedWork')).toHaveLength(1);
   expect(sparqlRequestBytes(largestPage)).toBeLessThanOrEqual(CELLAR_REQUEST_LIMIT_BYTES);
   expect(Math.max(...continuations.map(sparqlRequestBytes))).toBeLessThanOrEqual(
     CELLAR_REQUEST_LIMIT_BYTES,

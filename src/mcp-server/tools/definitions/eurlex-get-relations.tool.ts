@@ -21,6 +21,10 @@ import {
   articleLabel,
   parseArticle,
 } from '@/services/cellar-sparql/article-designator.js';
+import {
+  SOURCE_CELEX_MAX_LENGTH,
+  SOURCE_WORK_URI_MAX_LENGTH,
+} from '@/services/cellar-sparql/cellar-read.js';
 import { getCellarSparqlService } from '@/services/cellar-sparql/cellar-sparql-service.js';
 import {
   CELEX_PATTERN,
@@ -35,6 +39,8 @@ import {
   type HeldCelex,
 } from '@/services/cellar-sparql/held-celex.js';
 import { CELEX_SECTORS } from '@/services/cellar-sparql/keyword-match.js';
+import { PROCEDURE_STATUS_VALUES } from '@/services/cellar-sparql/legislative-procedures.js';
+import { CASE_ACTIONS } from '@/services/cellar-sparql/lodged-case.js';
 import {
   type ConsolidationBaseCelexRead,
   countUnannotatedInterpretingRulings,
@@ -45,9 +51,8 @@ import {
   RELATION_TYPES,
   type RelationType,
   readsIncoming,
+  relationFields,
   resolvedVersions,
-  SOURCE_CELEX_MAX_LENGTH,
-  SOURCE_WORK_URI_MAX_LENGTH,
   summarizeTransposition,
   type TreatyArticleRoute,
   type TreatyVersion,
@@ -55,8 +60,10 @@ import {
   traverseRelations,
   treatyArticleRoute,
   treatyVersionCelex,
+  unreadTypesNotice,
 } from '@/services/cellar-sparql/relation-traversal.js';
 import {
+  emptyOffsetNotice,
   isPastSortWindow,
   UNDATED_PLACEHOLDER,
   UNDATED_PLACEHOLDERS,
@@ -73,6 +80,7 @@ import {
   PARTIAL_METADATA_NOTICE,
   resolveCelexViaNotice,
   resolveCelexWorks,
+  resolveRequestedCelex,
   verifyNoticeWork,
 } from '@/services/cellar-sparql/work-resolution.js';
 import { getEurLexContentService } from '@/services/eurlex-content/eurlex-content-service.js';
@@ -97,8 +105,52 @@ const RelationsOutputSchema = z.object({
           relation_type: z.string().describe('CDM relation type (one of relation_types).'),
           direction: z
             .string()
-            .describe('"outgoing" (source → related) or "incoming" (related → source).'),
+            .describe(
+              '"outgoing" (source → related) or "incoming" (related → source, or shared membership for procedure_documents).',
+            ),
           related_work_uri: z.string().describe('Canonical CELLAR URI of the related work.'),
+          case_actions: z
+            .array(z.enum(CASE_ACTIONS))
+            .optional()
+            .describe('Requests made in a lodged_case notice, not outcomes.'),
+          rulings: z
+            .array(z.string())
+            .optional()
+            .describe(
+              'Judgment and order CELEX numbers for this notice or a joined case. Orders may be interim. Presence or absence does not establish final disposition.',
+            ),
+          procedures: z
+            .array(
+              z
+                .object({
+                  reference: z
+                    .string()
+                    .describe('Interinstitutional reference, e.g. 2021/0106(COD).'),
+                  status: z
+                    .enum(PROCEDURE_STATUS_VALUES)
+                    .optional()
+                    .describe('Dossier status when exactly one flag is true.'),
+                })
+                .describe('An amendment proposal procedure.'),
+            )
+            .optional()
+            .describe('Referenced procedures of an amendment_proposed_by work, where recorded.'),
+          adopted_by: z
+            .array(z.string())
+            .optional()
+            .describe(
+              'CELEX numbers of acts fully or partially adopting an amendment_proposed_by work, where recorded.',
+            ),
+          procedure_references: z
+            .array(z.string())
+            .optional()
+            .describe(
+              'Shared procedure references on procedure_documents rows, distinct and sorted.',
+            ),
+          resource_type: z
+            .string()
+            .optional()
+            .describe('Resource type labels of a procedure document, if recorded.'),
           related_celex_number: z
             .string()
             .optional()
@@ -201,7 +253,7 @@ const RelationsOutputSchema = z.object({
     .describe('Offset + applied limit; present when has_more is true.'),
   requested_relation_types: z
     .array(z.string())
-    .describe('Traversed relation types (explicit list or all 23).'),
+    .describe('Requested relation types (explicit list or all 27).'),
   member_states: z
     .array(z.string())
     .optional()
@@ -256,7 +308,7 @@ const RelationsOutputSchema = z.object({
   empty_relation_types: z
     .array(z.string())
     .describe(
-      'Requested types with 0 rows in this page (page- and filter-scoped; does not prove absence in CELLAR).',
+      'Requested types CELLAR answered with 0 rows for this page (page- and filter-scoped; does not prove absence in CELLAR). A type it did not return is named in notice instead.',
     ),
 });
 
@@ -286,7 +338,7 @@ const relationEnrichment = {
     .string()
     .optional()
     .describe(
-      'Optional runtime note on alias/copy resolution, empty results, filter caveats, sort-window continuations, or omitted enrichment data; absent otherwise.',
+      'Optional runtime note on alias/copy resolution, empty results, filter caveats, sort-window continuations, relation types CELLAR did not return, or omitted enrichment data; absent otherwise.',
     ),
   limit_clamp: limitClampEnrichment,
 };
@@ -325,6 +377,11 @@ function treatyScope(
 
 /** The relation types article narrows, and how a notice names their rows and works. */
 const ARTICLE_NAMES = {
+  lodged_case: {
+    row: 'lodged_case notice',
+    onArticle: 'the cases brought about',
+    onText: 'the cases brought about',
+  },
   interpreted_by: {
     row: 'interpreted_by ruling',
     onArticle: 'the rulings on',
@@ -415,6 +472,8 @@ function articleNotice(
   unannotatedCount?: number,
   narrowsCites = false,
 ): string {
+  if (type === 'lodged_case')
+    return `No lodged_case notices with a recorded provision in Article ${article} were found for ${source}. Drop article to include notices without provisions.`;
   if (type !== 'interpreted_by') {
     return `No incoming cites rows with a recorded cited provision in Article ${article} were found for ${source}; works CELLAR records none for are left out. Name another article, or drop article to list every citing work.`;
   }
@@ -433,7 +492,7 @@ function articleNotice(
 export const eurlex_get_relations = tool('eurlex_get_relations', {
   title: 'Get CELLAR Relationship Graph',
   description:
-    'Traverse the one-hop CDM relationship graph of an EU act: what it amends or is amended by, what it repeals or is repealed by (explicit and implicit), its consolidated versions, national transposition measures (on a first page also counted per member state, naming the member states with none), its legal basis and the works adopted under it, the proposal it adopts (or, for a proposal, the act that adopted it), the CJEU rulings interpreting it (or, for a ruling, the acts it interprets), the rulings that annulled it, declared it invalid, or dismissed an action against it (for a ruling, also those that set it aside or dismissed an appeal against it, and the works it annulled, set aside, declared invalid, or left standing), the corrigenda correcting it (or, for a corrigendum, the act it corrects), and works that cite it. Amendment, repeal, interpretation, adoption, annulment, invalidity, and confirmation rows carry the provisions CELLAR records each edge as targeting, sector-6 case-law rows carry their originating countries, procedure types, referring court, and case reference where recorded, include_citation_paragraphs adds to cites rows the provision or paragraph cited and the paragraphs citing it, article narrows interpreted_by (and, with that input, the works citing this act) to one article, and related_sectors keeps only the related works of the named CELEX sectors (3 legal acts, 5 preparatory acts, 6 case law, …). Returns direct relations only, paginated per relation type and direction. Requires a CELEX number or CELLAR work URI.',
+    'Traverse CDM links and shared procedures of an EU act: lodged cases and their rulings, proposed amendments, documents in the same procedure, what it amends or is amended by, what it repeals or is repealed by (explicit and implicit), its consolidated versions, national transposition measures (on a first page also counted per member state, naming the member states with none), its legal basis and the works adopted under it, the proposal it adopts (or, for a proposal, the act that adopted it), the CJEU rulings interpreting it (or, for a ruling, the acts it interprets), the rulings that annulled it, declared it invalid, or dismissed an action against it (for a ruling, also those that set it aside or dismissed an appeal against it, and the works it annulled, set aside, declared invalid, or left standing), the corrigenda correcting it (or, for a corrigendum, the act it corrects), and works that cite it. Amendment, repeal, interpretation, adoption, annulment, invalidity, and confirmation rows carry the provisions CELLAR records each edge as targeting, sector-6 case-law rows carry their originating countries, procedure types, referring court, and case reference where recorded, include_citation_paragraphs adds to cites rows the provision or paragraph cited and the paragraphs citing it, article narrows lodged_case and interpreted_by (and, with that input, the works citing this act) to one article, and related_sectors keeps only the related works of the named CELEX sectors (3 legal acts, 5 preparatory acts, 6 case law, …). Returns direct relations only, one hop from the act; procedure_documents reaches the other documents of a procedure through that procedure. Results are paginated per relation type and direction. Requires a CELEX number or CELLAR work URI.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     celex_number: z
@@ -469,7 +528,7 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
       .array(enumInput(RELATION_TYPES, z.enum([...RELATION_TYPES])))
       .optional()
       .describe(
-        'Subset of relation types to return; omit for all twenty-three, equivalent to listing them explicitly. Types: cites, amends, amended_by, repeals, repealed_by, implicitly_repeals, implicitly_repealed_by, legal_basis (treaty/article this act rests on), basis_for (works naming this act among their legal bases — implementing and delegated acts, decisions, Parliament resolutions, drafts; the incoming side of legal_basis), interprets (for a ruling: the acts it interprets), interpreted_by (CJEU and General Court rulings interpreting this act; the incoming side of interprets), consolidated_version (consolidated texts of this act), national_transposition (member-state implementing measures), adopts (the works this act adopts — usually its Commission proposal, also an international agreement its concluding decision adopts or a joint-committee decision; tell them apart by CELEX), adopted_by (the act that adopted this work; the incoming side of adopts), declares_void (for a ruling: the acts it annuls and the rulings it sets aside), declared_void_by (the rulings annulling this act or setting this ruling aside; the incoming side of declares_void), declares_invalid (for a preliminary ruling: the acts it declares invalid), declared_invalid_by (the preliminary rulings declaring this act invalid; the incoming side of declares_invalid), confirms (for a ruling: the works it leaves standing by dismissing an action or appeal against them, as unfounded or inadmissible), confirmed_by (the rulings dismissing an action or appeal against this work; the incoming side of confirms), corrects (for a corrigendum: the act it corrects), corrected_by (the corrigenda correcting this act, for a judgment the orders rectifying it; the incoming side of corrects; eurlex_get_document lists the corrigenda of an act with their languages). Name only the types you need to reduce the response.',
+        'Subset of relation types to return; omit for all twenty-seven. When it is omitted, lodged_case, proposes_to_amend, amendment_proposed_by, and procedure_documents never fail the call: one CELLAR does not return is named in notice and left out of empty_relation_types. A type you list fails the call when CELLAR does not return it. Types: cites, amends, amended_by, repeals, repealed_by, implicitly_repeals, implicitly_repealed_by, legal_basis (treaty/article this act rests on), basis_for (works naming this act among their legal bases — implementing and delegated acts, decisions, Parliament resolutions, drafts; the incoming side of legal_basis), interprets (for a ruling: the acts it interprets), interpreted_by (CJEU and General Court rulings interpreting this act; the incoming side of interprets), consolidated_version (consolidated texts of this act), national_transposition (member-state implementing measures), adopts (the works this act adopts — usually its Commission proposal, also an international agreement its concluding decision adopts or a joint-committee decision; tell them apart by CELEX), adopted_by (the act that adopted this work; the incoming side of adopts), declares_void (for a ruling: the acts it annuls and the rulings it sets aside), declared_void_by (the rulings annulling this act or setting this ruling aside; the incoming side of declares_void), declares_invalid (for a preliminary ruling: the acts it declares invalid), declared_invalid_by (the preliminary rulings declaring this act invalid; the incoming side of declares_invalid), confirms (for a ruling: the works it leaves standing by dismissing an action or appeal against them, as unfounded or inadmissible), confirmed_by (the rulings dismissing an action or appeal against this work; the incoming side of confirms), corrects (for a corrigendum: the act it corrects), corrected_by (the corrigenda correcting this act, for a judgment the orders rectifying it; the incoming side of corrects; eurlex_get_document lists the corrigenda of an act with their languages). lodged_case lists notices of actions about the act and matching judgments or orders. proposes_to_amend lists targeted acts, amendment_proposed_by lists all works proposing amendments, and procedure_documents lists other described works sharing an interinstitutional procedure (incoming membership, not citation). Name only the types you need to reduce the response.',
       ),
     member_states: z
       .array(
@@ -494,7 +553,7 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
       )
       .optional()
       .describe(
-        'Narrow interpreted_by to the rulings with a recorded provision in this article of the act and, with include_citation_paragraphs true, incoming cites rows to the works recorded as citing it: an article number with at most one letter (17, 6a), optionally prefixed "Article", "Art." or "Art", in any case. The article matches at any depth (17 matches provisions recorded in Article 17(1)(c)), leading zeros are ignored, and a letter also matches its Latin ordinal (28c matches Article 28 quater). Works CELLAR records no provision for are left out, most legislation citing the act among them. Paging, has_more, and next_offset then count matching works only; outgoing cites rows and other relation types are unaffected. On a TFEU, TEU, or Charter whole text (12016E/TXT), both instead list the works on that article in all four versions (12008E102 … 12016E102), every one of them, since CELLAR records no article on a whole text; on a treaty article (12016E102), naming that article lists its works unfiltered and any other article lists none. With an explicit relation_types, include interpreted_by, or cites with include_citation_paragraphs true. A blank value is the same as omitting it.',
+        'Narrow lodged_case and interpreted_by to notices and rulings with a recorded provision in this article of the act and, with include_citation_paragraphs true, incoming cites rows to the works recorded as citing it: an article number with at most one letter (17, 6a), optionally prefixed "Article", "Art." or "Art", in any case. The article matches at any depth (17 matches provisions recorded in Article 17(1)(c)), leading zeros are ignored, and a letter also matches its Latin ordinal (28c matches Article 28 quater). Works CELLAR records no provision for are left out, most legislation citing the act among them. Paging, has_more, and next_offset then count matching works only; outgoing cites rows and other relation types are unaffected. On a TFEU, TEU, or Charter whole text (12016E/TXT), these instead list the works on that article in all four versions (12008E102 … 12016E102), every one of them, since CELLAR records no article on a whole text; on a treaty article (12016E102), naming that article lists its works unfiltered and any other article lists none. With an explicit relation_types, include lodged_case, interpreted_by, or cites with include_citation_paragraphs true. A blank value is the same as omitting it.',
       ),
     include_citation_paragraphs: z
       .boolean()
@@ -530,7 +589,7 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
       .max(ROW_LIMIT_CEILING)
       .default(10)
       .describe(
-        'Maximum related works per relation type and direction, served up to 100 per call (default 10); a larger value (up to 10,000) is served at 100 and reported in limit_clamp. It bounds each type and direction independently, so one call over every type can return up to twenty-four times this many rows. Incoming edges are newest-first. Continue at next_offset for older works; narrow relation_types or lower limit for a smaller response.',
+        'Maximum related works per relation type and direction, served up to 100 per call (default 10); a larger value (up to 10,000) is served at 100 and reported in limit_clamp. It bounds each type and direction independently, so one call over every type can return up to twenty-eight times this many rows. Incoming edges are newest-first. Continue at next_offset for older works; narrow relation_types or lower limit for a smaller response.',
       ),
   }),
   /*
@@ -568,9 +627,9 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
     {
       reason: 'article_not_applicable',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'article given without interpreted_by (and sector 6) or cites with include_citation_paragraphs.',
+      when: 'article given without lodged_case or interpreted_by (and sector 6) or cites with include_citation_paragraphs.',
       recovery:
-        'Add interpreted_by to relation_types or omit relation_types to traverse every type, and include 6 in related_sectors when you give it; or traverse cites with include_citation_paragraphs true to narrow the works citing the act; or drop article.',
+        'Add interpreted_by or lodged_case to relation_types or omit relation_types to traverse every type, and include 6 in related_sectors when you give it; or traverse cites with include_citation_paragraphs true to narrow the works citing the act; or drop article.',
     },
     {
       reason: 'not_found',
@@ -650,14 +709,16 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
     const narrowsRulings =
       requestedTypes.includes('interpreted_by') &&
       (!relatedSectors || relatedSectors.includes('6'));
-    if (article && !narrowsRulings && !narrowsCites) {
+    const narrowsNotices =
+      requestedTypes.includes('lodged_case') && (!relatedSectors || relatedSectors.includes('6'));
+    if (article && !narrowsRulings && !narrowsCites && !narrowsNotices) {
       const why =
         requestedTypes.includes('interpreted_by') && relatedSectors
           ? `whose rulings are sector 6, which related_sectors (${relatedSectors.join(', ')}) does not include`
           : `which relation_types (${requestedTypes.join(', ')}) does not include`;
       throw ctx.fail(
         'article_not_applicable',
-        `article narrows interpreted_by, ${why}.${traversesCites ? ' It narrows cites, on its incoming rows, only with include_citation_paragraphs true.' : ''}`,
+        `article narrows interpreted_by, ${why}. It also narrows lodged_case in sector 6.${traversesCites ? ' It narrows cites, on its incoming rows, only with include_citation_paragraphs true.' : ''}`,
       );
     }
     // national_transposition can return rows only with sector 7 in scope; its source
@@ -698,6 +759,7 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
     /** A work alias, copy redirect, or incomplete identity check. */
     let aliasNotice: string | undefined;
     let copyCheckFailed = false;
+    let identityNotice: string | undefined;
     /** Set when the CELEX resolved via identifiers notice onto a partial SPARQL replica (#296). */
     let partialMetadata = false;
     /**
@@ -713,11 +775,11 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
       const ownerScope = treatyScope(ownerCelex, article, traversesIncoming);
       const versionCelex = ownerCelex ? ownerScope.toResolve : [];
       const redirect = ownerCelex && !owner.holdsCelexAlias ? ownerCelex : undefined;
-      const toResolve = redirect ? [redirect, ...versionCelex] : versionCelex;
-      const resolved =
-        toResolve.length > 0
-          ? await resolveCelexWorks(svc, toResolve, ctx)
-          : new Map<string, string>();
+      const resolution = redirect
+        ? await resolveRequestedCelex(svc, [redirect, ...versionCelex], ctx)
+        : { works: await resolveCelexWorks(svc, versionCelex, ctx), notice: undefined };
+      const resolved = resolution.works;
+      identityNotice = resolution.notice;
       const target = redirect ? (resolved.get(redirect) ?? owner.work) : owner.work;
       if (ownerCelex && versionCelex.length > 0) resolved.set(ownerCelex, target);
       const traversed =
@@ -761,6 +823,7 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
         if (addressable) {
           const source = await traversalSource(svc, workUriInput, traversesIncoming, ctx);
           bareWorkCelex = source.celex;
+          identityNotice = source.notice;
           bareWorkHasMultipleCelex = source.kind === 'direct' && source.multipleCelex === true;
           // Bare outgoing-only requests check for copies without echoing a CELEX.
           if (traversesIncoming) sourceCelexNumber = source.celex;
@@ -787,7 +850,11 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
       // SOURCE_CELEX_MAX_LENGTH, so a longer one is a miss without a query.
       scope = treatyScope(celexNumber, article, traversesIncoming);
       if (celexNumber.length <= SOURCE_CELEX_MAX_LENGTH) {
-        works = await resolveCelexWorks(svc, [celexNumber, ...scope.toResolve], ctx);
+        ({ works, notice: identityNotice } = await resolveRequestedCelex(
+          svc,
+          [celexNumber, ...scope.toResolve],
+          ctx,
+        ));
       }
       const resolved = works.get(celexNumber);
       /**
@@ -886,6 +953,8 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
         provisionsUnavailable,
         caseLawFactsUnavailable,
         citationsUnavailable,
+        graphNotices,
+        unreadTypes,
       },
       transposition,
       consolidationBase,
@@ -904,6 +973,7 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
         citations: input.include_citation_paragraphs,
         versions,
         articleVersions: route?.kind === 'other' ? [] : articleVersions,
+        bestEffort: input.relation_types === undefined,
       }),
       input.offset === 0 && traversesTransposition
         ? summarizeTransposition(svc, workUri, sourceCelexNumber, memberStates, ctx)
@@ -966,8 +1036,7 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
      * empty_relation_types, plus a notice on how to widen the traversal. A work_uri
      * the owning-work query resolved names the work traversed on every page; any
      * other work_uri is used as given and never checked for existence, so on that
-     * path the notice also routes a mistyped URI to a lookup. A page past the end
-     * stays silent apart from the alias notice.
+     * path the notice also routes a mistyped URI to a lookup.
      *
      * A member_states filter that matched no measure on the first page gets its own
      * notice naming the codes, whatever the other types returned (#149): the generic
@@ -985,11 +1054,29 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
      * proof alone and `next_offset` the offset plus the served limit.
      */
     const notices: string[] = [
+      ...(unreadTypes.length > 0
+        ? [
+            unreadTypesNotice(
+              unreadTypes,
+              `call again with relation_types ${JSON.stringify(unreadTypes)} and offset ${input.offset}`,
+            ),
+          ]
+        : []),
+      ...graphNotices,
+      ...(identityNotice ? [identityNotice] : []),
       ...(partialMetadata ? [PARTIAL_METADATA_NOTICE] : []),
       ...(aliasNotice ? [aliasNotice] : []),
     ];
     const presentTypes = new Set(workRelations.map((r) => r.relationType));
+    /** The types this page shows nothing for that CELLAR did answer. */
+    const emptyRelationTypes = requestedTypes.filter(
+      (type) => !presentTypes.has(type) && !unreadTypes.includes(type),
+    );
     const interpretingRulings = presentTypes.has('interpreted_by');
+    if (articleFilter && presentTypes.has('lodged_case'))
+      notices.push(
+        `lodged_case lists only notices with a recorded provision in Article ${articleLabel(articleFilter)}.`,
+      );
     if (articleFilter && interpretingRulings) {
       notices.push(
         interpretedByArticleNotice(articleLabel(articleFilter), unannotatedRulings, narrowsCites),
@@ -1022,6 +1109,9 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
         const unmatchedByArticle: ArticleNarrowedType[] = article
           ? [
               ...(narrowsRulings && !interpretingRulings ? (['interpreted_by'] as const) : []),
+              ...(narrowsNotices && emptyRelationTypes.includes('lodged_case')
+                ? (['lodged_case'] as const)
+                : []),
               ...(narrowsCites && !citingWorks ? (['cites'] as const) : []),
             ]
           : [];
@@ -1044,9 +1134,8 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
           );
         }
         const unmatchedTypes = relatedSectors
-          ? requestedTypes.filter(
+          ? emptyRelationTypes.filter(
               (type) =>
-                !presentTypes.has(type) &&
                 !(type === 'national_transposition' && transpositionNotice) &&
                 !unmatchedByArticle.some((narrowed) => narrowed === type),
             )
@@ -1058,7 +1147,14 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
         }
         if (filterNotices.length > 0) {
           notices.push(...filterNotices);
-        } else if (workRelations.length === 0 && !copyCheckFailed && !partialMetadata) {
+        } else if (
+          workRelations.length === 0 &&
+          !copyCheckFailed &&
+          !partialMetadata &&
+          !identityNotice &&
+          !graphNotices.length &&
+          !unreadTypes.length
+        ) {
           // A treaty source names the versions its incoming edges were read against (#199).
           const read = versions
             ? `; its incoming edges were read against ${celexList(versions.map((v) => v.celex))}`
@@ -1086,6 +1182,8 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
           'include_citation_paragraphs adds citations to cites rows, which relation_types does not include.',
         );
       }
+    } else if (workRelations.length === 0) {
+      notices.push(emptyOffsetNotice(input.offset));
     }
     // A direction that filled what CELLAR's sort window allows may continue past row
     // 10,000, where no offset reaches (#154); this tool has no date filter, so the
@@ -1126,15 +1224,7 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
     }
 
     const relations = workRelations.map((r) => ({
-      relation_type: r.relationType,
-      direction: r.direction,
-      related_work_uri: r.relatedWorkUri,
-      ...(r.relatedCelexNumber ? { related_celex_number: r.relatedCelexNumber } : {}),
-      ...(r.relatedMemberState ? { related_member_state: r.relatedMemberState } : {}),
-      ...(r.relatedDate ? { related_date: r.relatedDate } : {}),
-      ...(r.publicationDate ? { publication_date: r.publicationDate } : {}),
-      ...(r.notificationDate ? { notification_date: r.notificationDate } : {}),
-      ...(r.relatedTitle ? { related_title: r.relatedTitle } : {}),
+      ...relationFields(r),
       ...(r.countries ? { countries: r.countries } : {}),
       ...(r.procedureTypes ? { procedure_types: r.procedureTypes } : {}),
       ...(r.referringCourt ? { referring_court: r.referringCourt } : {}),
@@ -1148,7 +1238,6 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
             })),
           }
         : {}),
-      ...(r.recordedAgainst ? { recorded_against: r.recordedAgainst } : {}),
     }));
 
     const nextOffset = input.offset + perDirectionLimit;
@@ -1166,13 +1255,6 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
       ctx.enrich({ notice: notices.join(' ') });
     }
 
-    // #47: make requested-but-empty types explicit. A requested type with zero
-    // edges is silently absent from the flat relations[] array, so a caller can't
-    // tell "no such edges" from "dropped/paged out". Echo the full requested list
-    // and the subset that returned nothing in this page (computed from the
-    // post-filter relations — no extra queries).
-    const emptyRelationTypes = requestedTypes.filter((t) => !presentTypes.has(t));
-
     // Bare work URIs echo a unique CELEX only for incoming traversals (#73).
     // An alias or a URI below a work also echoes it on outgoing pages (#233).
     const resolvedCelexNumber = celexNumber ?? sourceCelexNumber;
@@ -1185,6 +1267,8 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
       offset: input.offset,
       has_more: hasMore,
       ...(hasMore ? { next_offset: nextOffset } : {}),
+      // #47: a type with no edges is silently absent from the flat relations[] array, so
+      // the full requested list and the subset that returned nothing are both echoed.
       requested_relation_types: [...requestedTypes],
       ...(memberStates ? { member_states: memberStates } : {}),
       ...(article ? { article: articleLabel(article) } : {}),
@@ -1310,6 +1394,17 @@ function formatRelationsPage(result: RelationsPage): { type: 'text'; text: strin
       if (item.referring_court) lines.push(`  - referring court: ${md(item.referring_court)}`);
       if (item.case_reference) lines.push(`  - case reference: ${md(item.case_reference)}`);
       if (item.provisions) lines.push(`  - provisions: ${item.provisions.map(md).join(', ')}`);
+      if (item.case_actions)
+        lines.push(`  - case actions: ${item.case_actions.map(md).join(', ')}`);
+      if (item.rulings) lines.push(`  - rulings: ${item.rulings.map(md).join(', ')}`);
+      if (item.adopted_by) lines.push(`  - adopted by: ${item.adopted_by.map(md).join(', ')}`);
+      if (item.procedures)
+        lines.push(
+          `  - procedures: ${item.procedures.map((p) => (p.status ? `${md(p.reference)} (${md(p.status)})` : md(p.reference))).join(', ')}`,
+        );
+      if (item.resource_type) lines.push(`  - resource type: ${md(item.resource_type)}`);
+      if (item.procedure_references)
+        lines.push(`  - procedure references: ${item.procedure_references.map(md).join(', ')}`);
       if (item.citations) {
         const places = item.citations.map(({ cited, citing_paragraphs: citing }) =>
           [...(cited ? [md(cited)] : []), ...(citing ? [`cited at ${md(citing)}`] : [])].join(' '),

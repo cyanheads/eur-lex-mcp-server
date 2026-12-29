@@ -233,6 +233,38 @@ const RESOURCE_TYPE_LABEL_ENTRIES: Record<string, string> = {
   'http://publications.europa.eu/resource/authority/resource-type/THIRDPARTY_PROCEED':
     'Third-Party Proceedings',
   'http://publications.europa.eu/resource/authority/resource-type/DATPRO': 'Provisional Data',
+  // The types a procedure's documents carry on works without a CELEX (#312): Council
+  // notes, agendas, and Parliament's committee and plenary papers (2026-12-29).
+  'http://publications.europa.eu/resource/authority/resource-type/ACT_LEGIS': 'Legislative Acts',
+  'http://publications.europa.eu/resource/authority/resource-type/ADOPT_TEXT': 'Texts Adopted',
+  'http://publications.europa.eu/resource/authority/resource-type/AGENDA_DRAFT_CONSIL':
+    'Provisional Agenda',
+  'http://publications.europa.eu/resource/authority/resource-type/AGREE_PROV':
+    'Provisional Agreement',
+  'http://publications.europa.eu/resource/authority/resource-type/AMEND_LIST_EP':
+    'EP List of Amendments',
+  'http://publications.europa.eu/resource/authority/resource-type/ITEM_A_NOTE': '‘A’ Item Note',
+  'http://publications.europa.eu/resource/authority/resource-type/ITEM_I_NOTE': '‘I’ Item Note',
+  'http://publications.europa.eu/resource/authority/resource-type/ITEM_IA_NOTE': '‘I/A’ Item Note',
+  'http://publications.europa.eu/resource/authority/resource-type/MINUTES_DRAFT': 'Draft Minutes',
+  'http://publications.europa.eu/resource/authority/resource-type/NOTE_INFO': 'Information Note',
+  'http://publications.europa.eu/resource/authority/resource-type/OPIN_EP_CMT':
+    'Parliamentary Committee Opinion',
+  'http://publications.europa.eu/resource/authority/resource-type/OPIN_LETTER_EP_CMT':
+    'Parliamentary Committee Opinion in the Form of a Letter',
+  'http://publications.europa.eu/resource/authority/resource-type/OPIN_REAS_NP':
+    'National Parliament’s Reasoned Opinion',
+  'http://publications.europa.eu/resource/authority/resource-type/PLENARY_AGENDA_EP':
+    'EP Plenary Sitting Agenda',
+  'http://publications.europa.eu/resource/authority/resource-type/PLENARY_MINUTES_EP':
+    'EP Plenary Sitting Minutes',
+  'http://publications.europa.eu/resource/authority/resource-type/REPORT_DRAFT_EP_CMT':
+    'Parliamentary Committee Draft Report',
+  'http://publications.europa.eu/resource/authority/resource-type/REPORT_EP':
+    'Report Tabled for EP Plenary',
+  'http://publications.europa.eu/resource/authority/resource-type/STAT_REASON_DRAFT':
+    'Draft Statement of Reasons',
+  'http://publications.europa.eu/resource/authority/resource-type/VOTING_RES': 'Voting Result',
   // Every other type a work with a CELEX carries (#192): preparatory, Commission,
   // Council, and Parliament documents, budgets, notices, and questions. The Commission
   // document lookup lands on these (COMMUNIC, IMPACT_ASSESS, JOINT_COMMUNIC), and

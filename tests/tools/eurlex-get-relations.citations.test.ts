@@ -418,7 +418,7 @@ describe('eurlex_get_relations article on cites (#257)', () => {
     expect(text).toContain(`> ${NARROWED}`);
   });
 
-  it('walks the narrowed rows page by page without a skip or repeat, silent past the end', async () => {
+  it('walks the narrowed rows without a skip or repeat and discloses an empty offset (#315)', async () => {
     cellar(GDPR);
     const seen: (string | undefined)[] = [];
     const offsets: (number | undefined)[] = [];
@@ -433,7 +433,9 @@ describe('eurlex_get_relations article on cites (#257)', () => {
     expect(offsets).toEqual([2, 4, undefined]);
     const { page: past } = await call({ ...narrowed, limit: 2, offset: 6 });
     expect(past).toMatchObject({ relations: [], has_more: false });
-    expect(past.notice).toBeUndefined();
+    expect(past.notice).toBe(
+      'No rows at offset 6. The results may end before this page or nothing may match. Retry with offset 0.',
+    );
   });
 
   it('names the article when no citing work matches, for each type it narrows, though outgoing rows remain', async () => {

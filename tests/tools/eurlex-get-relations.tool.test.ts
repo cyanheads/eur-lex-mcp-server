@@ -18,11 +18,8 @@ import {
   articleLocationPattern,
   parseArticle,
 } from '@/services/cellar-sparql/article-designator.js';
-import {
-  BEST_EFFORT_READ_TIMEOUT_MS,
-  compactProvision,
-  RELATION_TYPES,
-} from '@/services/cellar-sparql/relation-traversal.js';
+import { BEST_EFFORT_READ_TIMEOUT_MS } from '@/services/cellar-sparql/cellar-read.js';
+import { compactProvision, RELATION_TYPES } from '@/services/cellar-sparql/relation-traversal.js';
 import {
   CELLAR,
   canonicalWork,
@@ -481,7 +478,10 @@ describe('eurlex_get_relations', () => {
       has_more: false,
       empty_relation_types: ['cites', 'amends'],
     });
-    expect(exhausted.structuredContent).not.toHaveProperty('notice');
+    expect(exhausted.structuredContent).toHaveProperty(
+      'notice',
+      'No rows at offset 60. The results may end before this page or nothing may match. Retry with offset 0.',
+    );
   });
 
   it('returns a single row of any size whole, with no notice (#183)', async () => {
@@ -2463,7 +2463,7 @@ describe('eurlex_get_relations', () => {
     expect(text).toContain('**Has more:** false');
   });
 
-  it('carries no notice on either surface for a page past the end (#112)', async () => {
+  it('distinguishes an empty later page from a known miss on both surfaces (#315)', async () => {
     mockQuery.mockImplementation(routeQuery({ resolve: [makeResolveBinding(GDPR_WORK_URI)] }));
 
     const result = await runToolContract(eurlex_get_relations, {
@@ -2483,8 +2483,12 @@ describe('eurlex_get_relations', () => {
       has_more: false,
       requested_relation_types: ['amended_by', 'legal_basis'],
       empty_relation_types: ['amended_by', 'legal_basis'],
+      notice:
+        'No rows at offset 50. The results may end before this page or nothing may match. Retry with offset 0.',
     });
-    expect(contentText(result)).not.toMatch(/^> /m);
+    expect(contentText(result)).toContain(
+      'No rows at offset 50. The results may end before this page or nothing may match. Retry with offset 0.',
+    );
   });
 
   // --- Format ---
@@ -4488,7 +4492,7 @@ describe('eurlex_get_relations', () => {
       },
     );
 
-    it('traverses all twenty-three types, the case-law outcome pairs and then the corrigendum pair last, when relation_types is omitted, the same as listing them', async () => {
+    it('traverses all twenty-seven types when relation_types is omitted, the same as listing them', async () => {
       const ALL = [
         'cites',
         'amends',
@@ -4513,6 +4517,10 @@ describe('eurlex_get_relations', () => {
         'confirmed_by',
         'corrects',
         'corrected_by',
+        'lodged_case',
+        'proposes_to_amend',
+        'amendment_proposed_by',
+        'procedure_documents',
       ];
       const cellar = routeQuery({
         resolve: [makeResolveBinding(GDPR_WORK_URI)],
@@ -4563,7 +4571,7 @@ describe('eurlex_get_relations', () => {
       expect(structured.empty_relation_types).not.toContain('adopts');
 
       // One query per type: the shared predicates each run once in either direction.
-      expect(queries).toHaveLength(23);
+      expect(queries).toHaveLength(27);
       for (const predicate of [
         'cdm:resource_legal_based_on_resource_legal',
         'cdm:case-law_interpretes_resource_legal',
@@ -5157,6 +5165,12 @@ describe('eurlex_get_relations', () => {
         'relation_type',
         'direction',
         'related_work_uri',
+        'case_actions',
+        'rulings',
+        'procedures',
+        'adopted_by',
+        'procedure_references',
+        'resource_type',
         'related_celex_number',
         'related_member_state',
         'related_date',
@@ -5179,7 +5193,7 @@ describe('eurlex_get_relations', () => {
       datedRow({ relatedWork: RULING(celex), direction: 'incoming', relatedCelex: celex }),
     );
 
-    it('pushes article into the interpreted_by subquery alone, before its paging, and echoes it on both surfaces', async () => {
+    it('pushes article into interpreted_by and lodged_case before paging and echoes it on both surfaces', async () => {
       mockQuery.mockImplementation(
         routeQuery({ resolve: [makeResolveBinding(GDPR_WORK_URI)], interpretedBy: RULINGS }),
       );
@@ -5199,14 +5213,18 @@ describe('eurlex_get_relations', () => {
       const others = mockQuery.mock.calls
         .map((c) => c[0] as string)
         .filter((q) => !q.includes('?relatedWork cdm:case-law_interpretes_resource_legal <'));
-      expect(others.some((q) => q.includes('?articleAxiom'))).toBe(false);
+      expect(others.filter((q) => q.includes('?articleAxiom'))).toEqual([
+        expect.stringContaining(
+          'cdm:communication_case_new_submits_preliminary_question_resource_legal',
+        ),
+      ]);
 
       const structured = eurlex_get_relations.output.parse(result.structuredContent);
       expect(structured.article).toBe('17');
       expect(structured.requested_relation_types).toEqual([...RELATION_TYPES]);
       const notice = (result.structuredContent as { notice: string }).notice;
       expect(notice).toBe(
-        'interpreted_by lists only the rulings with a recorded provision in Article 17; rulings CELLAR records no provision for are left out.',
+        'interpreted_by lists only the rulings with a recorded provision in Article 17; rulings CELLAR records no provision for are left out. No lodged_case notices with a recorded provision in Article 17 were found for 32016R0679. Drop article to include notices without provisions.',
       );
       const text = contentText(result);
       expect(text).toContain('**Article:** 17');
@@ -5294,7 +5312,7 @@ describe('eurlex_get_relations', () => {
       }
     });
 
-    it('names the article in the notice of a first page with no matching ruling, and stays silent past the end', async () => {
+    it('names the article only on the first page with no matching ruling', async () => {
       mockQuery.mockImplementation(routeQuery({ resolve: [makeResolveBinding(GDPR_WORK_URI)] }));
       const first = await runToolContract(eurlex_get_relations, {
         celex_number: '32016R0679',
@@ -5316,7 +5334,10 @@ describe('eurlex_get_relations', () => {
         article: '170',
         offset: 100,
       });
-      expect(later.structuredContent).not.toHaveProperty('notice');
+      expect(later.structuredContent).toHaveProperty(
+        'notice',
+        'No rows at offset 100. The results may end before this page or nothing may match. Retry with offset 0.',
+      );
     });
 
     it('pages the filtered rulings and carries the filter into a window-end continuation', async () => {
@@ -5539,11 +5560,14 @@ describe('eurlex_get_relations', () => {
       );
       expect(uris).toEqual(NIS2.filter((m) => m.celex.includes('DEU')).map((m) => m.work));
 
-      // Past the end: an empty page with no notice.
+      // A later page cannot establish whether there are any matching measures.
       mockQuery.mockClear();
       const past = await call({ ...NIS2_ONLY, member_states: ['DEU'], limit: 10, offset: 20 });
       expect(past.structured).toMatchObject({ relations: [], has_more: false });
-      expect((past.result.structuredContent as { notice?: string }).notice).toBeUndefined();
+      expect(past.result.structuredContent).toHaveProperty(
+        'notice',
+        'No rows at offset 20. The results may end before this page or nothing may match. Retry with offset 0.',
+      );
     });
 
     it('combines states, de-duplicates, and reads any case and the two-letter codes alike', async () => {
@@ -6679,7 +6703,9 @@ describe('eurlex_get_relations', () => {
       });
       expect(past.structured).toMatchObject({ relations: [], total: 0, has_more: false });
       expect(past.structured).not.toHaveProperty('next_offset');
-      expect(noticeOf(past.result)).toBeUndefined();
+      expect(noticeOf(past.result)).toBe(
+        'No rows at offset 12. The results may end before this page or nothing may match. Retry with offset 0.',
+      );
     });
 
     it('leaves out related works with no CELEX, which the unfiltered page lists', async () => {
@@ -6825,13 +6851,15 @@ describe('eurlex_get_relations', () => {
       expect(noticeOf(first.result)).toBe(notice);
       expect(contentText(first.result)).toContain(`> ${notice}`);
 
-      // A later page stays silent.
+      // A later page cannot say that no works matched the sector.
       const later = await call({
         relation_types: ['cites', 'basis_for'],
         related_sectors: ['9'],
         offset: 10,
       });
-      expect(noticeOf(later.result)).toBeUndefined();
+      expect(noticeOf(later.result)).toBe(
+        'No rows at offset 10. The results may end before this page or nothing may match. Retry with offset 0.',
+      );
     });
 
     it('names only the empty types another filter’s notice does not already explain', async () => {
@@ -8664,7 +8692,10 @@ describe('eurlex_get_relations consolidated base-act notice (#277)', () => {
       offset: 10,
     });
     expect(mockQuery.mock.calls.filter((c) => isConsolidatedBaseQuery(c[0] as string))).toEqual([]);
-    expect(later.structuredContent).not.toHaveProperty('notice');
+    expect(later.structuredContent).toHaveProperty(
+      'notice',
+      'No rows at offset 10. The results may end before this page or nothing may match. Retry with offset 0.',
+    );
 
     // Hypothetical non-empty consolidated first page
     mockQuery.mockReset();

@@ -3383,7 +3383,7 @@ describe('eurlex_lookup_celex', () => {
       [
         'a procedure CELLAR holds no dossier for',
         '2021/2040(INI)',
-        'procedure "2021/2040(INI)": CELLAR holds no such procedure',
+        'procedure "2021/2040(INI)": this CELLAR response contains no matching dossier. Procedure metadata may be incomplete, so retry later',
       ],
       [
         'a procedure with no initiating act',

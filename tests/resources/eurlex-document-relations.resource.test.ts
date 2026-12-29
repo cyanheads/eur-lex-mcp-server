@@ -12,8 +12,8 @@ import {
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { eurlex_document_relations_resource } from '@/mcp-server/resources/definitions/eurlex-document-relations.resource.js';
+import { BEST_EFFORT_READ_TIMEOUT_MS } from '@/services/cellar-sparql/cellar-read.js';
 import { escapeSparqlLiteral } from '@/services/cellar-sparql/eli-resolution.js';
-import { BEST_EFFORT_READ_TIMEOUT_MS } from '@/services/cellar-sparql/relation-traversal.js';
 import {
   CELLAR,
   canonicalWork,
@@ -639,7 +639,7 @@ describe('eurlex_document_relations_resource', () => {
 
   // --- #167: the proposal an act adopts ---
 
-  it('summarizes adopts and adopted_by beside the other twenty-one types (#167)', async () => {
+  it('summarizes adopts and adopted_by beside the other twenty-five types (#167)', async () => {
     const ctx = createMockContext({
       tenantId: 'test-tenant',
       errors: eurlex_document_relations_resource.errors,
@@ -676,7 +676,7 @@ describe('eurlex_document_relations_resource', () => {
       .map((c) => c[0] as string)
       .filter((q) => q.includes('?relatedWork'));
     // Twenty-three relation queries, the adopts predicate once in each direction.
-    expect(queries).toHaveLength(23);
+    expect(queries).toHaveLength(27);
     for (const edge of [
       `<${GDPR_WORK_URI}> cdm:resource_legal_adopts_resource_legal ?relatedWork`,
       `?relatedWork cdm:resource_legal_adopts_resource_legal <${GDPR_WORK_URI}>`,
@@ -774,7 +774,7 @@ describe('eurlex_document_relations_resource', () => {
     const calls = mockQuery.mock.calls.map((c) => c[0] as string);
     expect(calls.some((q) => q.includes('reference_to_modified_location'))).toBe(false);
     // The resolution query plus one query per relation type.
-    expect(calls).toHaveLength(24);
+    expect(calls).toHaveLength(28);
   });
 
   // --- #242: the corrigenda correcting an act ---
@@ -1495,7 +1495,7 @@ describe('eurlex_document_relations_resource', () => {
   describe('notification_date on national_transposition rows (#221)', () => {
     const NOTIF_PREDICATE = 'cdm:measure_national_implementing_date_notification';
 
-    it('characterizes the query count: 1 resolve + 23 relation-type queries', async () => {
+    it('characterizes the query count: 1 resolve + 27 relation-type queries', async () => {
       mockQuery.mockImplementation(
         routeQuery({ resolve: [makeResolveBinding(DIRECTIVE_680_WORK_URI)] }),
       );
@@ -1511,8 +1511,8 @@ describe('eurlex_document_relations_resource', () => {
         }),
       );
 
-      // 1 CELEX resolution + 23 relation types = 24 queries total.
-      expect(mockQuery).toHaveBeenCalledTimes(24);
+      // 1 CELEX resolution + 27 relation types = 28 queries total.
+      expect(mockQuery).toHaveBeenCalledTimes(28);
     });
 
     it('returns notification_date on national_transposition rows (omitting placeholders), keeps zero extra queries, and omits it on other types', async () => {
@@ -1577,8 +1577,8 @@ describe('eurlex_document_relations_resource', () => {
         }),
       )) as { relations: Array<Record<string, unknown>> };
 
-      // Exact same query count (1 resolve + 23 relation types = 24); zero added queries.
-      expect(mockQuery).toHaveBeenCalledTimes(24);
+      // Exact same query count (1 resolve + 27 relation types = 28); zero added queries.
+      expect(mockQuery).toHaveBeenCalledTimes(28);
       const sent = mockQuery.mock.calls.map((c) => c[0] as string);
       const ntQuery = sent.find((q) =>
         q.includes('cdm:measure_national_implementing_implements_resource_legal'),
@@ -1593,7 +1593,7 @@ describe('eurlex_document_relations_resource', () => {
           q.includes('?relatedWork') &&
           !q.includes('cdm:measure_national_implementing_implements_resource_legal'),
       );
-      expect(otherQueries).toHaveLength(22);
+      expect(otherQueries).toHaveLength(26);
       for (const q of otherQueries) {
         expect(q).not.toContain(NOTIF_PREDICATE);
       }
@@ -1704,8 +1704,8 @@ describe('eurlex_document_relations_resource', () => {
 
         expect(result.base_act_celex).toBe(baseAct);
         expect(result.relations).toEqual([]);
-        // 1 resolve + 23 relation types + 1 base-act lookup = 25
-        expect(mockQuery).toHaveBeenCalledTimes(25);
+        // 1 resolve + 27 relation types + 1 base-act lookup = 29
+        expect(mockQuery).toHaveBeenCalledTimes(29);
         const baseCall = mockQuery.mock.calls.find((c) => isBaseQuery(c[0] as string));
         expect(baseCall?.[0]).toContain(
           `<${workUri}> cdm:act_consolidated_based_on_resource_legal ?baseWork .`,
@@ -1737,7 +1737,7 @@ describe('eurlex_document_relations_resource', () => {
       )) as Record<string, unknown>;
 
       expect(result).not.toHaveProperty('base_act_celex');
-      expect(mockQuery).toHaveBeenCalledTimes(24);
+      expect(mockQuery).toHaveBeenCalledTimes(28);
       expect(mockQuery.mock.calls.filter((c) => isBaseQuery(c[0] as string))).toEqual([]);
     });
 
