@@ -24,6 +24,9 @@ import {
   AG_OPINION_LEGACY,
   GC_JUDGMENT_COJ_62017TJ0612,
   GC_JUDGMENT_COJ_62018TJ0604,
+  GC_JUDGMENT_COJ_EXTRACTS_62019TJ0355_EN,
+  GC_JUDGMENT_COJ_EXTRACTS_62021TJ0079_EN,
+  GC_JUDGMENT_COJ_EXTRACTS_62021TJ0079_FR,
   GC_JUDGMENT_CONVEX,
   GC_JUDGMENT_WORD,
   GC_JUDGMENT_WORD_NUMBERED,
@@ -1515,6 +1518,276 @@ describe('Formex case-law nesting and jurisdiction guards (#294)', () => {
         (n) => {
           const xml = `<JUDGMENT><QUOT.S LEVEL="1">${fill('  \r\n', n)}</QUOT.S><ANNEX><GR.SEQ LEVEL="1"><TITLE><TI><P>A</P></TI></TITLE></GR.SEQ></ANNEX></JUDGMENT>`;
           return () => readDocumentStructure('62014CJ0362', xml, 'xml', 'EN');
+        },
+      ],
+    ];
+    for (const [label, runFor] of cases) {
+      let bestRatio = Number.POSITIVE_INFINITY;
+      let worstLargeMs = 0;
+      const baseRun = runFor(5_000);
+      const largeRun = runFor(320_000);
+      for (let pair = 0; pair < 3; pair++) {
+        const base = Math.max(0.01, await bestCpuMs(baseRun, 3));
+        const large = await bestCpuMs(largeRun, 3);
+        bestRatio = Math.min(bestRatio, large / base);
+        worstLargeMs = Math.max(worstLargeMs, large);
+      }
+      const info = `${label}: ratio=${bestRatio.toFixed(1)}x, max320k=${worstLargeMs.toFixed(2)}ms`;
+      expect(bestRatio, info).toBeLessThan(256);
+      expect(worstLargeMs, info).toBeLessThan(1_000);
+    }
+  });
+});
+
+describe('General Court (Extracts) judgments omitting paragraph 1 (#298)', () => {
+  it('characterization: drops leading Judgment before point1 and keeps coj-sum-title-1 sections on unanchored bodies', () => {
+    const withPoint1 = `<html><body>
+      <p class="coj-sum-title-1"><span class="coj-bold">Judgment\u00a0(<span class="coj-note"><a id="c1" href="#t1">1</a></span>)</span></p>
+      <p class="coj-normal"><span class="coj-bold">I.</span>\u00a0<span class="coj-bold">Background</span></p>
+      <table><tr><td><p class="coj-count" id="point1">1</p></td><td><p class="coj-normal">First paragraph.</p></td></tr></table>
+      <p class="coj-normal"><span class="coj-bold">II.</span>\u00a0<span class="coj-bold">Law</span></p>
+      <table><tr><td>&#160;</td><td><p class="coj-normal">On those grounds,</p></td></tr></table>
+    </body></html>`;
+    expect(entries(parseDocumentStructure('62021TJ0079', withPoint1, 'html', 'EN'))).toEqual(
+      outline(['I. Background', 'II. Law'], true),
+    );
+
+    const unanchored = `<html><body>
+      <p class="coj-sum-title-1"><span class="coj-bold">Legal context</span></p>
+      <p class="coj-normal">Unanchored paragraph text.</p>
+      <p class="coj-sum-title-1"><span class="coj-bold">Costs</span></p>
+      <p class="coj-normal">On those grounds, the Court hereby rules:</p>
+    </body></html>`;
+    expect(entries(parseDocumentStructure('62021TJ0079', unanchored, 'html', 'EN'))).toEqual(
+      outline(['Legal context', 'Costs'], true),
+    );
+  });
+
+  it('drops Judgment ( 1 ) and outlines Roman sections I.–IV. on 62021TJ0079 EN starting at point2 in HTML and Markdown', () => {
+    const expected = [
+      'I. Background to the dispute',
+      'II. Forms of order sought',
+      'III. Law',
+      'IV. Costs',
+    ];
+    const md = htmlToMarkdown(GC_JUDGMENT_COJ_EXTRACTS_62021TJ0079_EN);
+    for (const [format, body, src] of [
+      ['html', GC_JUDGMENT_COJ_EXTRACTS_62021TJ0079_EN, undefined],
+      ['markdown', md, GC_JUDGMENT_COJ_EXTRACTS_62021TJ0079_EN],
+    ] as const) {
+      const s = readDocumentStructure('62021TJ0079', body, format, 'EN', src);
+      expect(entries(s.headings)).toEqual(outline(expected, true));
+      expect(s.paragraphs?.map((p) => p.number)).toEqual(['2', '24', '28', '136', '352']);
+
+      const h1 = extractSections(body, s.headings, { headings: '1' }, 'EN', s.boundaries);
+      expect(h1.matched).toEqual(['I. Background to the dispute']);
+      expect(h1.text).toContain('Ryanair DAC');
+      expect(h1.text).toMatch(/Article[\s\u00a0]107\(1\) TFEU/);
+      expect(h1.text).not.toContain('Judgment');
+      expect(h1.text).not.toContain('Forms of order sought');
+
+      const p24 = extractSections(
+        body,
+        s.headings,
+        { paragraphs: '24' },
+        'EN',
+        s.boundaries,
+        s.rankedBoundaries,
+        s.paragraphs,
+      );
+      expect(p24.matched).toEqual(['Paragraph 24']);
+      expect(p24.text).toMatch(/Article[\s\u00a0]107\(1\) TFEU/);
+      expect(p24.text).not.toContain('Forms of order sought');
+
+      const miss = extractSections(body, s.headings, { headings: '5' }, 'EN', s.boundaries);
+      expect(miss).toMatchObject({ matched: [], missed: ['Heading 5'], text: '' });
+    }
+  });
+
+  it('drops Arrêt ( 1 ) and outlines Roman sections I.–IV. on 62021TJ0079 FR starting at point2 in HTML and Markdown', () => {
+    const expected = [
+      'I. Antécédents du litige',
+      'II. Conclusions des parties',
+      'III. En droit',
+      'IV. Sur les dépens',
+    ];
+    const md = htmlToMarkdown(GC_JUDGMENT_COJ_EXTRACTS_62021TJ0079_FR);
+    for (const [format, body, src] of [
+      ['html', GC_JUDGMENT_COJ_EXTRACTS_62021TJ0079_FR, undefined],
+      ['markdown', md, GC_JUDGMENT_COJ_EXTRACTS_62021TJ0079_FR],
+    ] as const) {
+      const s = readDocumentStructure('62021TJ0079', body, format, 'FR', src);
+      expect(entries(s.headings)).toEqual(outline(expected, true));
+
+      const h1 = extractSections(body, s.headings, { headings: '1' }, 'FR', s.boundaries);
+      expect(h1.matched).toEqual(['I. Antécédents du litige']);
+      expect(h1.text).toContain('compagnie aérienne établie en Irlande');
+      expect(h1.text).not.toContain('Conclusions des parties');
+    }
+  });
+
+  it('drops Judgment ( 1 ) and outlines II.–IV. on 62019TJ0355 EN starting at point38 in HTML and Markdown', () => {
+    const expected = ['II. Procedure and forms of order sought', 'III. Law', 'IV. Costs'];
+    const md = htmlToMarkdown(GC_JUDGMENT_COJ_EXTRACTS_62019TJ0355_EN);
+    for (const [format, body, src] of [
+      ['html', GC_JUDGMENT_COJ_EXTRACTS_62019TJ0355_EN, undefined],
+      ['markdown', md, GC_JUDGMENT_COJ_EXTRACTS_62019TJ0355_EN],
+    ] as const) {
+      const s = readDocumentStructure('62019TJ0355', body, format, 'EN', src);
+      expect(entries(s.headings)).toEqual(outline(expected, true));
+      expect(s.paragraphs?.map((p) => p.number)).toEqual(['38', '55', '151']);
+
+      const h1 = extractSections(body, s.headings, { headings: '1' }, 'EN', s.boundaries);
+      expect(h1.matched).toEqual(['II. Procedure and forms of order sought']);
+      expect(h1.text).toMatch(/13[\s\u00a0]June 2019/);
+      expect(h1.text).not.toContain('III.');
+    }
+  });
+
+  it('handles multi-digit start (point274), single-quoted/NAME/case anchor variants, and orders omitting point1', () => {
+    const makeExtract = (anchorHtml: string, titleText = 'Judgment (1)') => `<html><body>
+      <p class="coj-sum-title-1"><span class="coj-bold">${titleText}</span></p>
+      <p class="coj-normal"><span class="coj-bold">III.</span>\u00a0<span class="coj-bold">Law</span></p>
+      <p class="coj-normal"><span class="coj-bold">B.</span>\u00a0<span class="coj-bold">Sub B</span></p>
+      <p class="coj-normal"><span class="coj-bold">C.</span>\u00a0<span class="coj-bold">Sub C</span></p>
+      <p class="coj-normal"><span class="coj-bold">I.</span>\u00a0<span class="coj-bold">Ninth subheading I</span></p>
+      <table><tr><td>${anchorHtml}</td><td><p class="coj-normal">Body paragraph.</p></td></tr></table>
+      <table><tr><td>&#160;</td><td><p class="coj-normal">On those grounds,</p></td></tr></table>
+    </body></html>`;
+
+    for (const [celex, anchor, title] of [
+      ['62017TJ0106', '<p class="coj-count" id="point274">274</p>', 'Judgment (1)'],
+      ['62019TJ0136', "<p class='coj-count' id='point2'>2</p>", 'Judgment (1)'],
+      ['62019TJ0355', "<a name='point38'>38</a>", 'Judgment (1)'],
+      ['62017TJ0106', '<A NAME="point274">274</A>', 'Judgment (1)'],
+      ['62021TJ0079', '<p class="coj-count" ID = "POINT10">10</p>', 'Judgment (1)'],
+      ['62021TO0001', '<p class="coj-count" id="point5">5</p>', 'Order (1)'],
+    ] as const) {
+      const html = makeExtract(anchor, title);
+      const md = htmlToMarkdown(html);
+      for (const [format, body, src] of [
+        ['html', html, undefined],
+        ['markdown', md, html],
+      ] as const) {
+        expect(
+          entries(parseDocumentStructure(celex, body, format, 'EN', src)),
+          `${celex} ${anchor} (${format})`,
+        ).toEqual(outline(['III. Law'], true));
+      }
+    }
+  });
+
+  it('drops leading title on coj-sum-title-1-sectioned extracts omitting point1 while keeping sections and suppressing 9th subheading I.', () => {
+    const beforePointHtml = `<html><body>
+      <p class="coj-sum-title-1"><span class="coj-bold">Judgment\u00a0(<span class="coj-note"><a id="c1" href="#t1">1</a></span>)</span></p>
+      <p class="coj-sum-title-1"><span class="coj-bold">Background to the dispute</span></p>
+      <table><tr><td><p class="coj-count" id="point2">2</p></td><td><p class="coj-normal">Para 2.</p></td></tr></table>
+      <p class="coj-sum-title-1"><span class="coj-bold">Law</span></p>
+      <p class="coj-normal"><span class="coj-bold">I.</span>\u00a0<span class="coj-bold">Ninth lettered subheading</span></p>
+      <p class="coj-sum-title-1"><span class="coj-bold">Costs</span></p>
+      <table><tr><td>&#160;</td><td><p class="coj-normal">On those grounds,</p></td></tr></table>
+    </body></html>`;
+    const beforePointMd = htmlToMarkdown(beforePointHtml);
+    for (const [format, body, src] of [
+      ['html', beforePointHtml, undefined],
+      ['markdown', beforePointMd, beforePointHtml],
+    ] as const) {
+      expect(entries(parseDocumentStructure('62024TJ0455_EXT', body, format, 'EN', src))).toEqual(
+        outline(['Background to the dispute', 'Law', 'Costs'], true),
+      );
+    }
+
+    const afterPointHtml = `<html><body>
+      <p class="coj-sum-title-1"><span class="coj-bold">Judgment (1)</span></p>
+      <table><tr><td><p class="coj-count" id="point38">38</p></td><td><p class="coj-normal">Intro para 38.</p></td></tr></table>
+      <p class="coj-sum-title-1"><span class="coj-bold">Legal framework</span></p>
+      <p class="coj-normal"><span class="coj-bold">I.</span>\u00a0<span class="coj-bold">Ninth lettered subheading</span></p>
+      <p class="coj-sum-title-1"><span class="coj-bold">Law</span></p>
+      <table><tr><td>&#160;</td><td><p class="coj-normal">On those grounds,</p></td></tr></table>
+    </body></html>`;
+    const afterPointMd = htmlToMarkdown(afterPointHtml);
+    for (const [format, body, src] of [
+      ['html', afterPointHtml, undefined],
+      ['markdown', afterPointMd, afterPointHtml],
+    ] as const) {
+      expect(entries(parseDocumentStructure('62024TJ0455_EXT', body, format, 'EN', src))).toEqual(
+        outline(['Legal framework', 'Law'], true),
+      );
+    }
+  });
+
+  it('preserves AG opinions omitting point1, post-point coj-sum-title-1 headings, and ignores invalid or non-tag point strings', () => {
+    // AG opinion (ruling === false) omitting point1 must keep its first bold coj-sum-title-1 before point2.
+    const agOpinionExtract = `<html><body>
+      <p class="coj-sum-title-1"><span class="coj-bold">Introduction</span></p>
+      <table><tr><td><p class="coj-count" id="point2">2.</p></td><td><p class="coj-normal">Opinion para 2.</p></td></tr></table>
+      <p class="coj-sum-title-1"><span class="coj-bold">Conclusion</span></p>
+    </body></html>`;
+    expect(entries(parseDocumentStructure('62023CC0135', agOpinionExtract, 'html', 'EN'))).toEqual(
+      outline(['Introduction', 'Conclusion'], false),
+    );
+
+    // Ruling without a leading Judgment title whose first coj-sum-title-1 follows point2 keeps that section and suppresses 9th I.
+    const postPointOnly = `<html><body>
+      <table><tr><td><p class="coj-count" id="point2">2</p></td><td><p class="coj-normal">Para 2.</p></td></tr></table>
+      <p class="coj-sum-title-1"><span class="coj-bold">Law</span></p>
+      <p class="coj-normal"><span class="coj-bold">I.</span>\u00a0<span class="coj-bold">Ninth lettered subheading</span></p>
+      <p class="coj-sum-title-1"><span class="coj-bold">Costs</span></p>
+    </body></html>`;
+    expect(entries(parseDocumentStructure('62021TJ0079', postPointOnly, 'html', 'EN'))).toEqual(
+      outline(['Law', 'Costs'], false),
+    );
+
+    // Invalid anchor tokens (point0, zero-padded point01, suffix point2a, data-id, or prose text outside tags) are ignored.
+    for (const nonAnchor of [
+      '<p class="coj-count" id="point0">0</p>',
+      '<p class="coj-count" id="point01">1</p>',
+      '<p class="coj-count" id="point2a">2a</p>',
+      '<p class="coj-count" data-id="point2">2</p>',
+      '<p class="coj-normal">Quoted attribute id="point2" in prose.</p>',
+    ]) {
+      const html = `<html><body>
+        <p class="coj-sum-title-1"><span class="coj-bold">Legal context</span></p>
+        ${nonAnchor}
+        <p class="coj-sum-title-1"><span class="coj-bold">Costs</span></p>
+      </body></html>`;
+      const s = readDocumentStructure('62021TJ0079', html, 'html', 'EN');
+      expect(s.paragraphs ?? [], nonAnchor).toEqual([]);
+      expect(entries(s.headings), nonAnchor).toEqual(outline(['Legal context', 'Costs'], false));
+    }
+  });
+
+  it('stays linear on worst-case point-anchor attributes and line endings (#298)', {
+    timeout: 0,
+  }, async () => {
+    const fill = (unit: string, n: number) => unit.repeat(Math.ceil(n / unit.length)).slice(0, n);
+    const cases: [string, (n: number) => () => unknown][] = [
+      [
+        'repeated unclosed id="point prefixes',
+        (n) => {
+          const html = `<p class="coj-sum-title-1"><span class="coj-bold">Judgment</span></p>${fill('<p id="point', n)}`;
+          return () => readDocumentStructure('62021TJ0079', html, 'html', 'EN');
+        },
+      ],
+      [
+        'repeated id="point0" non-positive anchors',
+        (n) => {
+          const html = `<p class="coj-sum-title-1"><span class="coj-bold">Judgment</span></p>${fill('<p id="point0">0</p>', n)}`;
+          return () => readDocumentStructure('62021TJ0079', html, 'html', 'EN');
+        },
+      ],
+      [
+        'unclosed numeric point attribute + long line ending in newline + y',
+        (n) => {
+          const html = `<p class="coj-sum-title-1"><span class="coj-bold">Judgment</span></p><p id="point${'1'.repeat(n / 2)}${'a'.repeat(n / 2)}\ny">1</p>`;
+          return () => readDocumentStructure('62021TJ0079', html, 'html', 'EN');
+        },
+      ],
+      [
+        'repeated CRLF lines before first multi-digit point anchor',
+        (n) => {
+          const html = `<p class="coj-sum-title-1"><span class="coj-bold">Judgment</span></p>${fill('  \r\n', n)}<p id="point274">274</p>`;
+          return () => readDocumentStructure('62017TJ0106', html, 'html', 'EN');
         },
       ],
     ];

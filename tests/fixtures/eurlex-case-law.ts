@@ -1604,3 +1604,384 @@ export const JUDGMENT_FORMEX_QUOTED_L1 = `<?xml version="1.0" encoding="UTF-8"?>
 <GR.SEQ LEVEL="2"><TITLE><TI><P><HT TYPE="BOLD">Consideration of the questions referred</HT></P></TI></TITLE><NP.ECR IDENTIFIER="NP0037"><NO.P>37</NO.P><TXT>By its questions, which it is appropriate to examine together, the referring court asks whether Decision 2000/520 prevents a supervisory authority from examining a claim.</TXT></NP.ECR></GR.SEQ>
 <GR.SEQ LEVEL="2"><TITLE><TI><P><HT TYPE="BOLD">Costs</HT></P></TI></TITLE><NP.ECR IDENTIFIER="NP0107"><NO.P>107</NO.P><TXT>Since these proceedings are, for the parties to the main proceedings, a step in the action pending before the referring court, the decision on costs is a matter for that court.</TXT></NP.ECR></GR.SEQ></GR.SEQ>
 <JURISDICTION><INTRO>On those grounds, the Court (Grand Chamber) hereby rules:</INTRO><LIST TYPE="ARAB"><ITEM><NP><NO.P><HT TYPE="BOLD">1.</HT></NO.P><TXT><HT TYPE="BOLD">Article\u00a025(6) of Directive 95/46/EC must be interpreted as meaning that Decision 2000/520 does not prevent a supervisory authority from examining the claim.</HT></TXT></NP></ITEM><ITEM><NP><NO.P><HT TYPE="BOLD">2.</HT></NO.P><TXT><HT TYPE="BOLD">Decision 2000/520 is invalid.</HT></TXT></NP></ITEM></LIST></JURISDICTION></CONTENTS.JUDGMENT><SIGNATURE.CASE><SIGNATORY><P>[Signatures]</P></SIGNATORY></SIGNATURE.CASE></JUDGMENT>`;
+
+/**
+ * `62021TJ0079` EN (Ryanair and Airport Marketing Services v Commission, Extracts),
+ * trimmed from the live `coj-` General Court judgment (`application/xhtml+xml`):
+ * omits paragraph 1 (starts at `id="point2"`), opens with bold `coj-sum-title-1`
+ * `Judgment ( 1 )`, and uses outside-table `coj-normal` Roman headings `I.`–`IV.` (#298).
+ */
+export const GC_JUDGMENT_COJ_EXTRACTS_62021TJ0079_EN = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "xhtml-strict.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml">
+<!-- fmx2xhtml # converter_version:9.8.0 # generated_on:20230614-1426 -->
+<head>
+   <meta http-equiv="content-type" content="text/html; charset=utf-8"/>
+   <link type="text/css" rel="stylesheet" href="cj-convex.css"/>
+   <title>62021TJ0079</title>
+</head>
+<body>
+   <p class="coj-sum-title-1">
+      <a id="judgment">\u00a0</a>JUDGMENT OF THE GENERAL COURT (Ninth Chamber)</p>
+   <p class="coj-sum-title-1">14\u00a0June 2023\u00a0(<span class="coj-note">
+         <a id="c-ECR_62021TJ0079_EXT_EN_01-E0001"
+            href="#t-ECR_62021TJ0079_EXT_EN_01-E0001">*1</a>
+      </span>)</p>
+   <p class="coj-normal">In Case T\u201179/21,</p>
+   <p class="coj-normal">
+      <span class="coj-bold">Ryanair DAC</span>, established in Swords (Ireland),</p>
+   <p class="coj-normal">
+      <span class="coj-bold">European Commission</span>, represented by L.\u00a0Flynn, J.\u00a0Carpi Badía and\u00a0C.\u00a0Georgieva, acting as Agents,</p>
+   <p class="coj-normal">gives the following</p>
+   <p class="coj-sum-title-1">
+      <span class="coj-bold">Judgment\u00a0(<span class="coj-note">
+            <a id="c-ECR_62021TJ0079_EXT_EN_01-E0002"
+               href="#t-ECR_62021TJ0079_EXT_EN_01-E0002">1</a>
+         </span>)</span>
+   </p>
+   <p class="coj-normal">
+      <span class="coj-italic">…</span>
+   </p>
+   <p class="coj-normal">
+      <span class="coj-bold">I.</span>\u00a0<span class="coj-bold">Background to the dispute</span>
+   </p>
+   <p class="coj-normal">
+      <span class="coj-bold">
+         <span class="coj-italic">A.</span>
+      </span>\u00a0<span class="coj-bold">
+         <span class="coj-italic">The agreements at issue</span>
+      </span>
+   </p>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/>
+      <col width="95%"/>
+      <tr>
+         <td valign="top">
+            <p class="coj-count" id="point2">2</p>
+         </td>
+         <td valign="top">
+            <p class="coj-normal">The first applicant, Ryanair DAC, formerly Ryanair Ltd (‘Ryanair’), is an airline established in Ireland.</p>
+         </td>
+      </tr>
+   </table>
+   <p class="coj-normal">
+      <span class="coj-bold">
+         <span class="coj-italic">C.</span>
+      </span>\u00a0<span class="coj-bold">
+         <span class="coj-italic">The contested decision</span>
+      </span>
+   </p>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/>
+      <col width="95%"/>
+      <tr>
+         <td valign="top">
+            <p class="coj-count" id="point24">24</p>
+         </td>
+         <td valign="top">
+            <p class="coj-normal">The Commission concluded that the agreements at issue constituted State aid within the meaning of Article\u00a0107(1) TFEU.</p>
+            <p class="coj-normal">…</p>
+         </td>
+      </tr>
+   </table>
+   <p class="coj-normal">
+      <span class="coj-bold">II.</span>\u00a0<span class="coj-bold">Forms of order sought</span>
+   </p>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/>
+      <col width="95%"/>
+      <tr>
+         <td valign="top">
+            <p class="coj-count" id="point28">28</p>
+         </td>
+         <td valign="top">
+            <p class="coj-normal">The applicants claim that the Court should annul the contested decision.</p>
+         </td>
+      </tr>
+   </table>
+   <p class="coj-normal">
+      <span class="coj-bold">III.</span>\u00a0<span class="coj-bold">Law</span>
+   </p>
+   <p class="coj-normal">
+      <span class="coj-bold">
+         <span class="coj-italic">A.</span>
+      </span>\u00a0<span class="coj-bold">
+         <span class="coj-italic">Substance</span>
+      </span>
+   </p>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/>
+      <col width="95%"/>
+      <tr>
+         <td valign="top">
+            <p class="coj-count" id="point136">136</p>
+         </td>
+         <td valign="top">
+            <p class="coj-normal">The applicants criticise the Commission for having considered that the ‘MEO’ test was not applicable.</p>
+         </td>
+      </tr>
+   </table>
+   <p class="coj-normal">
+      <span class="coj-bold">IV.</span>\u00a0<span class="coj-bold">Costs</span>
+   </p>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/>
+      <col width="95%"/>
+      <tr>
+         <td valign="top">
+            <p class="coj-count" id="point352">352</p>
+         </td>
+         <td valign="top">
+            <p class="coj-normal">The Council is to bear its own costs, in accordance with Article\u00a0138(1) of the Rules of Procedure.</p>
+         </td>
+      </tr>
+   </table>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/>
+      <col width="95%"/>
+      <tr>
+         <td valign="top">\u00a0</td>
+         <td valign="top">
+            <p class="coj-normal">On those grounds,</p>
+            <p class="coj-normal">THE GENERAL COURT (Ninth Chamber)</p>
+            <p class="coj-normal">hereby:</p>
+         </td>
+      </tr>
+   </table>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/>
+      <col width="95%"/>
+      <tr>
+         <td valign="top">\u00a0</td>
+         <td valign="top">
+            <p class="coj-normal">
+               <span class="coj-bold">Dismisses the action;</span>
+            </p>
+         </td>
+      </tr>
+   </table>
+   <hr class="coj-note"/>
+   <p class="coj-note">(<span class="coj-note">
+         <a id="t-ECR_62021TJ0079_EXT_EN_01-E0001"
+            href="#c-ECR_62021TJ0079_EXT_EN_01-E0001">*1</a>
+      </span>)\tLanguage of the case: English.</p>
+   <p class="coj-note">(<span class="coj-note">
+         <a id="t-ECR_62021TJ0079_EXT_EN_01-E0002"
+            href="#c-ECR_62021TJ0079_EXT_EN_01-E0002">1</a>
+      </span>)\tOnly the paragraphs of the present judgment which the Court considers it appropriate to publish are reproduced here.</p>
+</body>
+</html>`;
+
+/**
+ * `62021TJ0079` FR (Extracts), trimmed from the live `coj-` General Court judgment:
+ * omits paragraph 1 (`id="point2"`), opens with bold `coj-sum-title-1` `Arrêt ( 1 )`,
+ * and uses outside-table `coj-normal` Roman headings `I.`–`IV.` with `Par ces motifs,` (#298).
+ */
+export const GC_JUDGMENT_COJ_EXTRACTS_62021TJ0079_FR = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "xhtml-strict.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml">
+<!-- fmx2xhtml # converter_version:9.8.0 # generated_on:20230614-1241 -->
+<head>
+   <meta http-equiv="content-type" content="text/html; charset=utf-8"/>
+   <link type="text/css" rel="stylesheet" href="cj-convex.css"/>
+   <title>62021TJ0079</title>
+</head>
+<body>
+   <p class="coj-sum-title-1">
+      <a id="judgment">\u00a0</a>ARRÊT DU TRIBUNAL (neuvième chambre)</p>
+   <p class="coj-sum-title-1">14\u00a0juin 2023\u00a0(<span class="coj-note">
+         <a id="c-ECR_62021TJ0079_EXT_FR_01-E0001"
+            href="#t-ECR_62021TJ0079_EXT_FR_01-E0001">*1</a>
+      </span>)</p>
+   <p class="coj-normal">rend le présent</p>
+   <p class="coj-sum-title-1">
+      <span class="coj-bold">Arrêt\u00a0(<span class="coj-note">
+            <a id="c-ECR_62021TJ0079_EXT_FR_01-E0002"
+               href="#t-ECR_62021TJ0079_EXT_FR_01-E0002">1</a>
+         </span>)</span>
+   </p>
+   <p class="coj-normal">[<span class="coj-italic">omissis</span>]</p>
+   <p class="coj-normal">
+      <span class="coj-bold">I.</span>\u00a0<span class="coj-bold">Antécédents du litige</span>
+   </p>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/>
+      <col width="95%"/>
+      <tr>
+         <td valign="top">
+            <p class="coj-count" id="point2">2</p>
+         </td>
+         <td valign="top">
+            <p class="coj-normal">La première requérante, Ryanair DAC, est une compagnie aérienne établie en Irlande.</p>
+         </td>
+      </tr>
+   </table>
+   <p class="coj-normal">
+      <span class="coj-bold">II.</span>\u00a0<span class="coj-bold">Conclusions des parties</span>
+   </p>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/>
+      <col width="95%"/>
+      <tr>
+         <td valign="top">
+            <p class="coj-count" id="point28">28</p>
+         </td>
+         <td valign="top">
+            <p class="coj-normal">Les requérantes concluent à ce qu’il plaise au Tribunal annuler la décision attaquée.</p>
+         </td>
+      </tr>
+   </table>
+   <p class="coj-normal">
+      <span class="coj-bold">III.</span>\u00a0<span class="coj-bold">En droit</span>
+   </p>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/>
+      <col width="95%"/>
+      <tr>
+         <td valign="top">
+            <p class="coj-count" id="point136">136</p>
+         </td>
+         <td valign="top">
+            <p class="coj-normal">Les requérantes reprochent à la Commission d’avoir considéré que le critère n’était pas applicable.</p>
+         </td>
+      </tr>
+   </table>
+   <p class="coj-normal">
+      <span class="coj-bold">IV.</span>\u00a0<span class="coj-bold">Sur les dépens</span>
+   </p>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/>
+      <col width="95%"/>
+      <tr>
+         <td valign="top">
+            <p class="coj-count" id="point352">352</p>
+         </td>
+         <td valign="top">
+            <p class="coj-normal">Le Conseil supportera ses propres dépens, en application de l’article\u00a0138, paragraphe\u00a01, du règlement de procédure.</p>
+         </td>
+      </tr>
+   </table>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/>
+      <col width="95%"/>
+      <tr>
+         <td valign="top">\u00a0</td>
+         <td valign="top">
+            <p class="coj-normal">Par ces motifs,</p>
+            <p class="coj-normal">LE TRIBUNAL (neuvième chambre)</p>
+            <p class="coj-normal">déclare et arrête\u00a0:</p>
+         </td>
+      </tr>
+   </table>
+   <hr class="coj-note"/>
+   <p class="coj-note">(<span class="coj-note">
+         <a id="t-ECR_62021TJ0079_EXT_FR_01-E0002"
+            href="#c-ECR_62021TJ0079_EXT_FR_01-E0002">1</a>
+      </span>)\tNe sont reproduits que les points du présent arrêt dont le Tribunal estime la publication utile.</p>
+</body>
+</html>`;
+
+/**
+ * `62019TJ0355` EN (CE v Committee of the Regions, Extracts), trimmed from the live
+ * `coj-` General Court judgment: omits Section I and paragraphs 1–37 (starts at
+ * `id="point38"` under `II. Procedure and forms of order sought`), with plain bold
+ * lettered subheading `A.` under `III. Law` (#298).
+ */
+export const GC_JUDGMENT_COJ_EXTRACTS_62019TJ0355_EN = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "xhtml-strict.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml">
+<!-- fmx2xhtml # converter_version:9.7.0 # generated_on:20210915-1008 -->
+<head>
+   <meta http-equiv="content-type" content="text/html; charset=utf-8"/>
+   <link type="text/css" rel="stylesheet" href="cj-convex.css"/>
+   <title>62019TJ0355</title>
+</head>
+<body>
+   <p class="coj-sum-title-1">
+      <a id="judgment">\u00a0</a>JUDGMENT OF THE GENERAL COURT (Seventh Chamber)</p>
+   <p class="coj-sum-title-1">16\u00a0June 2021\u00a0(<span class="coj-note">
+         <a id="c-ECR_62019TJ0355_EXT_EN_01-E0001"
+            href="#t-ECR_62019TJ0355_EXT_EN_01-E0001">*1</a>
+      </span>)</p>
+   <p class="coj-normal">gives the following</p>
+   <p class="coj-sum-title-1">
+      <span class="coj-bold">Judgment\u00a0(<span class="coj-note">
+            <a id="c-ECR_62019TJ0355_EXT_EN_01-E0002"
+               href="#t-ECR_62019TJ0355_EXT_EN_01-E0002">1</a>
+         </span>)</span>
+   </p>
+   <p class="coj-normal">…</p>
+   <p class="coj-normal">
+      <span class="coj-bold">II.</span>\u00a0<span class="coj-bold">Procedure and forms of order sought</span>
+   </p>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/>
+      <col width="95%"/>
+      <tr>
+         <td valign="top">
+            <p class="coj-count" id="point38">38</p>
+         </td>
+         <td valign="top">
+            <p class="coj-normal">By application lodged at the Registry of the General Court on 13\u00a0June 2019, the applicant brought the present action.</p>
+         </td>
+      </tr>
+   </table>
+   <p class="coj-normal">
+      <span class="coj-bold">III.</span>\u00a0<span class="coj-bold">Law</span>
+   </p>
+   <p class="coj-normal">
+      <span class="coj-bold">A.</span>\u00a0<span class="coj-bold">The claim for annulment</span>
+   </p>
+   <p class="coj-normal">
+      <span class="coj-bold">
+         <span class="coj-italic">2.</span>
+      </span>\u00a0<span class="coj-bold">
+         <span class="coj-italic">Substance</span>
+      </span>
+   </p>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/>
+      <col width="95%"/>
+      <tr>
+         <td valign="top">
+            <p class="coj-count" id="point55">55</p>
+         </td>
+         <td valign="top">
+            <p class="coj-normal">The applicant submits that the AECE of the Committee of the Regions was not entitled unilaterally to terminate her contract.</p>
+         </td>
+      </tr>
+   </table>
+   <p class="coj-normal">
+      <span class="coj-bold">IV.</span>\u00a0<span class="coj-bold">Costs</span>
+   </p>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/>
+      <col width="95%"/>
+      <tr>
+         <td valign="top">
+            <p class="coj-count" id="point151">151</p>
+         </td>
+         <td valign="top">
+            <p class="coj-normal">Under Article\u00a0134(2) of the Rules of Procedure, each party must bear its own costs.</p>
+         </td>
+      </tr>
+   </table>
+   <table width="100%" border="0" cellspacing="0" cellpadding="0">
+      <col width="5%"/>
+      <col width="95%"/>
+      <tr>
+         <td valign="top">\u00a0</td>
+         <td valign="top">
+            <p class="coj-normal">On those grounds,</p>
+            <p class="coj-normal">THE GENERAL COURT (Seventh Chamber)</p>
+            <p class="coj-normal">hereby:</p>
+         </td>
+      </tr>
+   </table>
+   <hr class="coj-note"/>
+   <p class="coj-note">(<span class="coj-note">
+         <a id="t-ECR_62019TJ0355_EXT_EN_01-E0002"
+            href="#c-ECR_62019TJ0355_EXT_EN_01-E0002">1</a>
+      </span>)\tOnly the paragraphs of the present judgment which the Court considers it appropriate to publish are reproduced here.</p>
+</body>
+</html>`;

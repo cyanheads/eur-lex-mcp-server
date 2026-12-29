@@ -3220,9 +3220,6 @@ function cojRomanHeadingNumber(inner: string): number | null {
   return romanToInt(numeral);
 }
 
-/** The first numbered paragraph: `id="point1"` in CONVEX, `NAME="point1"` in the Word export. */
-const FIRST_POINT_RE = /\b(?:id|name)\s*=\s*"point1"/i;
-
 /** The legacy text/html anchor opening a judgment's operative part, `<a name="DI"/>`. */
 const LEGACY_OPERATIVE_ANCHOR_RE = /<a\s[^<>]*\bname\s*=\s*"DI"[^<>]*>/gi;
 
@@ -3305,7 +3302,8 @@ function sequence<T extends ActHeading>(headings: readonly T[], operative: T | u
  * + bold title span per #285/#293), labeled
  * with its visible text. A `coj-sum-title-1` heading must open with a bold span,
  * which leaves out the document header, and in a judgment or order the first one
- * before paragraph 1 is the document's title ("Judgment", "Arrêt"), not a section.
+ * before the first numbered paragraph (`id="pointN"` / `name="pointN"`, #298) is
+ * the document's title ("Judgment", "Arrêt"), not a section.
  * `<p class="coj-subtitle">` carries case captions and party names and is excluded.
  * In an AG opinion, a first heading that is the `<h2>` directly after the legacy
  * `<a name="OP"/>` anchor is the document's title ("Opinion of the Advocate-General")
@@ -3317,11 +3315,15 @@ function sequence<T extends ActHeading>(headings: readonly T[], operative: T | u
  * operative part's start belongs to it, as the legacy `<h2>` after the anchor does.
  * Every closer is found in one forward pass.
  */
-function htmlLandmarks(content: string, formula: RegExp, ruling: boolean): Landmark[] {
+function htmlLandmarks(
+  content: string,
+  formula: RegExp,
+  ruling: boolean,
+  firstPointOffset: number | undefined,
+): Landmark[] {
   const closerOf = blockCloser(content);
   let tableAt: ((at: number) => number | undefined) | undefined;
-  const headings: (Landmark & { coj: boolean })[] = [];
-  const pointOne = FIRST_POINT_RE.exec(content)?.index;
+  const headings: Landmark[] = [];
   let lastFormula: number | undefined;
   let formulaText = '';
   let seenBoldCoj = false;
@@ -3355,9 +3357,10 @@ function htmlLandmarks(content: string, formula: RegExp, ruling: boolean): Landm
     if (heading && text) {
       if (coj) {
         const isDocTitle =
-          !seenBoldCoj && ruling && pointOne !== undefined && open.index < pointOne;
+          !seenBoldCoj && ruling && firstPointOffset !== undefined && open.index < firstPointOffset;
         seenBoldCoj = true;
-        if (!isDocTitle) hasCojSectionTitle = true;
+        if (isDocTitle) continue;
+        hasCojSectionTitle = true;
       }
       headings.push({
         kind: 'heading',
@@ -3366,7 +3369,6 @@ function htmlLandmarks(content: string, formula: RegExp, ruling: boolean): Landm
         offset: lineAnchored(content, open.index),
         atx: tag === 'h2',
         text: landmarkText(text),
-        coj,
       });
     } else if (!heading && formula.test(text)) {
       lastFormula = open.index;
@@ -3393,22 +3395,15 @@ function htmlLandmarks(content: string, formula: RegExp, ruling: boolean): Landm
     };
   }
 
-  const firstCoj = headings.find((h) => h.coj);
   const [first] = headings;
   const opinionAnchor = ruling ? undefined : LEGACY_OPINION_ANCHOR_RE.exec(content);
   const opinionTextStart = opinionAnchor ? opinionAnchor.index + opinionAnchor[0].length : -1;
-  const documentTitle =
-    ruling && firstCoj && pointOne !== undefined && firstCoj.offset < pointOne
-      ? firstCoj
-      : first?.atx &&
-          opinionTextStart !== -1 &&
-          first.offset >= opinionTextStart &&
-          content.slice(opinionTextStart, first.offset).trim() === ''
-        ? first
-        : undefined;
-  const sections = headings
-    .filter((h) => h !== documentTitle)
-    .map(({ coj: _coj, ...h }): Landmark => h);
+  const dropOpinionTitle =
+    first?.atx &&
+    opinionTextStart !== -1 &&
+    first.offset >= opinionTextStart &&
+    content.slice(opinionTextStart, first.offset).trim() === '';
+  const sections = dropOpinionTitle ? headings.slice(1) : headings;
   return sequence(sections, operative);
 }
 
@@ -3420,8 +3415,8 @@ interface HtmlParagraph extends ActHeading {
 /** An HTML opening tag (name in group 1, attributes in group 2). `[^<>]` stays inside one tag. */
 const HTML_OPEN_TAG_RE = /<([a-z][a-z0-9]*)\b([^<>]*)>/gi;
 
-/** An `id="pointN"` or `name="pointN"` paragraph anchor attribute (#280). */
-const POINT_ATTR_RE = /\b(?:id|name)\s*=\s*(?:"point([1-9]\d*)"|'point([1-9]\d*)')/i;
+/** An `id="pointN"` or `name="pointN"` paragraph anchor attribute (#280, #298). */
+const POINT_ATTR_RE = /(?:^|[\s/"'])(?:id|name)\s*=\s*(?:"point([1-9]\d*)"|'point([1-9]\d*)')/i;
 
 /** An HTML `<p>` or `</p>` tag, closing slash in group 1, case-insensitive (handles Word `<P>`). */
 const CASE_P_TAG_RE = /<(\/?)p(?=[\s/>])[^<>]*>/gi;
@@ -3582,9 +3577,6 @@ function htmlCaseLawStructure(
   landmarks: Landmark[];
   paragraphs: HtmlParagraph[];
 } {
-  const landmarks = htmlLandmarks(content, formula, ruling);
-  const operativeOffset = landmarks.find((h) => h.kind === 'operative_part')?.offset;
-
   const rawAnchors: { afterAnchor: number; index: number; number: string; tag: string }[] = [];
   if (/point[1-9]/i.test(content)) {
     for (const open of content.matchAll(HTML_OPEN_TAG_RE)) {
@@ -3602,6 +3594,9 @@ function htmlCaseLawStructure(
       });
     }
   }
+
+  const landmarks = htmlLandmarks(content, formula, ruling, rawAnchors[0]?.index);
+  const operativeOffset = landmarks.find((h) => h.kind === 'operative_part')?.offset;
 
   const tableAt = rawAnchors.length > 0 ? outermostOpenTableTracker(content) : undefined;
   const enclosingPAt = rawAnchors.length > 0 ? enclosingParagraphTracker(content) : undefined;
