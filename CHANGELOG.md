@@ -4,7 +4,7 @@ All notable changes to this project. Each entry links to its full per-version fi
 
 ## [0.21.9](changelog/0.21.x/0.21.9.md) — 2026-12-28
 
-Restores section outlines on General Court (Extracts) judgments starting past paragraph 1, detects split-brain partial CELLAR replicas across all parallel document metadata queries, and leads eurlex_get_document truncation notices with CELEX-tailored select and outline hints.
+Restores section outlines on General Court (Extracts) judgments starting past paragraph 1, detects split-brain partial CELLAR replicas across parallel document metadata queries, and leads eurlex_get_document truncation notices with CELEX-tailored select and outline hints.
 
 ## [0.21.8](changelog/0.21.x/0.21.8.md) — 2026-12-27
 
