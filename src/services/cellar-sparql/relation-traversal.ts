@@ -548,11 +548,7 @@ function copyExclusion(related: string): string {
   return `FILTER NOT EXISTS { ${related} cdm:resource_legal_id_celex ?ownCelex . ${rival} }`;
 }
 
-/**
- * One direction's graph pattern for a relation predicate, tagged with its direction.
- * With `versions`, the edge reaches any of the version works rather than `workUri`.
- * A related work that is a copy of another's CELEX is left out ({@link copyExclusion}).
- */
+/** The triple from `source` to `target`, or the longer pattern a shared procedure or a case notice needs. */
 function relationEdge(source: string, predicate: string, target: string): string {
   if (predicate === MEMBER_PREDICATE) {
     // Virtuoso miscorrelates EXISTS in this grouped query and admits bare objects.
@@ -564,6 +560,11 @@ function relationEdge(source: string, predicate: string, target: string): string
   return `${source} ${predicate} ${target} .`;
 }
 
+/**
+ * One direction's graph pattern for a relation predicate, tagged with its direction.
+ * With `versions`, the edge reaches any of the version works rather than `workUri`.
+ * A related work that is a copy of another's CELEX is left out ({@link copyExclusion}).
+ */
 function relationArm(
   workUri: string,
   predicate: string,
