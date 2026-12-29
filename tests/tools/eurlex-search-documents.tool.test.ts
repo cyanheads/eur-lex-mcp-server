@@ -691,6 +691,117 @@ describe('eurlex_search_documents', () => {
     expect(text).toContain('**Type:** Implementing Directive');
   });
 
+  describe('Official Journal publication dates (#308)', () => {
+    it('pages by first publication, retaining the separate document date on both surfaces', async () => {
+      mockQuery
+        .mockResolvedValueOnce([
+          {
+            ...makeDocBinding('32016R0679', { date: '2016-04-27' }),
+            publicationDate: { type: 'literal', value: '2016-05-04' },
+          },
+        ])
+        .mockResolvedValue([]);
+      const filters = {
+        published_from: '2016-05-04',
+        published_to: '2016-05-04',
+        date_from: '2016-04-01',
+        date_to: '2016-04-30',
+        document_type: 'REG',
+      };
+      const result = await runToolContract(eurlex_search_documents, filters);
+      expect(result.structuredContent).toMatchObject({
+        query_echo: filters,
+        documents: [
+          { celex_number: '32016R0679', date: '2016-04-27', publication_date: '2016-05-04' },
+        ],
+      });
+      const rendered = readCommonMark(contentText(result));
+      for (const value of [
+        '2016-04-27',
+        '⟨strong⟩Published:⟨/strong⟩ 2016-05-04',
+        'published_from',
+        'published_to',
+      ]) {
+        expect(rendered).toContain(value);
+      }
+      const [query] = searchQueries();
+      expect(query).toContain('cdm:official-journal-act_date_publication');
+      expect(query).toContain('cdm:resource_legal_published_in_official-journal');
+      expect(query).toContain('cdm:publication_general_date_publication');
+      expect(query).toContain('FILTER(?earlier < ?published)');
+      expect(query).toContain('FILTER(?date <= "2016-04-30"^^xsd:date)');
+      expect(query).toContain('FILTER(?published >= "2016-05-04"^^xsd:date)');
+      expect(query).toContain('FILTER(?published <= "2016-05-04"^^xsd:date)');
+      expect(query).toContain('ORDER BY DESC(?pagePublication) ?celexNumber LIMIT 21 OFFSET 0');
+      expect(query).toContain('ORDER BY DESC(?publicationDate) ?celexNumber');
+    });
+
+    it.each([{ published_from: '2024-02-29' }, { published_to: '2024-02-29' }])(
+      'accepts either bound alone %j',
+      async (filters) => {
+        mockQuery.mockResolvedValue([]);
+        const result = await runToolContract(eurlex_search_documents, filters);
+        expect(result.structuredContent).toMatchObject({
+          query_echo: filters,
+          documents: [],
+          notice: expect.stringContaining('expanding the publication date range'),
+        });
+        expect(contentText(result)).toContain('2024-02-29');
+        expect(searchQueries()).toHaveLength(1);
+      },
+    );
+
+    it.each([
+      { published_from: '2025-02-29' },
+      { published_to: '2016-04-31' },
+      { published_from: '2017-01-01', published_to: '2016-12-31' },
+    ])('rejects an invalid range before querying %j', async (filters) => {
+      const ctx = createMockContext({ errors: eurlex_search_documents.errors });
+      await expect(
+        eurlex_search_documents.handler(eurlex_search_documents.input.parse(filters), ctx),
+      ).rejects.toMatchObject({
+        data: { reason: 'invalid_date_range' },
+        message: expect.stringContaining('published_'),
+      });
+      expect(mockQuery).not.toHaveBeenCalled();
+    });
+
+    it('ignores blanks and preserves document ordering without a publication filter', async () => {
+      mockQuery.mockResolvedValue([]);
+      const result = await runToolContract(eurlex_search_documents, {
+        published_to: '',
+        published_from: '',
+        date_from: '2005-01-01',
+      });
+      expect(result.structuredContent).toMatchObject({ query_echo: { date_from: '2005-01-01' } });
+      expect(result.structuredContent).not.toHaveProperty('query_echo.published_from');
+      expect(contentText(result)).not.toContain('published_');
+      expect(searchQueries()[0]).not.toContain('official-journal');
+      expect(searchQueries()[0]).toContain('ORDER BY DESC(?docDate) ?celexNumber');
+    });
+
+    it('continues the exhausted sort window by publication day', async () => {
+      mockQuery
+        .mockResolvedValueOnce([
+          {
+            ...makeDocBinding('32005R0503', { date: '2005-03-31' }),
+            publicationDate: { type: 'literal', value: '2005-04-01' },
+          },
+        ])
+        .mockResolvedValue([]);
+      const result = await runToolContract(eurlex_search_documents, {
+        published_from: '2001-01-01',
+        offset: 9999,
+      });
+      expect(result.structuredContent).toMatchObject({
+        has_more: false,
+        notice: expect.stringContaining('published_from=2001-01-01, published_to=2005-04-01'),
+      });
+      expect(contentText(result)).toContain('published_to=2005-04-01');
+      expect(searchQueries()[0]).toContain('LIMIT 1 OFFSET 9999');
+    });
+  });
+
   it('applies date_from and date_to filters', async () => {
     const ctx = createMockContext({ errors: eurlex_search_documents.errors });
     mockQuery.mockResolvedValue([makeDocBinding('32016R0679')]);
@@ -744,7 +855,7 @@ describe('eurlex_search_documents', () => {
     expect(mockQuery.mock.calls[0]?.[0]).toContain('OFFSET 9000');
   });
 
-  it('carries no notice on either surface for a page past the end (#112)', async () => {
+  it('distinguishes an empty later page from a known miss on both surfaces (#315)', async () => {
     mockQuery.mockResolvedValue([]);
 
     const result = await runToolContract(eurlex_search_documents, {
@@ -760,9 +871,11 @@ describe('eurlex_search_documents', () => {
       has_more: false,
       query_echo: { keyword: 'data' },
     });
-    expect(result.structuredContent).not.toHaveProperty('notice');
+    const notice =
+      'No rows at offset 9000. The results may end before this page or nothing may match. Retry with offset 0.';
+    expect(result.structuredContent).toHaveProperty('notice', notice);
     expect(result.structuredContent).not.toHaveProperty('next_offset');
-    expect(contentText(result)).not.toMatch(/^> /m);
+    expect(contentText(result)).toContain(notice);
   });
 
   // --- #143: document_type case variants ---
@@ -2858,10 +2971,12 @@ describe('eurlex_search_documents', () => {
       expect(notice).toMatch(/each naming the case number eurlex_get_cases takes\.$/);
     });
 
-    it('stays silent on a page past the end', async () => {
+    it('omits the narrower count on a page past the end', async () => {
       answer([], () => narrowerCountRow(27));
       const { notice } = await search({ eurovoc_concept: POLLUTION, offset: 40 });
-      expect(notice).toBeUndefined();
+      expect(notice).toBe(
+        'No rows at offset 40. The results may end before this page or nothing may match. Retry with offset 0.',
+      );
     });
 
     it('sends no count without a concept, or with include_narrower', async () => {
@@ -3352,7 +3467,7 @@ describe('eurlex_search_documents', () => {
         expect(contentText(result)).not.toContain('EuroVoc concept');
       });
 
-      it('stays silent on a page past the end of a EuroVoc search for case law', async () => {
+      it('gives only paging guidance past the end of a EuroVoc search for case law', async () => {
         mockQuery.mockResolvedValue([]);
 
         const result = await runToolContract(eurlex_search_documents, {
@@ -3363,8 +3478,13 @@ describe('eurlex_search_documents', () => {
 
         expect(result.isError).toBeFalsy();
         expect(result.structuredContent).toMatchObject({ documents: [], offset: 20 });
-        expect(result.structuredContent).not.toHaveProperty('notice');
-        expect(contentText(result)).not.toMatch(/^> /m);
+        expect(result.structuredContent).toHaveProperty(
+          'notice',
+          'No rows at offset 20. The results may end before this page or nothing may match. Retry with offset 0.',
+        );
+        expect(contentText(result)).toContain(
+          'No rows at offset 20. The results may end before this page or nothing may match. Retry with offset 0.',
+        );
       });
 
       // The generic steps name the filters each call set, a lone one by another value (#186).
@@ -3939,7 +4059,7 @@ SELECT
       expect(refused.bodies).toEqual([]);
     });
 
-    it('returns an empty page with a notice on an empty first page, and a silent empty page past the end', async () => {
+    it('preserves the empty page shape for first and later date searches', async () => {
       mockQuery.mockResolvedValue([]);
       const dates = { date_from: '2024-03-01', date_to: '2024-03-31' };
 
@@ -3952,7 +4072,10 @@ SELECT
 
       const past = await runToolContract(eurlex_search_documents, { ...dates, offset: 400 });
       expect(past.structuredContent).toMatchObject({ documents: [], total: 0, has_more: false });
-      expect(past.structuredContent).not.toHaveProperty('notice');
+      expect(past.structuredContent).toHaveProperty(
+        'notice',
+        'No rows at offset 400. The results may end before this page or nothing may match. Retry with offset 0.',
+      );
       expect(past.structuredContent).not.toHaveProperty('next_offset');
     });
   });

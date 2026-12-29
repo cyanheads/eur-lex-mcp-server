@@ -55,6 +55,11 @@ import {
   parseCaseNumber,
 } from '@/services/cellar-sparql/eli-resolution.js';
 import {
+  CASE_NUMBER_DOCUMENT_LETTERS,
+  CASE_RESOURCE_NAMESPACE,
+  joinedCaseTerms,
+} from '@/services/cellar-sparql/joined-case.js';
+import {
   celexFragmentRoute,
   celexPrefixMatch,
   celexPrefixTerms,
@@ -69,6 +74,7 @@ import {
 import {
   cellarDate,
   dateRangeFilters,
+  emptyOffsetNotice,
   isPastSortWindow,
   readWindowedPage,
   UNDATED_PLACEHOLDER,
@@ -77,7 +83,9 @@ import {
 } from '@/services/cellar-sparql/sort-window.js';
 import type { SparqlBinding } from '@/services/cellar-sparql/types.js';
 import {
+  COPY_COLUMNS,
   columnValues,
+  copyRowsNotice,
   type PerWorkColumns,
   resolveCelexWorkRows,
 } from '@/services/cellar-sparql/work-resolution.js';
@@ -109,8 +117,9 @@ const CASE_TYPE_RESOURCE_TYPES = {
  * cdm:work_has_expression), in English, carrying cdm:expression_title.
  */
 const CASE_WORK_COLUMNS: PerWorkColumns = {
-  variables: ['?type', '?ecli', '?title'],
+  variables: ['?type', '?ecli', '?title', ...COPY_COLUMNS.variables],
   patterns: [
+    ...COPY_COLUMNS.patterns,
     'OPTIONAL { ?work cdm:work_has_resource-type ?type . }',
     'OPTIONAL { ?work cdm:case-law_ecli ?ecli . }',
     `OPTIONAL {
@@ -138,11 +147,6 @@ const CASE_WORK_COLUMNS: PerWorkColumns = {
  */
 const COURT_CELEX_LETTER = { CJEU: 'C', GC: 'T' } as const;
 const COURTS = ['CJEU', 'GC'] as const satisfies readonly (keyof typeof COURT_CELEX_LETTER)[];
-const CASE_NUMBER_DOCUMENT_LETTERS = {
-  C: { primary: 'JOCPSTD', notices: 'ABN' },
-  T: { primary: 'JOCT', notices: 'ABN' },
-  F: { primary: 'JO', notices: 'ABN' },
-} as const satisfies Record<CaseCourtLetter, { primary: string; notices: string }>;
 
 /**
  * A value made only of characters a CELEX can hold. Every sector-6 CELEX is made of
@@ -210,50 +214,7 @@ function caseNumberMatch({ court, year, number }: ParsedCase, documentLetters: s
   return `${celexPrefixTerms('?celexNumber', terms)}\n    ${regex}`;
 }
 
-/** Namespace of CELLAR case-number resource IRIs referenced by `cdm:case-law_joins_case_court`. */
-const CASE_RESOURCE_NAMESPACE = 'http://publications.europa.eu/resource/case/';
-
-/** OWL namespace, declared as `owl:` when a parsed case number follows `owl:sameAs` on joined `case_court` nodes. */
 const OWL_NAMESPACE = 'http://www.w3.org/2002/07/owl#';
-
-/**
- * Procedural suffixes observed on `/resource/case/{court}-{num}%2F{yy}…` targets of
- * `cdm:case-law_joins_case_court` across CELLAR (live survey, 2026-12-05: 381 suffixed
- * triples out of 9,318, led by `%20P` at 323). Enumerating them in `VALUES ?joinedCase`
- * lets an unsuffixed lookup such as `C-735/23` reach joined appeals filed under `C-735/23 P`.
- */
-const JOINED_CASE_SUFFIXES = [
-  '',
-  '%20P',
-  '%20PPU',
-  '%20RENV',
-  '%20DEP',
-  '%20RX-II',
-  '%20RENV-REC',
-  '%20RENV%20II',
-  '%20REC',
-  '%20',
-] as const;
-
-/**
- * Prefixed `case:` IRIs that `cdm:case-law_joins_case_court` (directly or through
- * `owl:sameAs` on a `cdm:case_court` node) uses to name a secondary joined case (#219):
- * `celex%3A{CELEX}` and bare `{CELEX}` across the court's primary document letters, plus
- * `{court}-{num}%2F{yy}` (and single-digit `{y}` for 2000–2009) with the observed
- * procedural suffixes. Built strictly from parsed digits and static tables — never caller text.
- */
-function joinedCaseTerms({ court, year, number }: ParsedCase): string[] {
-  const letters = [...CASE_NUMBER_DOCUMENT_LETTERS[court].primary];
-  const rawNum = String(Number(number));
-  const yearMod = year % 100;
-  const yy = String(yearMod).padStart(2, '0');
-  return [
-    ...letters.map((letter) => `case:celex%3A6${year}${court}${letter}${number}`),
-    ...letters.map((letter) => `case:6${year}${court}${letter}${number}`),
-    ...JOINED_CASE_SUFFIXES.map((suffix) => `case:${court}-${rawNum}%2F${yy}${suffix}`),
-    ...(yearMod < 10 ? [`case:${court}-${rawNum}%2F${yearMod}`] : []),
-  ];
-}
 
 /**
  * Primary graph pattern for a parsed four-digit-year case number (#219): UNION of the
@@ -1204,8 +1165,7 @@ SELECT
      * broaden them, each step on a filter the call set (#186), and, after the
      * case-number re-query, whether any derivative record is filed under the number.
      * A court naming the case number's own court is never offered for removal, since
-     * it narrows nothing. A page past the end stays silent — the caller already has
-     * rows. Each echoed value is bounded; query_echo keeps it whole.
+     * it narrows nothing. Bound each echoed value here and keep it whole in query_echo.
      */
     const joinedTitleCheck =
       titleRecheck?.kind === 'unchecked'
@@ -1251,6 +1211,8 @@ SELECT
       ctx.enrich.notice(
         `No case law records matched the search criteria (${filterSummary}).${joinedTitleCheck}${derivativeCheck}${broaden}${factHint}${accents}`,
       );
+    } else if (rows.length === 0) {
+      ctx.enrich.notice(emptyOffsetNotice(input.offset));
     }
 
     const { hasMore: rawHasMore, atWindowEnd } = readWindowedPage(
@@ -1357,6 +1319,8 @@ SELECT
 
     // Derivative records served for a case number say why, and page on under include_derivative.
     const derivativeNotice = `${DERIVATIVE_PAGE_NOTICE}${joinedTitleCheck}`;
+    const copyNotice = copyRowsNotice(resolvedWorks);
+    const withCopies = (message: string) => (copyNotice ? `${message} ${copyNotice}` : message);
     if (joinedTitleOverflow) {
       // A higher limit is named only while one exists, so the recovery never loops.
       const higherLimit =
@@ -1366,25 +1330,33 @@ SELECT
       ctx.enrich.truncated({
         shown: cases.length,
         cap: pageLimit,
-        guidance: `More joined-case records matched the English-title fallback beyond limit=${pageLimit}, and no later page continues this list (the English-title fallback runs at offset 0 only). ${higherLimit}`,
+        guidance: withCopies(
+          `More joined-case records matched the English-title fallback beyond limit=${pageLimit}, and no later page continues this list (the English-title fallback runs at offset 0 only). ${higherLimit}`,
+        ),
       });
     } else if (hasMore) {
       const next = `offset=${input.offset + pageLimit}`;
       ctx.enrich.truncated({
         shown: cases.length,
         cap: pageLimit,
-        guidance: derivativeRows
-          ? `${derivativeNotice} More records match beyond this page; call again with include_derivative=true and ${next}.`
-          : `More cases match beyond this page; call again with ${next}.`,
+        guidance: withCopies(
+          derivativeRows
+            ? `${derivativeNotice} More records match beyond this page; call again with include_derivative=true and ${next}.`
+            : `More cases match beyond this page; call again with ${next}.`,
+        ),
       });
     } else if (derivativeRows) {
-      ctx.enrich.notice(derivativeNotice);
+      ctx.enrich.notice(withCopies(derivativeNotice));
     } else if (atWindowEnd) {
       // Rows run newest first, so the last row's date continues the search past the
       // window; cases of that date are read again.
       ctx.enrich.notice(
-        `This page ends at row 10,000, the last row CELLAR sorts for one search, so no later page can be read and more cases may match. ${windowEndRoute('cases', cases.at(-1)?.date, dateFrom)}`,
+        withCopies(
+          `This page ends at row 10,000, the last row CELLAR sorts for one search, so no later page can be read and more cases may match. ${windowEndRoute('cases', cases.at(-1)?.date, dateFrom)}`,
+        ),
       );
+    } else if (copyNotice) {
+      ctx.enrich.notice(copyNotice);
     }
 
     return {

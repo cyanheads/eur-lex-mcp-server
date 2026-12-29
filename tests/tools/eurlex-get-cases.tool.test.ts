@@ -594,7 +594,7 @@ describe('eurlex_get_cases', () => {
     );
   });
 
-  it('carries no notice on either surface for a page past the end (#112)', async () => {
+  it('distinguishes an empty later page from a known miss on both surfaces (#315)', async () => {
     mockQuery.mockResolvedValue([]);
 
     const result = await runToolContract(eurlex_get_cases, {
@@ -610,9 +610,11 @@ describe('eurlex_get_cases', () => {
       has_more: false,
       query_echo: { keyword: 'google', include_derivative: false },
     });
-    expect(result.structuredContent).not.toHaveProperty('notice');
+    const notice =
+      'No rows at offset 200. The results may end before this page or nothing may match. Retry with offset 0.';
+    expect(result.structuredContent).toHaveProperty('notice', notice);
     expect(result.structuredContent).not.toHaveProperty('next_offset');
-    expect(contentText(result)).not.toMatch(/^> /m);
+    expect(contentText(result)).toContain(notice);
   });
 
   // --- Keyword full-text search (issue #17) ---
@@ -2381,12 +2383,13 @@ describe('eurlex_get_cases', () => {
           expect(search).not.toContain(absent);
         }
         expect(followUp).toMatch(
-          /^\nSELECT \?celexNumber \?work \?canonicalAlias \?type \?ecli \?title WHERE \{/,
+          /^\nSELECT \?celexNumber \?work \?canonicalAlias \?type \?ecli \?title \?doNotIndex WHERE \{/,
         );
         expect(followUp).toContain(
           'VALUES ?celexNumber { "62018TJ0207"^^xsd:string "62019CC0470"^^xsd:string "62018CJ0311"^^xsd:string }',
         );
         for (const pattern of [
+          'OPTIONAL { ?work cdm:do_not_index ?doNotIndex . }',
           'OPTIONAL { ?work cdm:work_has_resource-type ?type . }',
           'OPTIONAL { ?work cdm:case-law_ecli ?ecli . }',
           `?expr cdm:expression_uses_language <http://publications.europa.eu/resource/authority/language/ENG> .\n    ?expr cdm:expression_title ?title .`,
@@ -2569,7 +2572,7 @@ describe('eurlex_get_cases', () => {
       expect(sparql.match(/\bLIMIT\b/g)).toHaveLength(1);
     });
 
-    it('returns an empty page with a notice on an empty first page, and a silent empty page past the end', async () => {
+    it('preserves the empty page shape for first and later date searches', async () => {
       mockQuery.mockResolvedValue([]);
       const dates = { date_from: '2024-03-01', date_to: '2024-03-31' };
 

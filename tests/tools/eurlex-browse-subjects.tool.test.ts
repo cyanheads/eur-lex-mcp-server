@@ -261,7 +261,7 @@ describe('eurlex_browse_subjects', () => {
     );
   });
 
-  it('carries no notice on either surface for a page past the end (#112)', async () => {
+  it('distinguishes an empty later page from a known miss on both surfaces (#315)', async () => {
     mockQuery.mockResolvedValue([]);
 
     const result = await runToolContract(eurlex_browse_subjects, {
@@ -275,8 +275,12 @@ describe('eurlex_browse_subjects', () => {
       total: 0,
       offset: 200,
       has_more: false,
+      notice:
+        'No rows at offset 200. The results may end before this page or nothing may match. Retry with offset 0.',
     });
-    expect(contentText(result)).not.toMatch(/^> /m);
+    expect(contentText(result)).toContain(
+      'No rows at offset 200. The results may end before this page or nothing may match. Retry with offset 0.',
+    );
   });
 
   // --- #62: keyword escaping routes through the shared helper ---

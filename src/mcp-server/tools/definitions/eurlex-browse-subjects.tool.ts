@@ -33,6 +33,7 @@ import {
   readNfc,
 } from '@/services/cellar-sparql/keyword-match.js';
 import {
+  emptyOffsetNotice,
   isPastSortWindow,
   readWindowedPage,
   windowedLimit,
@@ -421,7 +422,6 @@ ${conceptOptionals}
      * Zero hits is an answer, not a failure (#112): an empty first page returns the
      * same shape as a page past the end, plus a notice naming the keyword and how to
      * broaden it, and a retry in English only when the search was in another language.
-     * A page past the end stays silent — the caller already has rows.
      */
     let guidance: string | undefined;
     if (usedFallback) {
@@ -449,6 +449,8 @@ ${conceptOptionals}
         ? ' An unaccented keyword misses labels spelled with accents: retry with the accented spelling if there is one (vie privée, not vie privee).'
         : '';
       guidance = `No EuroVoc concepts matched "${echoValue(input.keyword)}" in language "${lang}". ${broaden}${accents}`;
+    } else if (bindings.length === 0) {
+      guidance = emptyOffsetNotice(input.offset);
     }
     // The enrichment keeps one notice, so the unread hierarchy is said after the page's own.
     const notice = [
