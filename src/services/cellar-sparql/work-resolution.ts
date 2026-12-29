@@ -9,7 +9,15 @@
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
-import type { EurLexContentService } from '@/services/eurlex-content/eurlex-content-service.js';
+import {
+  type EurLexContentService,
+  getEurLexContentService,
+} from '@/services/eurlex-content/eurlex-content-service.js';
+import {
+  BEST_EFFORT_READ_TIMEOUT_MS,
+  isDegradableCellarError,
+  SOURCE_CELEX_MAX_LENGTH,
+} from './cellar-read.js';
 import { CellarSparqlService } from './cellar-sparql-service.js';
 import {
   CELEX_ALIAS_NAMESPACE,
@@ -112,6 +120,35 @@ export interface PerWorkColumns {
   patterns: readonly string[];
   /** Projected variables, e.g. `?type`. */
   variables: readonly string[];
+}
+
+/** Read a copy marker without suppressing works with no flag (#304). */
+export const COPY_COLUMNS = {
+  variables: ['?doNotIndex'],
+  patterns: ['OPTIONAL { ?work cdm:do_not_index ?doNotIndex . }'],
+} satisfies PerWorkColumns;
+
+/** Check only the selected work's rows. An exact alias takes precedence over a flag. */
+export function selectedCopy(rows: readonly SparqlBinding[]): boolean {
+  return (
+    !rows.some(isCanonicalRow) &&
+    rows.some((row) => {
+      const flag = CellarSparqlService.bindingValue(row, 'doNotIndex');
+      return flag !== undefined && CellarSparqlService.parseBoolean(flag) === true;
+    })
+  );
+}
+
+/** Lists disclose the affected CELEXes without one resolver call per result. */
+export function copyRowsNotice(
+  resolved: ReadonlyMap<string, ResolvedCelexWork>,
+): string | undefined {
+  const copies = [...resolved].flatMap(([celex, result]) =>
+    selectedCopy(result.workRows) ? [celex] : [],
+  );
+  return copies.length
+    ? `CELLAR returned a copy for ${copies.join(', ')}. Missing fields do not establish their absence. Check each CELEX with eurlex_get_document.`
+    : undefined;
 }
 
 /** A CELEX's resolved work, with the rows the resolution query returned for it. */
@@ -252,6 +289,83 @@ export async function resolveCelexWorks(
 export const PARTIAL_METADATA_NOTICE =
   "CELLAR has not finished loading this act's metadata across its SPARQL replicas, so missing fields or relations do not establish their absence; retry later for complete metadata.";
 
+/** The notice on a copy whose main record CELLAR did not settle: a later call can still find one. */
+const COPY_UNCONFIRMED_NOTICE =
+  'CELLAR returned a copy and could not confirm a replacement. Metadata and relations may be incomplete. Retry later.';
+
+/**
+ * The notice on a copy CELLAR answered for and named no main record of. Several hundred
+ * CELEX numbers, most of them preparatory acts of 1976–1989, are held this way for good.
+ */
+function copyOnlyNotice(celex: string): string {
+  return `CELLAR holds ${celex} only as a copy marked not for indexing, and no main record was found. Its details may be incomplete.`;
+}
+
+/** What the check of a selected copy found: the CELEX's main work, or the copy to keep with its notice. */
+export type CopyCheck =
+  | { kind: 'full' | 'partial'; workUri: string; rows: SparqlBinding[] }
+  | { kind: 'copy'; notice: string };
+
+/**
+ * Look for the main work of `celex`, whose selected work is a copy (#304): CELLAR's
+ * identifiers notice, then {@link verifyNoticeWork} on the work it names, both inside
+ * {@link BEST_EFFORT_READ_TIMEOUT_MS} together. The caller already holds the copy, so no
+ * failure of the check ends the call: an answer that names no other record keeps the copy
+ * with {@link copyOnlyNotice}, and a check CELLAR did not answer, or answered with a work
+ * it has only begun to load, keeps it with {@link COPY_UNCONFIRMED_NOTICE}. The caller's
+ * own cancellation propagates.
+ */
+export async function checkCopy(
+  svc: Pick<CellarSparqlService, 'query'>,
+  celex: string,
+  ctx: Context,
+  perWork?: PerWorkColumns,
+): Promise<CopyCheck> {
+  const unconfirmed: CopyCheck = { kind: 'copy', notice: COPY_UNCONFIRMED_NOTICE };
+  const deadline = Date.now() + BEST_EFFORT_READ_TIMEOUT_MS;
+  const found = await getEurLexContentService().fetchIdentifiersNotice(celex, ctx);
+  if (found.kind === 'not_found') return { kind: 'copy', notice: copyOnlyNotice(celex) };
+  const timeoutMs = deadline - Date.now();
+  if (found.kind === 'unchecked' || timeoutMs <= 0) return unconfirmed;
+  let verified: NoticeWorkVerification;
+  try {
+    verified = await verifyNoticeWork(
+      { query: (query, queryCtx) => svc.query(query, queryCtx, { timeoutMs }) },
+      found.notice.workUri,
+      celex,
+      ctx,
+      perWork,
+    );
+  } catch (error) {
+    if (!isDegradableCellarError(error, ctx.signal)) throw error;
+    ctx.log.warning('Copy check failed; continuing with the copy', { celex, error: error.message });
+    return unconfirmed;
+  }
+  if (verified.kind !== 'miss') return verified;
+  return verified.otherCelex ? { kind: 'copy', notice: copyOnlyNotice(celex) } : unconfirmed;
+}
+
+/** Verify just the requested CELEX, leaving any treaty-version companions in the batch. */
+export async function resolveRequestedCelex(
+  svc: Pick<CellarSparqlService, 'query'>,
+  celexNumbers: readonly [string, ...string[]],
+  ctx: Context,
+): Promise<{ works: Map<string, string>; notice?: string }> {
+  const [celex] = celexNumbers;
+  // Keep the original request size for overlong identifiers and consolidated reads.
+  if (celex.length > SOURCE_CELEX_MAX_LENGTH || celex.startsWith('0')) {
+    return { works: await resolveCelexWorks(svc, celexNumbers, ctx) };
+  }
+  const resolved = await resolveCelexWorkRows(svc, celexNumbers, ctx, COPY_COLUMNS);
+  const works = new Map([...resolved].map(([id, { work }]) => [id, work]));
+  const selected = resolved.get(celex);
+  if (!selected || !selectedCopy(selected.workRows)) return { works };
+  const checked = await checkCopy(svc, celex, ctx);
+  if (checked.kind === 'copy') return { works, notice: checked.notice };
+  works.set(celex, checked.workUri);
+  return checked.kind === 'partial' ? { works, notice: PARTIAL_METADATA_NOTICE } : { works };
+}
+
 /**
  * Combine an optional content-resolver unchecked disclosure with an optional
  * `findHeldCelex` unchecked disclosure without duplicating boilerplate (#296).
@@ -270,7 +384,8 @@ export function combineUncheckedDisclosures(
 export type NoticeWorkVerification =
   | { kind: 'full'; workUri: string; rows: SparqlBinding[] }
   | { kind: 'partial'; workUri: string; rows: SparqlBinding[] }
-  | { kind: 'miss' };
+  /** `otherCelex` when the work carries another CELEX, rather than none so far. */
+  | { kind: 'miss'; otherCelex?: true };
 
 /**
  * Step 2 SPARQL verification for a `<workUri>` discovered via CELLAR's identifiers
@@ -285,7 +400,8 @@ export type NoticeWorkVerification =
  *   with {@link PARTIAL_METADATA_NOTICE}).
  *
  * SPARQL failures (timeout, unavailable, abort) propagate rather than serving an
- * unverified work.
+ * unverified work. On a CELEX miss they end the call, which holds nothing else to serve;
+ * {@link checkCopy} catches all but the caller's cancellation and keeps the copy it holds.
  */
 export async function verifyNoticeWork(
   svc: Pick<CellarSparqlService, 'query'>,
@@ -313,9 +429,8 @@ SELECT ?work ?ownCelex ?hasAlias${variables} WHERE {
     return { kind: 'full', workUri, rows };
   }
   const hasAnyAlias = rows.some((row) => CellarSparqlService.bindingValue(row, 'hasAlias') === '1');
-  if (ownCelexes.length > 0 || hasAnyAlias) {
-    return { kind: 'miss' };
-  }
+  if (ownCelexes.length > 0) return { kind: 'miss', otherCelex: true };
+  if (hasAnyAlias) return { kind: 'miss' };
   return { kind: 'partial', workUri, rows };
 }
 

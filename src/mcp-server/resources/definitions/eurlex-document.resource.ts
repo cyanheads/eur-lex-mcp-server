@@ -15,6 +15,7 @@ import {
   parseCaseLawTitle,
   resolveResourceTypeLabels,
 } from '@/services/cellar-sparql/cdm-labels.js';
+import { SOURCE_CELEX_MAX_LENGTH } from '@/services/cellar-sparql/cellar-read.js';
 import {
   CellarSparqlService,
   getCellarSparqlService,
@@ -30,7 +31,6 @@ import {
   type ConsolidationContext,
   findConsolidation,
   isConsolidatedCelex,
-  SOURCE_CELEX_MAX_LENGTH,
 } from '@/services/cellar-sparql/relation-traversal.js';
 import { cellarDate, UNDATED_PLACEHOLDERS } from '@/services/cellar-sparql/sort-window.js';
 import type { SparqlBinding } from '@/services/cellar-sparql/types.js';
@@ -44,7 +44,7 @@ import { fetchWorkAgents } from '@/services/cellar-sparql/work-agents.js';
 import {
   PARTIAL_METADATA_NOTICE,
   resolveCelexViaNotice,
-  resolveCelexWorks,
+  resolveRequestedCelex,
 } from '@/services/cellar-sparql/work-resolution.js';
 import { isCaseLawCelex } from '@/services/eurlex-content/act-structure.js';
 import { getEurLexContentService } from '@/services/eurlex-content/eurlex-content-service.js';
@@ -143,11 +143,14 @@ export const eurlex_document_resource = resource('eurlex://document/{celexNumber
     let workUri: string | undefined;
     let consolidation: ConsolidationContext | undefined;
     let resolvedPartial = false;
+    let identityNotice: string | undefined;
     if (isConsolidatedCelex(celexNumber)) {
       consolidation = await findConsolidation(svc, celexNumber, ctx);
       workUri = consolidation.requestedWorkUri;
     } else {
-      workUri = (await resolveCelexWorks(svc, [celexNumber], ctx)).get(celexNumber);
+      const resolved = await resolveRequestedCelex(svc, [celexNumber], ctx);
+      workUri = resolved.works.get(celexNumber);
+      identityNotice = resolved.notice;
     }
     if (!workUri) {
       // #296 Step 1–2: before findHeldCelex, check CELLAR's identifiers notice on a CELEX miss.
@@ -324,7 +327,11 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
     );
     if (eurovoc.length > 0) result.eurovoc_subjects = eurovoc;
     if (proceduresResult.procedures.length > 0) result.procedures = proceduresResult.procedures;
-    if (partialMetadata) result.notice = PARTIAL_METADATA_NOTICE;
+    const partialNotice = partialMetadata ? PARTIAL_METADATA_NOTICE : undefined;
+    const notice = [partialNotice, identityNotice !== partialNotice ? identityNotice : undefined]
+      .filter(Boolean)
+      .join(' ');
+    if (notice) result.notice = notice;
 
     return result;
   },

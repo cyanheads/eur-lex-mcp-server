@@ -12,6 +12,7 @@ import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { pdfParser } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { eurlex_get_document } from '@/mcp-server/tools/definitions/eurlex-get-document.tool.js';
 import {
@@ -19,6 +20,7 @@ import {
   initCellarSparqlService,
 } from '@/services/cellar-sparql/cellar-sparql-service.js';
 import { initEurLexContentService } from '@/services/eurlex-content/eurlex-content-service.js';
+import { AWS_WAF_CHALLENGE_HTML } from '../fixtures/aws-waf-challenge.js';
 import { isCorrigendaQuery } from '../fixtures/cellar-corrigenda.js';
 import {
   CELLAR,
@@ -68,7 +70,8 @@ const CASE_LAW_ROLES = roles(
 );
 
 /** True for the expression-languages read of a served work. */
-const isLanguagesQuery = (sparql: string) => /SELECT DISTINCT \?lang WHERE/.test(sparql);
+const isLanguagesQuery = (sparql: string) =>
+  sparql.includes('SELECT DISTINCT ?lang ?manifestationType WHERE');
 
 const results = (bindings: Record<string, { type: string; value: string }>[]) =>
   new Response(JSON.stringify({ head: { vars: [] }, results: { bindings } }), { status: 200 });
@@ -98,7 +101,7 @@ describe('eurlex_get_document naming the languages a work is held in (#241)', ()
   /** How the corrigenda query (#242), read beside the metadata, is answered. */
   let answerCorrigenda: (init: RequestInit) => Promise<Response>;
   /** How each content request is answered. */
-  let answerContent: (init: RequestInit) => Response;
+  let answerContent: (init: RequestInit, url: string) => Response;
 
   const initServices = (sparqlQueryTimeoutMs = 5_000) => {
     const serverConfig = {
@@ -144,7 +147,8 @@ describe('eurlex_get_document naming the languages a work is held in (#241)', ()
           }
           return results([]);
         }
-        if (url.startsWith(`${CONTENT_HOST}/resource/celex/`)) return answerContent(init);
+        if (url.startsWith(`${CONTENT_HOST}/resource/celex/`) || url.startsWith(CELLAR))
+          return answerContent(init, url);
         throw new Error(`unmocked fetch: ${url}`);
       }),
     );
@@ -168,6 +172,389 @@ describe('eurlex_get_document naming the languages a work is held in (#241)', ()
     };
   };
   const languagesQueries = () => sparql.filter(isLanguagesQuery);
+
+  describe('PDF alternatives and extraction (#306, #307)', () => {
+    const item = `${CELLAR}5c835afb-2ec6-4577-bdf8-756d3d694eeb.0004.02/DOC_`;
+    const args = { celex_number: '32026M12667', language: 'fra' };
+    const streams = () =>
+      new Response(
+        `<ul>${[2, 1].map((id) => `<li title="item"><a href="${item}${id}">PDF</a><ul><li title="stream_name">part.pdf</li><li title="stream_order">${id}</li></ul></li>`).join('')}</ul>`,
+        { status: 300 },
+      );
+    let reads: string[];
+    const pdf = (text: string) =>
+      new Response(text, { headers: { 'Content-Type': 'application/pdf;type=pdfa1b' } });
+    let part: (url: string) => Response;
+    beforeEach(() => {
+      reads = [];
+      vi.spyOn(pdfParser, 'extractText').mockImplementation(async (bytes) => {
+        if (!(bytes instanceof Uint8Array)) throw new Error('Expected bytes');
+        return { text: [new TextDecoder().decode(bytes)], totalPages: 1 };
+      });
+      part = (url) => pdf(url.endsWith('1') ? 'Article 1' : 'Statement');
+      answerLanguages = async () =>
+        results([
+          { lang: { type: 'uri', value: `${AUTHORITY}FRA` } },
+          ...['pdfa1b', 'docx'].map((value) => ({
+            lang: { type: 'uri', value: `${AUTHORITY}ENG` },
+            manifestationType: { type: 'literal', value },
+          })),
+        ]);
+      answerContent = (init, url) => {
+        const headers = new Headers(init.headers);
+        if (url.startsWith(CELLAR)) {
+          reads.push(url);
+          return part(url);
+        }
+        if (
+          headers.get('Accept')?.includes('type=pdfa1b') &&
+          headers.get('Accept-Language') === 'eng'
+        )
+          return streams();
+        return new Response(null, { status: 404 });
+      };
+    });
+    afterEach(() => vi.restoreAllMocks());
+    it('propagates cancellation during a part read without starting another part', async () => {
+      const controller = new AbortController();
+      part = () => {
+        const reason = new DOMException('Stopped PDF download', 'AbortError');
+        controller.abort(reason);
+        throw reason;
+      };
+      const result = await runToolContract(eurlex_get_document, args, {
+        context: { signal: controller.signal },
+      });
+      expect(result.structuredContent).toMatchObject({ error: { code: -32011 } });
+      expect(reads).toEqual([`${item}1`]);
+    });
+    it('accepts a CELLAR item redirect and refuses an unrelated target', async () => {
+      let target = 'https://example.org/not-a-cellar-item';
+      answerContent = (init, url) => {
+        if (url === `${item}1`) return pdf('one');
+        if (new Headers(init.headers).get('Accept')?.includes('type=pdfa1b')) {
+          expect(init.redirect).toBe('manual');
+          return new Response(null, { status: 303, headers: { Location: target } });
+        }
+        return new Response(null, { status: 404 });
+      };
+      const rejected = await call(args);
+      expect(rejected.structured.alternative_representations).toBeUndefined();
+      expect(rejected.structured.content_available).toBe(false);
+      target = `${item}1`;
+      expect((await call(args)).result.content).toBe('one');
+    });
+    it('returns ordered literal text, effective language and links across cached pages', async () => {
+      const { structured, text } = await call({ ...args, limit: 9 });
+      expect(structured).toMatchObject({
+        content: 'Article 1',
+        content_format: 'text',
+        content_source: 'pdf',
+        language: 'EN',
+        requested_language: 'FR',
+        has_more: true,
+      });
+      expect(text).toContain('~~~text\nArticle 1\n~~~');
+      expect(text).toContain('columns');
+      expect(text).toContain(`${item}2`);
+      expect((await call({ ...args, offset: 9 })).result.content?.trim()).toBe('Statement');
+      expect((await call({ ...args, offset: 999 })).result.has_more).toBe(false);
+      expect((await call({ ...args, outline: true })).result.outline).toEqual([]);
+      expect((await call({ ...args, select: 'Article 1' })).result.selection?.missed).toEqual([
+        'Article 1',
+      ]);
+      expect(reads).toEqual([`${item}1`, `${item}2`]);
+      expect(languagesQueries()).toHaveLength(1);
+    });
+    it('reports actual holdings and links without extracting for XML', async () => {
+      const { structured, text } = await call({ ...args, format: 'xml' });
+      expect(structured.alternative_representations).toEqual(
+        [1, 2].map((n) => ({ format: 'pdf', language: 'EN', url: `${item}${n}` })),
+      );
+      expect(structured.notice).toContain('docx');
+      expect(text).toContain('markdown');
+      expect(text).not.toContain('format "html"');
+      expect(reads).toEqual([]);
+    });
+    it('stops at the binary parser budget, retains links and never extracts an oversized part', async () => {
+      part = () =>
+        new Response('ignored', {
+          headers: { 'Content-Type': 'application/pdf', 'Content-Length': '26214401' },
+        });
+      const { text, structured } = await call(args);
+      expect(structured.content_available).toBe(false);
+      expect(text).toContain('could not be read');
+      expect(text).toContain(`${item}1`);
+      expect(pdfParser.extractText).not.toHaveBeenCalled();
+    });
+    describe('across concurrent calls', () => {
+      /** Lets every step that waits on nothing else finish. */
+      const settle = () => new Promise((resolve) => setImmediate(resolve));
+      const textOf = (bytes: unknown) => ({
+        text: [new TextDecoder().decode(bytes as Uint8Array)],
+        totalPages: 1,
+      });
+
+      it('extracts one file at a time', async () => {
+        let open = 0;
+        let most = 0;
+        vi.mocked(pdfParser.extractText).mockImplementation(async (bytes) => {
+          most = Math.max(most, ++open);
+          await settle();
+          open--;
+          return textOf(bytes);
+        });
+        const answers = await Promise.all(
+          ['32026M12667', '32026M12668', '32026M12669'].map((celex_number) =>
+            call({ ...args, celex_number }),
+          ),
+        );
+        for (const { structured } of answers)
+          expect(structured.content).toBe('Article 1\n\nStatement');
+        expect(pdfParser.extractText).toHaveBeenCalledTimes(6);
+        expect(most).toBe(1);
+      });
+
+      it('goes on past a file that fails and skips one whose caller has gone', async () => {
+        const first = Promise.withResolvers<never>();
+        vi.mocked(pdfParser.extractText)
+          .mockImplementationOnce(() => first.promise)
+          .mockImplementation(async (bytes) => textOf(bytes));
+        const failing = call(args);
+        await vi.waitFor(() => expect(pdfParser.extractText).toHaveBeenCalledTimes(1));
+        const controller = new AbortController();
+        const leaving = runToolContract(
+          eurlex_get_document,
+          { ...args, celex_number: '32026M12668' },
+          { context: { signal: controller.signal } },
+        );
+        await vi.waitFor(() => expect(reads).toHaveLength(2));
+        const waiting = call({ ...args, celex_number: '32026M12669' });
+        await vi.waitFor(() => expect(reads).toHaveLength(3));
+        await settle();
+        expect(pdfParser.extractText).toHaveBeenCalledTimes(1);
+        controller.abort(new DOMException('Stopped', 'AbortError'));
+        first.reject(
+          new McpError(JsonRpcErrorCode.ValidationError, 'Failed to extract text from PDF', {
+            reason: 'pdf_text_extract_failed',
+          }),
+        );
+        expect((await failing).structured.notice).toContain('could not be read');
+        expect((await leaving).structuredContent).toMatchObject({ error: { code: -32011 } });
+        expect((await waiting).structured.content).toBe('Article 1\n\nStatement');
+        // The failed file, then both files of the last call; none for the caller that left.
+        expect(pdfParser.extractText).toHaveBeenCalledTimes(3);
+      });
+    });
+    const page = (body: string, status: number) =>
+      new Response(body, { status, headers: { 'Content-Type': 'text/html' } });
+    const RETRY =
+      'The text of the PDF could not be read because CELLAR did not return the file. Consult the linked PDF, or call again to retry.';
+    const UNREADABLE = 'The text of the PDF could not be read. Consult the linked PDF.';
+    const brokenBody = () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new Uint8Array([1]));
+            controller.error(new TypeError('terminated'));
+          },
+        }),
+        { headers: { 'Content-Type': 'application/pdf' } },
+      );
+    const failures: [string, () => Response, string][] = [
+      ['an empty HTTP 202', () => new Response('', { status: 202 }), RETRY],
+      ['a bot-check page on HTTP 202', () => page(AWS_WAF_CHALLENGE_HTML, 202), RETRY],
+      ['a bot-check page on HTTP 200', () => page(AWS_WAF_CHALLENGE_HTML, 200), RETRY],
+      ['HTTP 429', () => page('slow down', 429), RETRY],
+      ['HTTP 500', () => page('error', 500), RETRY],
+      ['HTTP 503', () => page('error', 503), RETRY],
+      [
+        'a refused connection',
+        () => {
+          throw new TypeError('fetch failed');
+        },
+        RETRY,
+      ],
+      ['a connection dropped mid-file', brokenBody, RETRY],
+      ['HTTP 403', () => page('Forbidden', 403), UNREADABLE],
+      ['HTTP 404', () => page('missing', 404), UNREADABLE],
+      ['a page that is not a PDF', () => page('<p>maintenance</p>', 200), UNREADABLE],
+    ];
+    it.each(failures)(
+      'keeps the metadata and the PDF link when the stream answers %s, and caches nothing',
+      async (_name, fault, sentence) => {
+        part = fault;
+        const { structured, text } = await call(args);
+        expect(structured).toMatchObject({
+          celex_number: '32026M12667',
+          work_uri: `${CELLAR}32026M12667`,
+          content_status: 'unavailable',
+          content_unavailability_reason: 'no_representation',
+          available_languages: ['EN', 'FR'],
+          alternative_representations: [1, 2].map((n) => ({
+            format: 'pdf',
+            language: 'EN',
+            url: `${item}${n}`,
+          })),
+          notice: expect.stringContaining(sentence),
+        });
+        expect(text).toContain(sentence);
+        expect(text).toContain(`${item}1`);
+        part = (url) => pdf(url.endsWith('1') ? 'Article 1' : 'Statement');
+        expect((await call(args)).structured.content_source).toBe('pdf');
+      },
+    );
+
+    describe('under the 20 s bound on fetching the PDF', () => {
+      beforeEach(() => {
+        initServices(55_000);
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        // The native clock behind AbortSignal.timeout is out of the fake timers' reach.
+        vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+          const controller = new AbortController();
+          setTimeout(() => controller.abort(new DOMException('timed out', 'TimeoutError')), ms);
+          return controller.signal;
+        });
+      });
+      afterEach(() => vi.useRealTimers());
+      /** `fetch` answers at once except for the PDF items, which follow `stream`. */
+      const serveItems = (stream: (init: RequestInit) => Promise<Response>) => {
+        const answered = globalThis.fetch;
+        vi.stubGlobal('fetch', (url: string, init: RequestInit) =>
+          url.startsWith(item) ? stream(init) : answered(url, init),
+        );
+      };
+      const untilAborted = (init: RequestInit) =>
+        new Promise<never>((_, reject) => {
+          init.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+        });
+
+      it.each([
+        ['never answers', untilAborted],
+        [
+          'stops mid-file',
+          async (init: RequestInit) =>
+            new Response(
+              new ReadableStream({
+                start(controller) {
+                  controller.enqueue(new Uint8Array([1]));
+                  init.signal?.addEventListener('abort', () =>
+                    controller.error(init.signal?.reason),
+                  );
+                },
+              }),
+              { headers: { 'Content-Type': 'application/pdf' } },
+            ),
+        ],
+      ])('answers with the metadata when the stream %s', async (_name, stream) => {
+        serveItems(stream);
+        let settled: Awaited<ReturnType<typeof call>> | undefined;
+        const pending = call(args).then((value) => {
+          settled = value;
+        });
+        await vi.advanceTimersByTimeAsync(19_999);
+        expect(settled).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+        await pending;
+        expect(settled?.structured).toMatchObject({
+          celex_number: '32026M12667',
+          content_status: 'unavailable',
+          alternative_representations: expect.arrayContaining([
+            { format: 'pdf', language: 'EN', url: `${item}1` },
+          ]),
+          notice: expect.stringContaining(RETRY),
+        });
+      });
+
+      it('serves the text of a file fetched in time however long it takes to extract', async () => {
+        answerLanguages = async () =>
+          results([
+            {
+              lang: { type: 'uri', value: `${AUTHORITY}ENG` },
+              manifestationType: { type: 'literal', value: 'pdf' },
+            },
+          ]);
+        answerContent = (init, url) => {
+          if (url.startsWith(item)) return pdf('Article 1');
+          return new Headers(init.headers).get('Accept')?.includes('type=pdfa1b')
+            ? new Response(null, { status: 303, headers: { Location: `${item}1` } })
+            : new Response(null, { status: 404 });
+        };
+        vi.mocked(pdfParser.extractText).mockImplementation(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 30_000));
+          return { text: ['Article 1'], totalPages: 1 };
+        });
+        const pending = call(args);
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect((await pending).structured).toMatchObject({
+          content: 'Article 1',
+          content_source: 'pdf',
+        });
+      });
+    });
+
+    it('resumes full-mode text after the cap without structural guidance', async () => {
+      part = (url) => pdf(url.endsWith('1') ? 'a'.repeat(100000) : 'last');
+      const { text, structured } = await call({ ...args, content_mode: 'full' });
+      expect(structured.content_chars_returned).toBe(100000);
+      expect(text).toContain('offset=100000');
+      expect(text).not.toContain('select:');
+      expect((await call({ ...args, offset: 100000 })).result.content?.trim()).toBe('last');
+    });
+    it.each(['missing', 'blank', 'invalid'])(
+      'never serves or caches partial text with a %s part',
+      async (kind) => {
+        part = (url) =>
+          url.endsWith('1')
+            ? pdf('first')
+            : kind === 'blank'
+              ? pdf(' ')
+              : new Response('bad', { status: kind === 'missing' ? 404 : 200 });
+        const miss = await call({ ...args, format: 'markdown' });
+        expect(miss.structured.content).toBeUndefined();
+        expect(miss.structured.notice).toContain(
+          kind === 'blank' ? 'no extractable text' : 'could not',
+        );
+        expect(miss.text).toContain(`${item}2`);
+        part = () => pdf('second');
+        expect((await call({ ...args, format: 'markdown' })).result.content).toContain('second');
+      },
+    );
+  });
+
+  it('serves English HTML before looking for a PDF in the requested language', async () => {
+    const accepts: string[] = [];
+    answerContent = (init) => {
+      const headers = new Headers(init.headers);
+      accepts.push(String(headers.get('Accept')));
+      return headers.get('Accept-Language') === 'eng'
+        ? new Response(AMENDING_HTML)
+        : new Response(null, { status: 404 });
+    };
+    const { structured, text } = await call({ language: 'fr' });
+    expect(structured).toMatchObject({
+      language: 'EN',
+      requested_language: 'FR',
+      content_format: 'html',
+    });
+    expect(text).toContain('Requested language FR unavailable');
+    expect(accepts).toEqual(['application/xhtml+xml', 'text/html', 'application/xhtml+xml']);
+    expect(languagesQueries()).toHaveLength(0);
+  });
+
+  it('reports a print record without sending callers back to XML (#306)', async () => {
+    answerLanguages = async () =>
+      results([
+        {
+          lang: { type: 'uri', value: `${AUTHORITY}ENG` },
+          manifestationType: { type: 'literal', value: 'print' },
+        },
+      ]);
+    const { text, structured } = await call({ celex_number: '92013E006407' });
+    expect(text).not.toContain('format "xml"');
+    expect(text).toContain('print');
+    expect(structured.notice).toContain('no digital file');
+  });
 
   describe('characterization: a no_representation miss whose languages lookup goes unanswered', () => {
     beforeEach(() => {
@@ -250,13 +637,9 @@ describe('eurlex_get_document naming the languages a work is held in (#241)', ()
       expect(queryRoles(sparql.filter((q) => !isLanguagesQuery(q)))).toEqual(CASE_LAW_ROLES);
     });
 
-    it.each([
-      ['xml', 'format "html" or "markdown"'],
-      ['html', 'format "xml"'],
-      ['markdown', 'format "xml"'],
-    ])(
+    it.each(['xml', 'html', 'markdown'])(
       'says %s is what is missing in a language it tried that the work is held in',
-      async (format, others) => {
+      async (format) => {
         answerLanguages = async () => languageRows('FRA', 'ENG', 'DEU');
 
         const { result, text, closing } = await call({ celex_number: '31995L0046', format });
@@ -264,21 +647,18 @@ describe('eurlex_get_document naming the languages a work is held in (#241)', ()
         expect(result.available_languages).toEqual(['DE', 'EN', 'FR']);
         expect(text).toContain('**Available languages:** DE, EN, FR');
         expect(closing).toBe(
-          `*No ${format} body exists for this work in the requested language. It is held in EN, but not as ${format} there: ${others} may serve it.*`,
+          `*No ${format} body exists for this work in the requested language. It is held in EN, but not as ${format} there.*`,
         );
       },
     );
 
     it.each([
       // Both tried languages held: the format is missing in both.
-      [
-        ['FRA', 'ENG'],
-        'It is held in FR and EN, but not as html there: format "xml" may serve it.',
-      ],
+      [['FRA', 'ENG'], 'It is held in FR and EN, but not as html there.'],
       // The English fallback held, the requested language not.
-      [['ENG', 'DEU'], 'It is held in EN, but not as html there: format "xml" may serve it.'],
+      [['ENG', 'DEU'], 'It is held in EN, but not as html there.'],
       // The requested language held, English not.
-      [['FRA', 'DEU'], 'It is held in FR, but not as html there: format "xml" may serve it.'],
+      [['FRA', 'DEU'], 'It is held in FR, but not as html there.'],
       // Neither tried language held: name the ones to pass.
       [['DEU', 'SWE'], 'It is held in DE, SV: pass one as language.'],
     ])(

@@ -926,6 +926,21 @@ describe('eurlex_get_document on case law (#117)', () => {
     });
 
     it('handles out-of-range, inverted, and oversized paragraph ranges safely with notice (#280)', async () => {
+      const compound = await runToolContract(eurlex_get_document, {
+        celex_number: '62012CJ0131',
+        select: ['Headings 1 to 2', 'Paragraphs 14 and 100'],
+      });
+      expect(compound.structuredContent).toMatchObject({
+        selection: {
+          missed: [],
+          matched: expect.arrayContaining(['Legal context', 'Paragraph 14', 'Paragraph 100']),
+        },
+      });
+      expect(compound.content).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ text: expect.stringContaining('Costeja González') }),
+        ]),
+      );
       const outOfRange = await runToolContract(eurlex_get_document, {
         celex_number: '62012CJ0131',
         select: { paragraphs: '999' },

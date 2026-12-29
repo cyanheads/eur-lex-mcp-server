@@ -4,6 +4,8 @@
  */
 
 import type { WorkCitation } from './citation-annotations.js';
+import type { LegislativeProcedureSummary } from './legislative-procedures.js';
+import type { CaseAction } from './lodged-case.js';
 
 /**
  * A single SPARQL term: an IRI, a blank node, or a literal. Virtuoso tags every
@@ -29,6 +31,8 @@ export interface SparqlResultsJson {
 
 /** A single CDM relation between works. */
 export interface WorkRelation {
+  adoptedBy?: string[];
+  caseActions?: CaseAction[];
   /** Case reference parsed from a sector-6 related work's English title (e.g. "Case C-521/21."). */
   caseReference?: string;
   /**
@@ -49,6 +53,8 @@ export interface WorkRelation {
    * only, and absent when CELLAR holds none or only an undated placeholder.
    */
   notificationDate?: string;
+  procedureReferences?: string[];
+  procedures?: LegislativeProcedureSummary[];
   /**
    * Sorted English `fd_100` labels, outcome included, from
    * `cdm:case-law_has_type_procedure_concept_type_procedure` (#243), as eurlex_get_cases
@@ -90,4 +96,6 @@ export interface WorkRelation {
   relatedTitle?: string;
   relatedWorkUri: string;
   relationType: string;
+  resourceType?: string;
+  rulings?: string[];
 }

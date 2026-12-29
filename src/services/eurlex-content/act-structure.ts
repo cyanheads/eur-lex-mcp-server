@@ -84,6 +84,8 @@ export interface ActHeading {
    * operative part is "Operative part".
    */
   label: string;
+  /** Internal nesting rank of a numbered or Word-style heading (#309). */
+  level?: number;
   /**
    * Numbering token — "17", "6A", "IV", "I", or "" for a lone unnumbered ANNEX.
    * The same in every language: Roman numerals in Latin letters, and French
@@ -160,15 +162,14 @@ export interface SelectionResult {
    * of its kind (#276), in document order of the returned matches.
    */
   duplicateMatches?: DuplicateSelectionMatch[];
-  /**
-   * Present only when `select.paragraphs` contained an inverted, zero-start, or
-   * oversized range that was not expanded (#280).
-   */
-  invalidParagraphRanges?: string[];
+  /** Ranges that could not be expanded safely or in ascending order. */
+  invalidRanges?: string[];
   /** Descriptors of the sections that were found and sliced. */
   matched: string[];
   /** Descriptors of the sections that could not be located. */
   missed: string[];
+  /** Pinpoint and enclosing section, only when the latter was matched. */
+  pinpoints?: string[];
   /** Human descriptors of every requested section, e.g. ["Article 17", "CHAPTER IV"]. */
   requested: string[];
   /**
@@ -229,10 +230,9 @@ export interface DocumentStructure {
 }
 
 /**
- * Maximum number of paragraphs expanded from ranges in one `select.paragraphs`
- * request (#280), preventing unbounded expansion on oversized ranges like `1-999999`.
+ * Shared expansion budget for ranges across all selector fields (#280, #305).
  */
-export const MAX_PARAGRAPH_RANGE = 500;
+export const MAX_SELECTION_RANGE = 500;
 
 /**
  * Nesting rank — a section ends at the next heading whose rank is the same or
@@ -2139,6 +2139,42 @@ function parseTextStructure(
     }
   }
 
+  // Prefer article structure, including proposals and recommendations. For
+  // guidance, use the original markup even when Markdown resembles an act.
+  const source = html ? content : sourceHtml;
+  const own = parsedSource?.own ?? structural;
+  if (source && !own.some((h) => h.kind === 'article') && GUIDANCE_MARK_RE.test(source)) {
+    const annexed = ownAnnexes(own, source.search(GUIDANCE_MARK_RE));
+    // An annex can repeat the main text's headings and number its points and notes from (1).
+    const annexAt = annexed.length
+      ? structural.filter((h) => h.kind === 'annex').at(-annexed.length)?.offset
+      : undefined;
+    const sections = guidanceStructure(
+      source,
+      html ? undefined : content.slice(0, annexAt),
+      annexed[0]?.offset,
+    );
+    if (sections) {
+      const recitals = guidanceRecitals(lines, sections);
+      const annexes = ownAnnexes(structural, sections.headings[0]?.offset ?? 0).map(
+        ({ kind, number, label, offset, title }): ActHeading => ({
+          kind,
+          number,
+          label,
+          offset,
+          ...(title ? { title } : {}),
+        }),
+      );
+      return {
+        headings: [...recitals, ...sections.headings, ...annexes],
+        boundaries: sections.boundaries,
+        ...(sections.paragraphs && recitals.length === 0
+          ? { paragraphs: sections.paragraphs }
+          : {}),
+      };
+    }
+  }
+
   // No chapter/section/article/annex heading anywhere → not a structured act
   // (e.g. case law). Bare recital-looking markers alone don't constitute
   // detectable structure, so return nothing and let the caller degrade.
@@ -2152,17 +2188,7 @@ function parseTextStructure(
       .filter((h) => h.kind === 'article' || h.kind === 'chapter' || h.kind === 'section')
       .map((h) => h.offset),
   );
-  const recitals: ActHeading[] = [];
-  if (Number.isFinite(firstEnacting)) {
-    for (const ln of lines) {
-      if (ln.offset >= firstEnacting) break;
-      const m = RECITAL_RE.exec(ln.visible);
-      if (m) {
-        const n = m[1] ?? '';
-        recitals.push({ kind: 'recital', number: n, label: `Recital ${n}`, offset: ln.offset });
-      }
-    }
-  }
+  const recitals = Number.isFinite(firstEnacting) ? recitalsBefore(lines, firstEnacting) : [];
 
   const all: ActHeading[] = [
     ...structural.map(
@@ -2186,6 +2212,230 @@ function parseTextStructure(
     boundaries = markdownBoundaries(lines, structural, sourceHtml, parsedSource.own);
   }
   return { headings: all, boundaries };
+}
+
+/** A class marking a section heading in guidance: Official Journal, or Word in any letter case. */
+const GUIDANCE_MARK_RE = /ti-grseq-1|Heading[123]/i;
+
+/**
+ * The annexes of guidance whose first section heading stands at `start`, without those
+ * its contents list names ahead of it: an annex before the first heading whose number
+ * a later one carries too.
+ */
+function ownAnnexes(headings: readonly HeadingLine[], start: number): HeadingLine[] {
+  const annexes = headings.filter((h) => h.kind === 'annex');
+  const later = new Set(annexes.filter((h) => h.offset >= start).map((h) => h.number));
+  return annexes.filter((h) => h.offset >= start || !later.has(h.number));
+}
+
+/** The recital markers opening a line before `end`. */
+function recitalsBefore(lines: readonly RawLine[], end: number): ActHeading[] {
+  const recitals: ActHeading[] = [];
+  for (const ln of lines) {
+    if (ln.offset >= end) break;
+    const number = RECITAL_RE.exec(ln.visible)?.[1];
+    if (number !== undefined)
+      recitals.push({ kind: 'recital', number, label: `Recital ${number}`, offset: ln.offset });
+  }
+  return recitals;
+}
+
+/**
+ * The recitals of a recommendation or other act without articles: the markers before
+ * its first section heading, when they run from 1 with no gap. A run the sections
+ * carry on numbers the text's own points, which are paragraphs.
+ */
+function guidanceRecitals(lines: readonly RawLine[], sections: DocumentStructure): ActHeading[] {
+  const start = sections.headings[0]?.offset ?? 0;
+  // Notes number themselves (1), (2), … too.
+  const recitals = recitalsBefore(lines, Math.min(start, sections.boundaries[0] ?? start));
+  if (!recitals.every(({ number }, i) => number === String(i + 1))) return [];
+  const following = lines.find((ln) => ln.offset >= start && RECITAL_RE.test(ln.visible));
+  const next = following && RECITAL_RE.exec(following.visible)?.[1];
+  return next === String(recitals.length + 1) || sections.paragraphs?.some((p) => p.offset > start)
+    ? []
+    : recitals;
+}
+
+/** True when a paragraph or table carries an Official Journal class, `oj-` prefixed or in the older bare spelling. */
+function hasOjClass(classes: readonly string[], name: string): boolean {
+  return classes.includes(`oj-${name}`) || classes.includes(name);
+}
+
+/**
+ * OJ guidelines and Word exports (#309). Only count paragraph markers from
+ * outer layout tables, and require the complete run: recommendations can
+ * number both recitals and operative points from 1. Don't infer paragraphs
+ * from numbered prose or the lists nested inside a numbered point. `markdown` is the
+ * text before the annexes, which open at `annexAt` in the html.
+ */
+function guidanceStructure(
+  html: string,
+  markdown: string | undefined,
+  annexAt: number | undefined,
+): DocumentStructure | undefined {
+  const headings: ActHeading[] = [];
+  const paragraphs: ActHeading[] = [];
+  const landmarks: GuidanceLandmark[] = [];
+  const boundaries: number[] = [];
+  let inNotes = false;
+  let annexed = false;
+  let depth = 0;
+  let tableStart = -1;
+  let cell = false;
+  let p: { at: number; start: number; classes: readonly string[] } | undefined;
+  for (const tag of html.matchAll(/<(\/?)(p|table|td|hr|dl|body)(?=[\s/>])([^<>]*)>/gi)) {
+    if (annexAt !== undefined && tag.index >= annexAt) break;
+    const name = tag[2]?.toLowerCase();
+    const attrs = tag[3] ?? '';
+    if (name === 'body' && !tag[1]) inNotes = false;
+    if (inNotes) {
+      // Notes close the main text; an annexed text with headings of its own can follow.
+      if (name !== 'p' || tag[1] || !hasOjClass(parseClassList(attrs), 'ti-grseq-1')) continue;
+      inNotes = false;
+      annexed = true;
+    }
+    if (
+      !depth &&
+      !tag[1] &&
+      (((name === 'hr' || name === 'p') && hasOjClass(parseClassList(attrs), 'note')) ||
+        (name === 'dl' && /\bid=["']footnotes["']/i.test(attrs)))
+    ) {
+      boundaries.push(lineAnchored(html, tag.index));
+      inNotes = true;
+      continue;
+    }
+    if (name === 'table') {
+      if (tag[1]) depth = Math.max(0, depth - 1);
+      else if (!attrs.endsWith('/') && depth++ === 0) {
+        const data =
+          hasOjClass(parseClassList(attrs), 'table') || /\bborder=["']1["']/i.test(attrs);
+        tableStart = data ? -1 : tag.index;
+      }
+      cell = false;
+    } else if (name === 'td') {
+      cell = !tag[1] && !attrs.endsWith('/');
+    } else if (name === 'p' && !tag[1]) {
+      p = { at: tag.index, start: tag.index + tag[0].length, classes: parseClassList(attrs) };
+    } else if (name === 'p' && p) {
+      const { at, start, classes } = p;
+      p = undefined;
+      const inner = html.slice(start, tag.index);
+      if (depth && cell && tableStart !== -1 && hasOjClass(classes, 'normal')) {
+        const m = /^(?:\((\d+)\)|(\d+)\.)$/.exec(inner.trim());
+        if (!m) continue;
+        const number = m[1] ?? m[2] ?? '';
+        const paragraph: ActHeading = {
+          kind: 'paragraph',
+          number,
+          label: `Paragraph ${number}`,
+          offset: lineAnchored(html, depth === 1 ? tableStart : at),
+        };
+        // Nested points consume their Markdown lines too, so a repeated
+        // number cannot steal its parent's address.
+        landmarks.push({ entry: paragraph, line: `#${number}` });
+        if (depth === 1 && !annexed) paragraphs.push(paragraph);
+        continue;
+      }
+      if (depth) continue;
+      const word = classes.find((c) => /^Heading[123]$/i.test(c));
+      if (!word && !hasOjClass(classes, 'ti-grseq-1')) continue;
+      const label = visibleText(inner);
+      // A contents entry links to its heading.
+      if (TEXT_BREAK_RE.test(label) || /href=["']#(?:d\d+e|_Toc)/i.test(inner)) continue;
+      const level = word
+        ? Number(word.at(-1))
+        : Math.min(4, /^\d+(?:\.\d+)*/.exec(label)?.[0].split('.').length ?? 1);
+      const heading: ActHeading = {
+        kind: 'heading',
+        number: String(headings.length + 1),
+        label,
+        offset: lineAnchored(html, at),
+        level,
+      };
+      headings.push(heading);
+      const line = inner.split(LINE_BREAK_RE).map(visibleText).find(Boolean) ?? label;
+      landmarks.push({ entry: heading, line: landmarkKey(line) });
+    }
+  }
+  if (!headings.length) return undefined;
+  const stops =
+    markdown === undefined ? boundaries : alignGuidance(markdown, landmarks, boundaries);
+  const numbered = paragraphs.every(
+    (p, i) =>
+      p.number === String(i + 1) &&
+      p.offset >= 0 &&
+      (i === 0 || p.offset > (paragraphs[i - 1]?.offset ?? -1)),
+  );
+  const located = headings.filter((h) => h.offset >= 0);
+  if (!located.length) return undefined;
+  return {
+    headings: located,
+    boundaries: stops,
+    ...(numbered && paragraphs.length ? { paragraphs } : {}),
+  };
+}
+
+/** A guidance entry and the key of the Markdown line it opens on. */
+interface GuidanceLandmark {
+  entry: ActHeading;
+  /** {@link landmarkKey} of a heading's first line, or `#N` for a numbered paragraph. */
+  line: string;
+}
+
+/** A break between parts of a text, set as a row of asterisks or circles ("* *", "o o"), or no text at all. */
+const TEXT_BREAK_RE = /^(?:[^\p{L}\p{N}]|[oοо])*$/iu;
+
+/** A line break inside a paragraph, which Markdown keeps as one. */
+const LINE_BREAK_RE = /<br(?=[\s/>])[^<>]*>/i;
+
+/** A line's visible text with no whitespace, as Markdown and HTML space it differently. */
+function landmarkKey(text: string): string {
+  return landmarkText(text).replace(/\s+/g, '');
+}
+
+/**
+ * A contents table repeats section titles before the text. Work backwards
+ * from the body, consuming each matching line at most once. A markup-only
+ * number cell may become its own line or lead its paragraph's prose.
+ */
+function alignGuidance(markdown: string, landmarks: GuidanceLandmark[], notes: number[]): number[] {
+  const keys = new Map<string, number[]>();
+  const index = (k: string, at: number) => {
+    const list = keys.get(k);
+    if (list) list.push(at);
+    else keys.set(k, [at]);
+  };
+  let at = 0;
+  const noteLines: number[] = [];
+  for (const line of markdown.split('\n')) {
+    const text = landmarkText(stripMarkdownLinks(flattenScriptMarks(withoutImageMarkers(line))));
+    if (text) {
+      index(landmarkKey(text), at);
+      const n = /^(?:\((\d+)\)|(\d+)\.)(?:\s|$)/.exec(text);
+      if (n) index(`#${n[1] ?? n[2]}`, at);
+      if (notes.length && /^\(1\)(?:\s|$)/.test(text)) noteLines.push(at);
+    }
+    at += line.length + 1;
+  }
+  let before = markdown.length;
+  const stops: number[] = [];
+  for (const { entry, line } of landmarks.reverse()) {
+    while ((notes.at(-1) ?? -1) > entry.offset) {
+      notes.pop();
+      while ((noteLines.at(-1) ?? -1) >= before) noteLines.pop();
+      const note = noteLines.pop();
+      if (note !== undefined) {
+        before = note;
+        stops.push(note);
+      }
+    }
+    const list = keys.get(line);
+    while (list?.length && (list.at(-1) ?? 0) >= before) list.pop();
+    entry.offset = list?.pop() ?? -1;
+    if (entry.offset >= 0) before = entry.offset;
+  }
+  return stops.reverse();
 }
 
 // --- Where an act's sections stop (#153) ---
@@ -4028,97 +4278,33 @@ function romanToInt(s: string): number | null {
   return total;
 }
 
-/** True when two numbering tokens denote the same unit (handles Roman ↔ Arabic). */
-function numbersEquivalent(a: string, b: string): boolean {
-  if (a === b) return true;
-  const ra = romanToInt(a);
-  const rb = romanToInt(b);
-  const na = ra ?? (/^\d+$/.test(a) ? Number(a) : null);
-  const nb = rb ?? (/^\d+$/.test(b) ? Number(b) : null);
-  return na !== null && nb !== null && na === nb;
+/** A key two numbering tokens share when they denote the same unit (Roman ↔ Arabic). */
+function unitKey(number: string): string {
+  const value = romanToInt(number) ?? (/^\d+$/.test(number) ? Number(number) : undefined);
+  return value === undefined ? number : `=${value}`;
 }
 
 /**
- * Split a comma-separated selector string into normalized tokens. An annex token
- * that is only the annex keyword, English or the served language's, in any case,
- * names the act's lone unnumbered annex and becomes the empty number that annex
- * carries (#156); any other token left empty is dropped.
+ * An inserted provision's number in neutral form ("21A", "IIIA", "1BIS"), its stem in
+ * group 1. "IC" splits as I and C because IC is no canonical Roman numeral; "IV" is 4.
  */
-function parseTokens(raw: string | undefined, kind: SectionKind, vocabulary: Vocabulary): string[] {
-  if (!raw) return [];
-  const tokens: string[] = [];
-  for (const token of raw.split(',')) {
-    if (kind === 'annex' && vocabulary.annexWord.test(token.trim())) {
-      tokens.push('');
-      continue;
-    }
-    const number = normalizeToken(token, kind, vocabulary);
-    if (number) tokens.push(number);
-  }
-  return tokens;
+const INSERTED_NUMBER_RE = new RegExp(`^(\\d+|[IVXLCDM]+)(?:[A-Z]{1,2}|\\s?${LATIN_SUFFIX})$`, 'i');
+
+/** The whole number of a Roman or Arabic numeral, or undefined when `text` is neither. */
+function wholeNumber(text: string): number | undefined {
+  if (/^\d+$/.test(text)) return Number(text);
+  return text && CANONICAL_ROMAN_RE.test(text) ? (romanToInt(text) ?? undefined) : undefined;
 }
 
-/**
- * Parse a comma-separated `select.paragraphs` string into deduplicated positive
- * decimal paragraph numbers, expanding ascending ranges (`14-16`, `14–16`, `14 - 16`)
- * up to {@link MAX_PARAGRAPH_RANGE} total expanded entries (#280). Inverted,
- * zero-start, or oversized ranges are kept unexpanded as single missed tokens and
- * recorded in `invalidRanges` so callers never trigger unbounded allocation.
- */
-function parseParagraphTokens(raw: string | undefined): {
-  invalidRanges: string[];
-  tokens: string[];
-} {
-  if (!raw) return { tokens: [], invalidRanges: [] };
-  const tokens: string[] = [];
-  const invalidRanges: string[] = [];
-  const seen = new Set<string>();
-  let remainingBudget = MAX_PARAGRAPH_RANGE;
-  for (const piece of raw.split(',')) {
-    const cleaned = piece
-      .trim()
-      .replace(/^paragraph\s+/i, '')
-      .replace(/\.$/, '')
-      .trim();
-    if (!cleaned) continue;
-    const range = /^(\d+)\s*[-–]\s*(\d+)$/.exec(cleaned);
-    if (range) {
-      const start = Number(range[1]);
-      const end = Number(range[2]);
-      const width = end - start + 1;
-      if (
-        !Number.isSafeInteger(start) ||
-        !Number.isSafeInteger(end) ||
-        start < 1 ||
-        end < start ||
-        width > remainingBudget
-      ) {
-        const label = `${range[1]}-${range[2]}`;
-        if (!seen.has(label)) {
-          seen.add(label);
-          tokens.push(label);
-          invalidRanges.push(label);
-        }
-        continue;
-      }
-      remainingBudget -= width;
-      for (let n = start; n <= end; n++) {
-        const key = String(n);
-        if (!seen.has(key)) {
-          seen.add(key);
-          tokens.push(key);
-        }
-      }
-      continue;
-    }
-    const positive = /^0*([1-9]\d*)$/.exec(cleaned);
-    const key = positive?.[1] ?? neutralNumber(cleaned);
-    if (!seen.has(key)) {
-      seen.add(key);
-      tokens.push(key);
-    }
-  }
-  return { tokens, invalidRanges };
+/** The whole number an inserted provision follows: 21 for "21A", 3 for "IIIA". */
+function insertedAfter(number: string): number | undefined {
+  if (wholeNumber(number) !== undefined) return undefined;
+  return wholeNumber(INSERTED_NUMBER_RE.exec(number)?.[1] ?? '');
+}
+
+/** Order of two provisions inserted after the same one: "21A" before "21B" before "21AA". */
+function compareInserted(a: string, b: string): number {
+  return a.length - b.length || (a < b ? -1 : Number(a > b));
 }
 
 /** The select field each kind word names (#195, #280); a section word names none, as no field takes one. */
@@ -4158,11 +4344,27 @@ const KIND_WORD = new RegExp(
   'iu',
 );
 
-/** The kind a word names, or undefined for any other word. */
-function kindOfWord(word: string): WordKind | undefined {
+/** Reads the kind a word names, or undefined for a word that names none. */
+type KindReader = (word: string) => WordKind | undefined;
+
+/** The kind a heading keyword names in any language, or undefined for any other word. */
+function headingWordKind(word: string): WordKind | undefined {
   const groups = KIND_WORD.exec(word)?.groups;
   if (!groups) return undefined;
   return (Object.keys(FIELD_OF_KIND) as WordKind[]).find((kind) => groups[kind] !== undefined);
+}
+
+/** An English kind word, singular, plural, or abbreviated. */
+const ENGLISH_KIND_WORD_RE =
+  /^(?:(?:art|article)s?\.?|chapters?|recitals?|annex(?:es)?|headings?|paragraphs?)$/i;
+
+/** The kind a word names in a citation: a heading keyword, or its English plural or abbreviation. */
+function kindOfWord(word: string): WordKind | undefined {
+  if (/^(?:art|article)s?\.?$/i.test(word)) return 'article';
+  if (/^annexes$/i.test(word)) return 'annex';
+  return headingWordKind(
+    /^(?:chapters|recitals|headings|paragraphs)$/i.test(word) ? word.slice(0, -1) : word,
+  );
 }
 
 /**
@@ -4218,6 +4420,252 @@ function printedHeadingNumber(
   return foldNumber(normalizeToken(text, heading.kind, vocabulary));
 }
 
+// --- Selector grammar (#195, #270, #305) ---
+
+/** A word saying which sub-unit is meant, on its own or before its name ("first subparagraph"). */
+const UNIT_POSITION =
+  '(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|last|introductory)';
+
+/** The sub-units EU texts cite below an article, chapter, annex, or recital. */
+const UNIT_NAME =
+  '(?:(?:(?:sub-?)?(?:paragraph|point|section)|part|indent|sentence|letter|table|appendix|phrase|wording)s?|(?:sub-?)?paras?\\.?)';
+
+/** A sub-unit's name, its position in group 1, up to the end of the word. Sticky. */
+const UNIT_NAME_RE = new RegExp(
+  ` ?(?:(${UNIT_POSITION})(?: ${UNIT_NAME})?|${UNIT_NAME})(?![\\p{L}\\p{N}])`,
+  'iuy',
+);
+
+/** A sub-unit's own label: in parentheses (group 1) or bare (group 2), "1a", "f", "iii", or "aa". Sticky. */
+const UNIT_LABEL_RE =
+  /(?:\((\d+[a-z]{0,2}|[ivxlcdm]+[a-z]?|[a-z]{1,2})\)|(\d+[a-z]{0,2}|[ivxlcdm]+[a-z]?|[a-z]{1,2})(?![\p{L}\p{N}]))/iuy;
+
+/** One decimal level below a number ("1.2", "point 4.1"). Sticky. */
+const UNIT_DECIMAL_RE = /\.\d+/y;
+
+/** Where a provision's own number stops: at its first sub-unit or at a hyphen. */
+const NUMBER_STOP_RE = new RegExp(
+  `[(-]|(?<!\\.)\\.(?=\\d)| (?=(?:${UNIT_POSITION}|${UNIT_NAME})(?![\\p{L}\\p{N}]))`,
+  'giu',
+);
+
+/** Where the number of a heading or paragraph, which takes no sub-unit, stops. */
+const HYPHEN_RE = /-/g;
+
+/** A word and the space after it. Sticky. */
+const LEADING_WORD_RE = /([\p{L}.]+) /uy;
+
+/** A recital number in the parentheses the preamble prints it in. Sticky. */
+const WRAPPED_NUMBER_RE = /\((\d+)\)/y;
+
+/** Run a sticky or global pattern from `at`. */
+function execAt(pattern: RegExp, text: string, at: number): RegExpExecArray | null {
+  pattern.lastIndex = at;
+  return pattern.exec(text);
+}
+
+/**
+ * A provision's number in any form acts print it: "6", "21a", "21 bis", "8.o A", "IV",
+ * "III-A", "A", or a language's word for the first article ("premier").
+ */
+const PROVISION_NUMBER_RE = new RegExp(
+  `^(?:-?(?:\\d\\S*|${ROMAN}(?:[.-]?\\p{L}{1,2})?\\.?|\\p{L}{1,2}\\.?)(?: (?:\\p{L}{1,2}|${LATIN_SUFFIX}))?|${Object.values(
+    HEADING_FORMS,
+  )
+    .flatMap(({ articleOne }) => articleOne ?? [])
+    .join('|')})$`,
+  'iu',
+);
+
+/** True when `text` numbers a provision, a kind word after it aside, or is a lone annex's kind word. */
+function isProvisionNumber(text: string, kindOf: KindReader): boolean {
+  const words = text.split(' ');
+  if (words.length === 1 && kindOf(text) === 'annex') return true;
+  if (words.length > 1 && kindOf(words.at(-1) ?? '')) words.pop();
+  return PROVISION_NUMBER_RE.test(words.join(' '));
+}
+
+/** One provision a selector names: its number, and the sub-units written after it. */
+interface ProvisionReference {
+  /** Last label of an open plural list ("points 4, 5"), which a bare label can continue. */
+  list?: string | undefined;
+  /** The kind word before the number was written out ("Article 6"). */
+  named: boolean;
+  number: string;
+  /** The pinpoint below the number as written ("(1)(f)", " point 4"), or "". */
+  units: string;
+}
+
+/** One item of a selector list: a provision, or two joined by a hyphen, "to", or a dash. */
+interface Citation {
+  from: ProvisionReference;
+  to?: ProvisionReference;
+}
+
+/** True when two sub-unit labels count in the same series: digits, letters, or Roman numerals. */
+function sameSeries(a: string, b: string): boolean {
+  const digits = /^\d/;
+  if (digits.test(a) || digits.test(b)) return digits.test(a) && digits.test(b);
+  return a.length === b.length || [a, b].every((label) => romanToInt(label.toUpperCase()) !== null);
+}
+
+/**
+ * Read sub-unit references from `start`: `(1)(f)`, `(1)-(3)`, `.1`, ` point (f)`,
+ * ` first subparagraph`. `bare` reads one label first, as the next item of a plural
+ * list writes it ("points 4 and 5(a)"). Each step consumes text and none is retried,
+ * so a run of any length is read in one pass.
+ */
+function readUnits(
+  text: string,
+  start: number,
+  bare = false,
+): { end: number; list?: string | undefined } {
+  let end = start;
+  /** Consume a label, or a range of two in one series, and return the last one read. */
+  const label = (at: number): RegExpExecArray | undefined => {
+    const first = execAt(UNIT_LABEL_RE, text, at);
+    if (!first) return undefined;
+    end = UNIT_LABEL_RE.lastIndex;
+    const next = text[end] === '-' ? execAt(UNIT_LABEL_RE, text, end + 1) : null;
+    if (
+      !next ||
+      (first[1] === undefined) !== (next[1] === undefined) ||
+      !sameSeries(first[1] ?? first[2] ?? '', next[1] ?? next[2] ?? '')
+    )
+      return first;
+    end = UNIT_LABEL_RE.lastIndex;
+    return next;
+  };
+  let list: string | undefined;
+  if (bare) {
+    list = label(start)?.[2];
+    if (!list) return { end };
+  }
+  for (;;) {
+    const at = text[end] === ' ' ? end + 1 : end;
+    if (text[at] === '(') {
+      if (label(at)) continue;
+      break;
+    }
+    if (execAt(UNIT_DECIMAL_RE, text, end)) {
+      end = UNIT_DECIMAL_RE.lastIndex;
+      continue;
+    }
+    const name = execAt(UNIT_NAME_RE, text, end);
+    if (!name) break;
+    const after = UNIT_NAME_RE.lastIndex;
+    const own = label(text[after] === ' ' ? after + 1 : after);
+    if (!own && !name[1]) break;
+    if (!own) end = after;
+    list = /s\.?$/i.test(name[0]) ? own?.[2] : undefined;
+  }
+  return { end, list };
+}
+
+/** Kinds whose sub-units a citation can name; a ruling's headings and paragraphs have none. */
+function takesPinpoints(kind: WordKind): boolean {
+  return kind !== 'heading' && kind !== 'paragraph';
+}
+
+/** Kinds an act can number in Roman numerals. */
+function takesRoman(kind: WordKind): boolean {
+  return kind === 'chapter' || kind === 'annex';
+}
+
+/** Read the provision written at `start`, and where it ends, or undefined when none starts there. */
+function readReference(
+  text: string,
+  start: number,
+  kind: WordKind,
+  kindOf: KindReader,
+): (ProvisionReference & { end: number }) | undefined {
+  let at = start;
+  const word = execAt(LEADING_WORD_RE, text, start)?.[1];
+  // "Annex point 4" names a lone annex by its kind word, which then stands for its number.
+  if (
+    word &&
+    kindOf(word) === kind &&
+    !(takesPinpoints(kind) && execAt(UNIT_NAME_RE, text, start + word.length))
+  )
+    at += word.length + 1;
+  const named = at > start;
+  const wrapped = kind === 'recital' ? execAt(WRAPPED_NUMBER_RE, text, at) : null;
+  const stop = wrapped
+    ? WRAPPED_NUMBER_RE.lastIndex
+    : (execAt(takesPinpoints(kind) ? NUMBER_STOP_RE : HYPHEN_RE, text, at)?.index ?? text.length);
+  const number = wrapped?.[1] ?? text.slice(at, stop).trimEnd();
+  if (!number) return undefined;
+  const { end, list } = takesPinpoints(kind) ? readUnits(text, stop) : { end: stop };
+  if (end > stop && !isProvisionNumber(number, kindOf)) return undefined;
+  return { named, number, units: text.slice(stop, end), end, list };
+}
+
+/** Read one item of a list. An item in no known form is one number, looked up as written. */
+function readCitation(text: string, kind: WordKind, kindOf: KindReader): Citation {
+  const from = readReference(text, 0, kind, kindOf);
+  if (from?.end === text.length) return { from };
+  if (from && text[from.end] === '-') {
+    const to = readReference(text, from.end + 1, kind, kindOf);
+    if (to?.end === text.length) return { from, to };
+  }
+  const word = execAt(LEADING_WORD_RE, text, 0)?.[1];
+  const named = word !== undefined && kindOf(word) === kind;
+  return {
+    from: { named, number: named ? text.slice(word.length + 1) : text, units: '' },
+  };
+}
+
+/**
+ * The provisions a selector list of one kind names, split at commas and "and", with
+ * "to" and the en dash read as a hyphen. An item that only names a sub-unit belongs
+ * to the provision before it: "6(1), point (f)" and "6(1) and (2)" are Article 6. A
+ * bare label does too while a plural list is open ("points 4 and 5", which "and"
+ * closes), or when it is a digit below a provision numbered otherwise ("III, point 4
+ * and 5"); any other bare number is a provision of its own ("6(1) and 7").
+ */
+function readCitations(raw: string, kind: WordKind, kindOf: KindReader): Citation[] {
+  const parts = raw
+    .trim()
+    .replace(/\s{2,}|[^\S ]/g, ' ')
+    .replace(/ to | ?[–-] ?/gi, '-')
+    .split(/(,| and )/i);
+  const citations: Citation[] = [];
+  let open: ProvisionReference | undefined;
+  let and = false;
+  for (let i = 0; i < parts.length; i += 2) {
+    if (i > 0 && parts[i - 1] !== ',') and = true;
+    const text = parts[i]?.trim();
+    if (!text) continue;
+    const joined = and;
+    and = false;
+    if (open && takesPinpoints(kind)) {
+      // "(48)" after "(47)(a)" is the next recital, never a paragraph of the one before.
+      const recital = kind === 'recital' && execAt(WRAPPED_NUMBER_RE, text, 0);
+      let run = recital ? undefined : readUnits(text, 0);
+      let separator = joined ? ' and ' : text[0] === '(' ? ', ' : ' ';
+      if (run?.end !== text.length && open.units) {
+        run = readUnits(text, 0, true);
+        const continues =
+          (open.list && run.list && sameSeries(open.list, run.list)) ||
+          (takesRoman(kind) && !/^\d/.test(open.number) && /^\d/.test(text));
+        if (!continues) run = undefined;
+        else if (joined) run.list = undefined;
+        separator = joined ? ' and ' : ', ';
+      }
+      if (run?.end === text.length) {
+        open.units += separator + text;
+        open.list = run.list;
+        continue;
+      }
+    }
+    const citation = readCitation(text, kind, kindOf);
+    citations.push(citation);
+    const last = citation.to ?? citation.from;
+    open = isProvisionNumber(last.number, kindOf) ? last : undefined;
+  }
+  return citations;
+}
+
 /** First word of a two-word number (`21`, `21.`, `8.o`, `8.º`, `III`, `1`). */
 const MULTI_WORD_NUMBER_HEAD_RE = /^(?:\d+(?:\.[oº]?)?|[IVXLCDMΙΧ]+\.?)$/iu;
 
@@ -4225,62 +4673,82 @@ const MULTI_WORD_NUMBER_HEAD_RE = /^(?:\d+(?:\.[oº]?)?|[IVXLCDMΙΧ]+\.?)$/iu;
 const MULTI_WORD_NUMBER_TAIL_RE = /^\p{L}+$/u;
 
 /**
- * A select sent as one string — "Article 4", "Article 21 bis", "Article 21, 21 bis",
- * "21 a artikla", "Artikel 1, 5", "5. cikk", "Annex II", "Anhang" — read as the
- * selectors naming the same sections, or undefined when it has no single reading
- * (#195, #270). Each comma-separated token is a one- or two-word number with a kind
- * word before or after it, a one- or two-word number alone (when another token names
- * the kind), or an annex word alone, which names the act's lone unnumbered annex as
- * `ANNEX`; the kind words must all name the same field. A string naming no kind, a
- * section, or two kinds, or holding a token of any other shape ("Art. 5", "Articles 4",
- * "article:50", "21 bis", "Article 4 of the Regulation", a kind word with no number),
- * has no reading. Blank tokens are dropped, as each field drops them.
+ * One item of a selector string: a one- or two-word number, with a kind word before
+ * it, after it ("5. cikk"), or absent, or an annex word alone, which names the act's
+ * lone unnumbered annex as `ANNEX`. Undefined for any other text.
+ */
+function readNumberedItem(
+  text: string,
+  kindOf: KindReader,
+): { kind: WordKind | undefined; number: string } | undefined {
+  const words = text.split(/\s+/);
+  const first = kindOf(words[0] ?? '');
+  if (words.length === 1) {
+    if (!first) return { kind: undefined, number: text };
+    return first === 'annex' ? { kind: first, number: 'ANNEX' } : undefined;
+  }
+  const last = kindOf(words.at(-1) ?? '');
+  if (first && last) return undefined;
+  if (first) words.shift();
+  else if (last) words.pop();
+  const [head = '', tail] = words;
+  if (
+    words.length > 2 ||
+    (tail !== undefined &&
+      !(MULTI_WORD_NUMBER_HEAD_RE.test(head) && MULTI_WORD_NUMBER_TAIL_RE.test(tail)))
+  )
+    return undefined;
+  return { kind: first ?? last, number: words.join(' ') };
+}
+
+/** Read a string of {@link readCitations} items, or undefined when one is no provision number. */
+function readCitationString(text: string): SectionSelectors | undefined {
+  let kind: WordKind | undefined;
+  for (const [word] of text.matchAll(/[^\s,]+/g)) {
+    kind = kindOfWord(word);
+    if (kind) break;
+  }
+  const field = kind && FIELD_OF_KIND[kind];
+  if (!kind || !field) return undefined;
+  const items: string[] = [];
+  let pinpointed = false;
+  for (const { from, to } of readCitations(text, kind, kindOfWord)) {
+    const ends: string[] = [];
+    for (const reference of to ? [from, to] : [from]) {
+      const item = readNumberedItem(reference.number, kindOfWord);
+      if (!item || (item.kind && item.kind !== kind)) return undefined;
+      if (!isProvisionNumber(item.number, kindOfWord)) return undefined;
+      ends.push(`${item.number}${reference.units}`);
+    }
+    // The kind word keeps "Annex III, point 4, Annex 5" from reading 5 as a point.
+    items.push(`${pinpointed && from.named ? `${kind} ` : ''}${ends.join('-')}`);
+    pinpointed = Boolean((to ?? from).units);
+  }
+  return items.length > 0 ? { [field]: items.join(',') } : undefined;
+}
+
+/**
+ * A select sent as one string — "Article 4", "Article 6(1), point (f)", "Article 21,
+ * 21 bis", "21 a artikla", "Artikel 1, 5", "5. cikk", "Annex II", "Anhang" — read as
+ * the selectors naming the same sections, or undefined when it has no single reading
+ * (#195, #270, #305). Every kind word must name the same field, and one item must
+ * carry one. A comma-separated list of one- or two-word numbers that is no citation
+ * ("Article 6/7") is read as written, for its numbers to be looked up and reported
+ * missed. A string naming no kind, a section alone, two kinds, or trailing prose has
+ * no reading.
  */
 export function readSelectorString(text: string): SectionSelectors | undefined {
+  const cited = readCitationString(text);
+  if (cited) return cited;
   let kind: WordKind | undefined;
   const numbers: string[] = [];
   for (const token of text.split(',')) {
     const trimmed = token.trim().replace(/(\d)\s*[-–]\s*(\d)/g, '$1-$2');
     if (!trimmed) continue;
-    const words = trimmed.split(/\s+/);
-    if (words.length > 3) return undefined;
-    const first = words[0] ?? '';
-    const firstKind = kindOfWord(first);
-    let tokenKind: WordKind | undefined;
-    let numberWords: string[];
-    if (words.length === 1) {
-      if (firstKind && firstKind !== 'annex') return undefined;
-      tokenKind = firstKind;
-      numbers.push(firstKind ? 'ANNEX' : first);
-      numberWords = [];
-    } else {
-      const last = words.at(-1) ?? '';
-      const lastKind = kindOfWord(last);
-      if (firstKind && lastKind) return undefined;
-      if (words.length === 3 && kindOfWord(words[1] ?? '')) return undefined;
-      if (firstKind) {
-        tokenKind = firstKind;
-        numberWords = words.slice(1);
-      } else if (lastKind) {
-        tokenKind = lastKind;
-        numberWords = words.slice(0, -1);
-      } else {
-        numberWords = words;
-      }
-      if (numberWords.length === 1) {
-        numbers.push(numberWords[0] ?? '');
-      } else if (
-        numberWords.length === 2 &&
-        MULTI_WORD_NUMBER_HEAD_RE.test(numberWords[0] ?? '') &&
-        MULTI_WORD_NUMBER_TAIL_RE.test(numberWords[1] ?? '')
-      ) {
-        numbers.push(`${numberWords[0]} ${numberWords[1]}`);
-      } else {
-        return undefined;
-      }
-    }
-    if (tokenKind && kind && tokenKind !== kind) return undefined;
-    kind ??= tokenKind;
+    const item = readNumberedItem(trimmed, headingWordKind);
+    if (!item || (item.kind && kind && item.kind !== kind)) return undefined;
+    kind ??= item.kind;
+    numbers.push(item.number);
   }
   const field = kind && FIELD_OF_KIND[kind];
   return field ? { [field]: numbers.join(',') } : undefined;
@@ -4313,6 +4781,66 @@ export function outermostSections<T extends { chars: number; offset: number }>(
 }
 
 /**
+ * Lookups over a body's headings by kind and number, each table built on its first
+ * use, so a selector list of any length costs one lookup per item.
+ */
+function indexHeadings(content: string, headings: readonly ActHeading[], vocabulary: Vocabulary) {
+  const table = <K, V>(build: (kind: SectionKind) => Map<K, V[]>) => {
+    const tables = new Map<SectionKind, Map<K, V[]>>();
+    return (kind: SectionKind) => {
+      let found = tables.get(kind);
+      if (!found) {
+        found = build(kind);
+        tables.set(kind, found);
+      }
+      return found;
+    };
+  };
+  const push = <K, V>(map: Map<K, V[]>, key: K, value: V) => {
+    const list = map.get(key);
+    if (list) list.push(value);
+    else map.set(key, [value]);
+  };
+  const byNumber = table((kind) => {
+    const map = new Map<string, number[]>();
+    headings.forEach((h, i) => {
+      if (h.kind === kind) push(map, kind === 'paragraph' ? h.number : unitKey(h.number), i);
+    });
+    return map;
+  });
+  const byPrintedNumber = table((kind) => {
+    const map = new Map<string, number[]>();
+    headings.forEach((h, i) => {
+      if (h.kind !== kind || h.number === '') return;
+      const forms = [foldNumber(h.number), printedHeadingNumber(content, h, vocabulary)];
+      for (const form of new Set(forms)) push(map, form, i);
+    });
+    return map;
+  });
+  return {
+    /** Positions of the headings a number names: by value, else by the form the body prints. */
+    locate: (kind: SectionKind, number: string): readonly number[] => {
+      if (kind === 'paragraph') return byNumber(kind).get(number) ?? [];
+      const found = byNumber(kind).get(unitKey(number));
+      if (found || !number) return found ?? [];
+      return byPrintedNumber(kind).get(foldNumber(number)) ?? [];
+    },
+    /** True when a heading carries this very number, whatever value it has as a numeral. */
+    isPrinted: (kind: SectionKind, number: string): boolean =>
+      byPrintedNumber(kind).has(foldNumber(number)),
+    /** The inserted provisions after each whole number, in document order. */
+    insertedNumbers: table((kind) => {
+      const map = new Map<number, { number: string; position: number }[]>();
+      headings.forEach(({ kind: own, number }, position) => {
+        const after = own === kind ? insertedAfter(number) : undefined;
+        if (after !== undefined) push(map, after, { number, position });
+      });
+      return map;
+    }),
+  };
+}
+
+/**
  * Extract the requested sections from the content, in document order. For each
  * requested section, slices from its heading to the next same-or-broader heading,
  * or to the first of `boundaries` past the heading when that comes first (#153).
@@ -4330,10 +4858,135 @@ export function extractSections(
   paragraphs: readonly ActHeading[] = [],
 ): SelectionResult {
   const vocabulary = vocabularyFor(language);
-  const requests: { kind: SectionKind; token: string; descriptor: string }[] = [];
-  const add = (kind: SectionKind, raw: string | undefined, wordLabel: string) => {
-    for (const token of parseTokens(raw, kind, vocabulary)) {
-      requests.push({ kind, token, descriptor: token ? `${wordLabel} ${token}` : wordLabel });
+  const requests: { kind: SectionKind; token: string; descriptor: string; pinpoint?: string }[] =
+    [];
+  const invalidRanges: string[] = [];
+  const pinpoints: string[] = [];
+  let budget = MAX_SELECTION_RANGE;
+  const seenParagraphs = new Set<string>();
+
+  const allHeadings =
+    paragraphs.length === 0
+      ? headings
+      : [...headings, ...paragraphs].sort(
+          (a, b) => a.offset - b.offset || RANK[a.kind] - RANK[b.kind],
+        );
+  const { locate, isPrinted, insertedNumbers } = indexHeadings(content, allHeadings, vocabulary);
+
+  /**
+   * One end of a range: its whole number, its own number when it is an inserted
+   * provision, and its position in the outline, where a missing inserted one would
+   * stand between its neighbours. Undefined when the text numbers no such unit.
+   */
+  const rangeEnd = (kind: WordKind, text: string) => {
+    const written = normalizeToken(text, kind, vocabulary);
+    const arabic = /^\d/.test(written);
+    // A lone C, D, L, or M is the letter of an inserted chapter or annex ("I-C"), never a number.
+    if (!arabic && (!takesRoman(kind) || /^[CDLM]$/.test(written))) return;
+    const at = locate(kind, written)[0];
+    const number = (at === undefined ? undefined : allHeadings[at]?.number) ?? written;
+    const whole = wholeNumber(number);
+    if (whole !== undefined) return { arabic, value: whole, position: at };
+    const value = insertedAfter(number);
+    if (value === undefined) return;
+    const before = insertedNumbers(kind)
+      .get(value)
+      ?.filter((other) => compareInserted(other.number, number) < 0)
+      .at(-1)?.position;
+    const previous = before ?? locate(kind, String(value))[0];
+    return {
+      arabic,
+      value,
+      inserted: number,
+      position: at ?? (previous === undefined ? undefined : previous + 0.5),
+    };
+  };
+  /**
+   * The provisions between two ends, with the inserted ones the outline lists between
+   * them, or undefined when the ends are not numbers of one system. Empty when the
+   * range is inverted, starts at zero, or passes the expansion budget.
+   */
+  const expandRange = (kind: WordKind, first: string, last: string): string[] | undefined => {
+    const start = rangeEnd(kind, first);
+    const end = rangeEnd(kind, last);
+    if (!start || !end || start.arabic !== end.arabic) return undefined;
+    const width = end.value - start.value + 1;
+    const from = start.position ?? Number.NEGATIVE_INFINITY;
+    const to = end.position ?? Number.POSITIVE_INFINITY;
+    if (!Number.isSafeInteger(end.value) || start.value < 1 || width < 1 || width > budget)
+      return [];
+    if (width === 1 && from > to) return [];
+    const inserted = insertedNumbers(kind);
+    const tokens: string[] = [];
+    for (let n = start.value; n <= end.value && tokens.length <= budget; n++) {
+      tokens.push((n === start.value && start.inserted) || String(n));
+      if (n === end.value && !end.inserted) break;
+      for (const { number, position } of inserted.get(n) ?? [])
+        if (position > from && position < to) tokens.push(number);
+    }
+    if (end.inserted && end.inserted !== start.inserted) tokens.push(end.inserted);
+    return tokens.length <= budget ? tokens : [];
+  };
+
+  // A field takes English kind words and those of the language served.
+  const kindOf: KindReader = (word) =>
+    ENGLISH_KIND_WORD_RE.test(word) || vocabulary.selectorWord.test(word)
+      ? kindOfWord(word)
+      : undefined;
+  const add = (kind: WordKind, raw: string | undefined, label: string) => {
+    if (!raw) return;
+    const emit = (token: string, pinpoint?: string) => {
+      if (kind === 'paragraph') {
+        if (seenParagraphs.has(token)) return;
+        seenParagraphs.add(token);
+      }
+      requests.push({
+        kind,
+        token,
+        descriptor: token ? `${label} ${token}` : label,
+        ...(pinpoint ? { pinpoint } : {}),
+      });
+    };
+    const written = ({ number, units }: ProvisionReference) => number + units;
+    const pinpointOf = (reference: ProvisionReference) =>
+      reference.units ? written(reference) : undefined;
+    for (const { from, to } of readCitations(raw, kind, kindOf)) {
+      const whole = to ? `${written(from)}-${written(to)}` : written(from);
+      // A number the act prints as written comes before any reading of it as a range or pinpoint.
+      const exact = normalizeToken(whole, kind, vocabulary);
+      if (kind !== 'paragraph' && whole !== from.number && isPrinted(kind, exact)) {
+        emit(exact);
+        continue;
+      }
+      const range = to && expandRange(kind, from.number, to.number);
+      if (range) {
+        if (range.length === 0) {
+          invalidRanges.push(whole);
+          emit(whole);
+          continue;
+        }
+        budget -= range.length;
+        const last = range.length - 1;
+        range.forEach((token, i) => {
+          if (last === 0) emit(token, from.units || to.units ? whole : undefined);
+          else if (i === 0) emit(token, pinpointOf(from));
+          else emit(token, i === last ? pinpointOf(to) : undefined);
+        });
+        continue;
+      }
+      // What is no range is one hyphenated number ("21-A", "I-C").
+      const provision = to ? { ...to, number: `${written(from)}-${to.number}` } : from;
+      if (kind === 'annex' && vocabulary.annexWord.test(provision.number)) {
+        emit('', pinpointOf(provision));
+        continue;
+      }
+      const token = normalizeToken(provision.number, kind, vocabulary);
+      if (token) {
+        emit(
+          kind === 'paragraph' ? token.replace(/^0+(?=[1-9])/, '') : token,
+          pinpointOf(provision),
+        );
+      }
     }
   };
   add('article', selectors.articles, 'Article');
@@ -4341,12 +4994,7 @@ export function extractSections(
   add('recital', selectors.recitals, 'Recital');
   add('annex', selectors.annexes, 'ANNEX');
   add('heading', selectors.headings, 'Heading');
-  const { tokens: paragraphTokens, invalidRanges: invalidParagraphRanges } = parseParagraphTokens(
-    selectors.paragraphs,
-  );
-  for (const token of paragraphTokens) {
-    requests.push({ kind: 'paragraph', token, descriptor: `Paragraph ${token}` });
-  }
+  add('paragraph', selectors.paragraphs, 'Paragraph');
   if (selectors.operative_part) {
     requests.push({
       kind: 'operative_part',
@@ -4355,76 +5003,19 @@ export function extractSections(
     });
   }
 
-  const allHeadings =
-    paragraphs.length === 0
-      ? headings
-      : [...headings, ...paragraphs].sort(
-          (a, b) => a.offset - b.offset || RANK[a.kind] - RANK[b.kind],
-        );
-
-  const paragraphIndices =
-    paragraphTokens.length > 0
-      ? (() => {
-          const map = new Map<string, number[]>();
-          for (let i = 0; i < allHeadings.length; i++) {
-            const h = allHeadings[i];
-            if (h?.kind !== 'paragraph') continue;
-            const list = map.get(h.number);
-            if (list) list.push(i);
-            else map.set(h.number, [i]);
-          }
-          return map;
-        })()
-      : undefined;
-
   const matched: { descriptor: string; offset: number; end: number }[] = [];
   const missed: string[] = [];
   const duplicateEntries: { firstOffset: number; entry: DuplicateSelectionMatch }[] = [];
   const seenDuplicates = new Set<string>();
-  const printedCache: (string | undefined)[] = new Array(allHeadings.length);
-  const printedOf = (idx: number): string => {
-    let cached = printedCache[idx];
-    if (cached === undefined) {
-      const h = allHeadings[idx];
-      cached = h ? printedHeadingNumber(content, h, vocabulary) : '';
-      printedCache[idx] = cached;
-    }
-    return cached;
-  };
-
   for (const req of requests) {
-    const matchIndices: number[] = [];
-    if (req.kind === 'paragraph') {
-      const hits = paragraphIndices?.get(req.token);
-      if (hits) matchIndices.push(...hits);
-    } else {
-      for (let i = 0; i < allHeadings.length; i++) {
-        const h = allHeadings[i];
-        if (h && h.kind === req.kind && numbersEquivalent(h.number, req.token)) {
-          matchIndices.push(i);
-        }
-      }
-      if (matchIndices.length === 0 && req.token) {
-        const reqFolded = foldNumber(req.token);
-        for (let i = 0; i < allHeadings.length; i++) {
-          const h = allHeadings[i];
-          if (
-            h &&
-            h.kind === req.kind &&
-            h.number !== '' &&
-            (foldNumber(h.number) === reqFolded || printedOf(i) === reqFolded)
-          ) {
-            matchIndices.push(i);
-          }
-        }
-      }
-    }
+    const matchIndices = locate(req.kind, req.token);
     const idx = matchIndices[0] ?? -1;
     const heading = idx === -1 ? undefined : allHeadings[idx];
     if (!heading) {
       missed.push(req.descriptor);
       continue;
     }
+    if (req.pinpoint) pinpoints.push(`For "${req.pinpoint}", selected the whole ${heading.label}.`);
     if (matchIndices.length > 1) {
       const dupKey = `${req.kind}:${heading.offset}`;
       if (!seenDuplicates.has(dupKey)) {
@@ -4447,7 +5038,7 @@ export function extractSections(
       }
     }
     const start = heading.offset;
-    const rank = RANK[req.kind];
+    const rank = heading.level ?? RANK[req.kind];
     let end = boundaries.find((at) => at > start) ?? content.length;
     for (const stop of rankedBoundaries) {
       if (stop.offset > start && stop.rank <= rank) {
@@ -4457,7 +5048,7 @@ export function extractSections(
     }
     for (let j = idx + 1; j < allHeadings.length; j++) {
       const next = allHeadings[j];
-      if (next && RANK[next.kind] <= rank) {
+      if (next && (next.level ?? RANK[next.kind]) <= rank) {
         end = Math.min(end, next.offset);
         break;
       }
@@ -4491,6 +5082,7 @@ export function extractSections(
     missed,
     sections,
     ...(duplicateMatches.length > 0 ? { duplicateMatches } : {}),
-    ...(invalidParagraphRanges.length > 0 ? { invalidParagraphRanges } : {}),
+    ...(invalidRanges.length > 0 ? { invalidRanges } : {}),
+    ...(pinpoints.length > 0 ? { pinpoints } : {}),
   };
 }

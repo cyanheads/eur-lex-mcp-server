@@ -1526,10 +1526,19 @@ ${strip(PACKAGE_ANNEX)}
       expect(second).toEqual(pristine);
       expect(mockFetch).toHaveBeenCalledTimes(1);
 
-      // HTML and legislation Markdown carry no cached paragraphs.
+      // Case-law paging also needs the HTML landmarks (#303).
       const asHtml = await service.fetchContent('62012CJ0131', 'EN', 'html', createMockContext());
-      expect(asHtml).not.toHaveProperty('paragraphs');
-      expect(asHtml).not.toHaveProperty('rankedBoundaries');
+      expect(asHtml.paragraphs?.map((p) => p.number)).toEqual(['1', '3', '14', '100']);
+      expect(asHtml.rankedBoundaries?.length).toBeGreaterThan(0);
+      asHtml.paragraphs?.pop();
+      const htmlAgain = await service.fetchContent(
+        '62012CJ0131',
+        'EN',
+        'html',
+        createMockContext(),
+      );
+      expect(htmlAgain.paragraphs).toHaveLength(4);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
 
       // retainedChars includes paragraph strings: a body just below 16M chars whose
       // paragraph labels push it over 16M must not be stored in the cache.
@@ -1770,6 +1779,89 @@ ${strip(PACKAGE_ANNEX)}
   });
 
   // --- #278: empty HTTP 202 throttling across HTML, Markdown, XML, zip package, and 300 parts ---
+
+  describe('legislation summaries (#313)', () => {
+    const WORK =
+      'http://publications.europa.eu/resource/cellar/f8cbf7ae-568a-4ba0-9e77-b2f9d5de95c3';
+    const SUMMARY_ACCEPT =
+      'application/xhtml+xml;type=xhtml5, application/xhtml+xml;q=0.9, text/html;q=0.8';
+    /** Excerpt of the English page of that summary (2026-12-29), the markup of the older ones. */
+    const OLDER_PAGE = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head><title>Refunds to non-EEC taxable persons</title><style type="text/css">ul.none { list-style: none; }</style></head>
+<body>
+   <p class="ti-main">Refunds to non-EEC taxable persons (13th VAT Directive)</p>
+   <p class="ti-section">SUMMARY</p>
+   <p class="normal">These refunds must not be made on more favourable conditions than those made to taxable persons established in the EEC.</p>
+   <table border="1"><col width="50%"/><col width="50%"/><tbody>
+      <tr><td valign="top"><p class="ti-col">Act</p></td><td valign="top"><p class="ti-col">Entry into force - Date of expiry</p></td></tr>
+      <tr><td valign="top"><p class="cell">Directive No <a href="http://publications.europa.eu/resource/celex/31986L0560">86/560/EEC</a></p></td><td valign="top"><p class="cell">11.12.1986</p></td></tr>
+   </tbody></table>
+   <p class="lastmod">Last updated: 31.08.2006</p>
+</body>
+</html>`;
+
+    /** CELLAR's negotiation: 404 unless the request names the media type the page is held as. */
+    const holds = (mediaType: string, languages: readonly string[], page = OLDER_PAGE) =>
+      mockFetch.mockImplementation((_url: string, init: { headers: Record<string, string> }) => {
+        const { Accept = '', 'Accept-Language': language = '' } = init.headers;
+        const accepted = Accept.split(',').map((range) => range.trim().replace(/;q=[\d.]+$/, ''));
+        return Promise.resolve(
+          accepted.includes(mediaType) && languages.includes(language)
+            ? new Response(page, { headers: { 'Content-Type': `${mediaType};charset=UTF-8` } })
+            : new Response('does not hold a content datastream', { status: 404 }),
+        );
+      });
+
+    it.each(['application/xhtml+xml;type=xhtml5', 'application/xhtml+xml', 'text/html'])(
+      'reads a summary held as %s in one request',
+      async (mediaType) => {
+        holds(mediaType, ['eng']);
+        const result = await makeService().fetchSummary(
+          WORK,
+          'EN',
+          'markdown',
+          createMockContext(),
+        );
+        expect(result).toMatchObject({ contentAvailable: true, language: 'EN' });
+        expect(result.languageFallback).toBeUndefined();
+        for (const text of [
+          'Refunds to non-EEC taxable persons (13th VAT Directive)',
+          'These refunds must not be made on more favourable conditions',
+          '| Act | Entry into force - Date of expiry |',
+          '| Directive No [86/560/EEC](http://publications.europa.eu/resource/celex/31986L0560) | 11.12.1986 |',
+          'Last updated: 31.08.2006',
+        ])
+          expect(result.content).toContain(text);
+        expect(result.content).not.toMatch(/list-style|<\/?[a-z]/);
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+        expect(headersOf(mockFetch.mock.calls[0]).Accept).toBe(SUMMARY_ACCEPT);
+      },
+    );
+
+    it('falls back to English in a language an older summary lacks', async () => {
+      holds('text/html', ['deu', 'eng', 'spa', 'fra']);
+      const result = await makeService().fetchSummary(WORK, 'IT', 'html', createMockContext());
+      expect(result).toMatchObject({
+        contentAvailable: true,
+        content: OLDER_PAGE,
+        language: 'EN',
+        languageFallback: 'Requested language IT unavailable; returned English content.',
+      });
+      expect(mockFetch.mock.calls.map((c) => headersOf(c)['Accept-Language'])).toEqual([
+        'ita',
+        'eng',
+      ]);
+    });
+
+    it('refuses a challenge page served as text/html', async () => {
+      holds('text/html', ['eng'], AWS_WAF_CHALLENGE_HTML);
+      await expect(
+        makeService().fetchSummary(WORK, 'EN', 'markdown', createMockContext()),
+      ).rejects.toMatchObject({ data: { reason: 'content_challenge', workUri: WORK } });
+    });
+  });
 
   describe('empty HTTP 202 throttling (#278)', () => {
     const FMX4 = 'application/xml;type=fmx4';

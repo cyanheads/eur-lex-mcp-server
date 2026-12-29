@@ -8,9 +8,9 @@
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
+import { BEST_EFFORT_READ_TIMEOUT_MS, isDegradableCellarError } from './cellar-read.js';
 import { CellarSparqlService } from './cellar-sparql-service.js';
 import { isSafeSparqlIri } from './eli-resolution.js';
-import { BEST_EFFORT_READ_TIMEOUT_MS, isDegradableCellarError } from './relation-traversal.js';
 import { queryRequestChunks } from './request-chunks.js';
 import type { SparqlBinding } from './types.js';
 
@@ -35,7 +35,7 @@ export interface LegislativeProcedure extends LegislativeProcedureSummary {
   withdrawal_date?: string;
 }
 
-/** Procedures of one act work, with whether the replica lacked its CELEX (#299). */
+/** Procedures of one act, with a warning for a missing CELEX or dossier reference. */
 export interface LegislativeProceduresResult {
   partialMetadata: boolean;
   procedures: LegislativeProcedure[];
@@ -43,7 +43,11 @@ export interface LegislativeProceduresResult {
 
 /** Outcome of reading a page of works' procedures best-effort: a map by work URI, or unread on CELLAR failure. */
 export type LegislativeProceduresBatchRead =
-  | { kind: 'read'; proceduresByWork: Map<string, LegislativeProcedureSummary[]> }
+  | {
+      kind: 'read';
+      proceduresByWork: Map<string, LegislativeProcedureSummary[]>;
+      partialWorks: Set<string>;
+    }
   | { kind: 'unread' };
 
 /** The variable each status flag aggregates into, and the status it sets. */
@@ -66,9 +70,30 @@ const STORED_REFERENCE = /^(\d{4})\/([0-9A-Z]+)\/([A-Z]+)$/;
  * writes it (`2011/341A(COD)`). Any other shape — already cited (`2010/2001(BUD)`),
  * or with no type (`2008/0073/`) — is returned verbatim.
  */
-function citedReference(stored: string): string {
+export function citedReference(stored: string): string {
   const match = STORED_REFERENCE.exec(stored);
   return match ? `${match[1]}/${match[2]}(${match[3]})` : stored;
+}
+
+/**
+ * A linked interinstitutional dossier without its reference (#302). The alias
+ * survives on partial records, but drops the procedure type, so it can signal
+ * missing data only. A dossier a replica has not loaded yet holds only its
+ * `cdm:dossier` class and a modification date: a loaded one always has an alias
+ * (none of 40,860 lacked one on a complete replica, 2026-12-29). Virtuoso
+ * miscorrelates EXISTS in grouped batch queries.
+ * Join the evidence explicitly before grouping.
+ */
+export function partialDossierPattern(procedure: string): string {
+  return `OPTIONAL { ${procedure} cdm:procedure_code_interinstitutional_reference_procedure ?procedureRef . }
+  OPTIONAL { ${procedure} a ?_procedureType . FILTER(?_procedureType = cdm:procedure_code_interinstitutional) }
+  OPTIONAL {
+    ${procedure} <http://www.w3.org/2002/07/owl#sameAs> ?_procedureAlias .
+    FILTER(STRSTARTS(STR(?_procedureAlias), "http://publications.europa.eu/resource/procedure/"))
+  }
+  OPTIONAL { ${procedure} a ?_dossierType . FILTER(?_dossierType = cdm:dossier) }
+  OPTIONAL { ${procedure} <http://www.w3.org/2002/07/owl#sameAs> ?_dossierAlias . }
+  BIND(IF(!BOUND(?procedureRef) && (BOUND(?_procedureType) || BOUND(?_procedureAlias) || (BOUND(?_dossierType) && !BOUND(?_dossierAlias))), 1, 0) AS ?_partial)`;
 }
 
 /**
@@ -131,7 +156,7 @@ export async function fetchLegislativeProcedures(
   ctx: Context,
 ): Promise<LegislativeProceduresResult> {
   const query = `
-SELECT ?procedureRef ?hasCelex ?adopted ?withdrawn ?pending ?notAdopted ?withdrawalDate ?adoptedActs WHERE {
+SELECT ?procedureRef ?hasCelex ?adopted ?withdrawn ?pending ?notAdopted ?withdrawalDate ?adoptedActs ?partialDossier WHERE {
   {
     VALUES ?work { <${actWork}> }
     BIND(IF(EXISTS { ?work cdm:resource_legal_id_celex ?_c . }, 1, 0) AS ?hasCelex)
@@ -139,6 +164,7 @@ SELECT ?procedureRef ?hasCelex ?adopted ?withdrawn ?pending ?notAdopted ?withdra
   UNION
   {
     SELECT ?procedureRef
+      (MAX(?_partial) AS ?partialDossier)
       (MAX(STR(?adoptedFlag)) AS ?adopted)
       (MAX(STR(?withdrawnFlag)) AS ?withdrawn)
       (MAX(STR(?pendingFlag)) AS ?pending)
@@ -155,7 +181,7 @@ SELECT ?procedureRef ?hasCelex ?adopted ?withdrawn ?pending ?notAdopted ?withdra
           { ?procedure cdm:dossier_initiated_by_act_preparatory <${actWork}> . }
         }
       }
-      ?procedure cdm:procedure_code_interinstitutional_reference_procedure ?procedureRef .
+      ${partialDossierPattern('?procedure')}
       OPTIONAL { ?procedure cdm:dossier_adopted-proposal ?adoptedFlag . }
       OPTIONAL { ?procedure cdm:dossier_withdrawn-proposal ?withdrawnFlag . }
       OPTIONAL { ?procedure cdm:dossier_pending-proposal ?pendingFlag . }
@@ -173,6 +199,7 @@ SELECT ?procedureRef ?hasCelex ?adopted ?withdrawn ?pending ?notAdopted ?withdra
   const procedures: LegislativeProcedure[] = [];
   for (const b of await svc.query(query, ctx)) {
     if (CellarSparqlService.bindingValue(b, 'hasCelex') === '0') partialMetadata = true;
+    if (CellarSparqlService.bindingValue(b, 'partialDossier') === '1') partialMetadata = true;
     const stored = CellarSparqlService.bindingValue(b, 'procedureRef');
     if (!stored) continue;
     const { status, isWithdrawn } = readStatusFlags(b);
@@ -206,6 +233,7 @@ function batchedProceduresQuery(actWorks: readonly string[]): string {
   const values = actWorks.map((uri) => `<${uri}>`).join(' ');
   return `
 SELECT ?actWork ?procedureRef
+  (MAX(?_partial) AS ?partialDossier)
   (MAX(STR(?adoptedFlag)) AS ?adopted)
   (MAX(STR(?withdrawnFlag)) AS ?withdrawn)
   (MAX(STR(?pendingFlag)) AS ?pending)
@@ -221,7 +249,7 @@ WHERE {
       { ?procedure cdm:dossier_initiated_by_act_preparatory ?actWork . }
     }
   }
-  ?procedure cdm:procedure_code_interinstitutional_reference_procedure ?procedureRef .
+  ${partialDossierPattern('?procedure')}
   OPTIONAL { ?procedure cdm:dossier_adopted-proposal ?adoptedFlag . }
   OPTIONAL { ?procedure cdm:dossier_withdrawn-proposal ?withdrawnFlag . }
   OPTIONAL { ?procedure cdm:dossier_pending-proposal ?pendingFlag . }
@@ -246,7 +274,8 @@ export async function fetchLegislativeProceduresBatch(
   ctx: Context,
 ): Promise<LegislativeProceduresBatchRead> {
   const safeWorks = [...new Set(actWorks.filter(isSafeSparqlIri))];
-  if (safeWorks.length === 0) return { kind: 'read', proceduresByWork: new Map() };
+  const partialWorks = new Set<string>();
+  if (safeWorks.length === 0) return { kind: 'read', proceduresByWork: new Map(), partialWorks };
 
   let bindings: SparqlBinding[];
   try {
@@ -265,6 +294,9 @@ export async function fetchLegislativeProceduresBatch(
   const proceduresByWork = new Map<string, LegislativeProcedureSummary[]>();
   for (const b of bindings) {
     const actWork = CellarSparqlService.bindingValue(b, 'actWork');
+    if (actWork && CellarSparqlService.bindingValue(b, 'partialDossier') === '1') {
+      partialWorks.add(actWork);
+    }
     const stored = CellarSparqlService.bindingValue(b, 'procedureRef');
     if (!actWork || !stored) continue;
     const { status } = readStatusFlags(b);
@@ -280,5 +312,5 @@ export async function fetchLegislativeProceduresBatch(
   }
   for (const list of proceduresByWork.values()) list.sort(compareByReference);
 
-  return { kind: 'read', proceduresByWork };
+  return { kind: 'read', proceduresByWork, partialWorks };
 }

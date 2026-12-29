@@ -21,11 +21,11 @@
 
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import { isDegradableCellarError } from './cellar-read.js';
 import { CellarSparqlService } from './cellar-sparql-service.js';
 import { CELEX_ALIAS_NAMESPACE, decodeCelexAlias } from './eli-resolution.js';
-import { isDegradableCellarError } from './relation-traversal.js';
 import type { SparqlBinding } from './types.js';
-import { canonicalAliasPattern, isCanonicalRow, resolveCelexWorks } from './work-resolution.js';
+import { canonicalAliasPattern, isCanonicalRow, resolveRequestedCelex } from './work-resolution.js';
 
 /** The namespace CELLAR mints its own resources in, in the `http` form it stores. */
 const CELLAR_NAMESPACE = 'http://publications.europa.eu/resource/cellar/';
@@ -42,8 +42,8 @@ export function isCellarWorkUri(uri: string): boolean {
 }
 
 type TraversalSource =
-  | { kind: 'direct' | 'unverified'; celex?: string; multipleCelex?: boolean }
-  | { kind: 'redirect'; celex: string; target: string };
+  | { kind: 'direct' | 'unverified'; celex?: string; multipleCelex?: boolean; notice?: string }
+  | { kind: 'redirect'; celex: string; target: string; notice?: string };
 
 /**
  * Read at most two CELEX before joining aliases. A second CELEX makes the
@@ -109,10 +109,11 @@ export async function traversalSource(
     if (values.size !== 1) return { kind: 'direct', multipleCelex: true };
     identityCelex = celex;
     if (!bare || rows.some(isCanonicalRow)) return { kind: 'direct', celex };
-    const target = (await resolveCelexWorks(bounded, [celex], ctx)).get(celex);
+    const { works, notice } = await resolveRequestedCelex(bounded, [celex], ctx);
+    const target = works.get(celex);
     return target && target !== work
-      ? { kind: 'redirect', celex, target }
-      : { kind: 'direct', celex };
+      ? { kind: 'redirect', celex, target, ...(notice ? { notice } : {}) }
+      : { kind: 'direct', celex, ...(notice ? { notice } : {}) };
   } catch (error) {
     if (!isDegradableCellarError(error, ctx.signal) || error.name === 'AbortError') throw error;
     return { kind: 'unverified', ...(identityCelex ? { celex: identityCelex } : {}) };

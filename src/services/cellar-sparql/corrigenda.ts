@@ -12,8 +12,8 @@ import {
   EURLEX_LANGUAGE_BY_AUTHORITY_CODE,
   type EurLexLanguage,
 } from '@/services/eurlex-content/eurlex-content-service.js';
+import { BEST_EFFORT_READ_TIMEOUT_MS, isDegradableCellarError } from './cellar-read.js';
 import { CellarSparqlService } from './cellar-sparql-service.js';
-import { BEST_EFFORT_READ_TIMEOUT_MS, isDegradableCellarError } from './relation-traversal.js';
 import { cellarDate } from './sort-window.js';
 import type { SparqlBinding } from './types.js';
 

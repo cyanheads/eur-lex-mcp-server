@@ -9,6 +9,7 @@
 
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { ENG_LANGUAGE_URI } from './cdm-labels.js';
+import { SOURCE_CELEX_MAX_LENGTH } from './cellar-read.js';
 import { CellarSparqlService } from './cellar-sparql-service.js';
 import {
   CELEX_PATTERN,
@@ -19,7 +20,6 @@ import {
   isCelexYear,
   lastCelexYear,
 } from './eli-resolution.js';
-import { SOURCE_CELEX_MAX_LENGTH } from './relation-traversal.js';
 import { queryRequestChunks } from './request-chunks.js';
 import { TITLE_MATCH } from './search-phrase.js';
 import {

@@ -86,15 +86,21 @@ export interface MarkdownBody {
 export function convertBody(html: string): MarkdownBody {
   const root = parse(html, { comment: false });
   stripChrome(root);
-  const body = root.querySelector('body') ?? root;
-  tagDataTables(body);
-  const imagesNotShown = markDataImages(body);
-  markScriptRuns(body);
-  expandDataTables(body);
-  flattenLayoutTables(body);
-  joinConsolidatedLabels(body);
+  // CELLAR can concatenate complete Word exports (#309). Keep their order
+  // and translate each body once, even if a fragment contains a nested body.
+  const bodies = root.querySelectorAll('body').filter((body) => !body.parentNode?.closest('body'));
+  let imagesNotShown = 0;
   const blocks: string[] = [];
-  translateBlocks(body, createTableConverter(), blocks);
+  const converter = createTableConverter();
+  for (const body of bodies.length ? bodies : [root]) {
+    tagDataTables(body);
+    imagesNotShown += markDataImages(body);
+    markScriptRuns(body);
+    expandDataTables(body);
+    flattenLayoutTables(body);
+    joinConsolidatedLabels(body);
+    translateBlocks(body, converter, blocks);
+  }
   return { imagesNotShown, markdown: blocks.join('\n\n').trim() };
 }
 

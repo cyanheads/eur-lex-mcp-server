@@ -393,6 +393,7 @@ describe('verifyNoticeWork, resolveCelexViaNotice, and combineUncheckedDisclosur
     ]);
     expect(await verifyNoticeWork({ query: copyQuery }, WORK_COPY, '62025CC0391_1', ctx)).toEqual({
       kind: 'miss',
+      otherCelex: true,
     });
 
     const sumQuery = vi.fn(async () => [{ work: iri(WORK_SUM), hasAlias: lit('1') }]);

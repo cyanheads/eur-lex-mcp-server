@@ -13,9 +13,11 @@ import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { eurlex_document_resource } from '@/mcp-server/resources/definitions/eurlex-document.resource.js';
 import { eurlex_document_relations_resource } from '@/mcp-server/resources/definitions/eurlex-document-relations.resource.js';
+import { eurlex_get_cases } from '@/mcp-server/tools/definitions/eurlex-get-cases.tool.js';
 import { eurlex_get_document } from '@/mcp-server/tools/definitions/eurlex-get-document.tool.js';
 import { eurlex_get_relations } from '@/mcp-server/tools/definitions/eurlex-get-relations.tool.js';
 import { eurlex_lookup_celex } from '@/mcp-server/tools/definitions/eurlex-lookup-celex.tool.js';
+import { eurlex_search_documents } from '@/mcp-server/tools/definitions/eurlex-search-documents.tool.js';
 import { initCellarSparqlService } from '@/services/cellar-sparql/cellar-sparql-service.js';
 import { initEurLexContentService } from '@/services/eurlex-content/eurlex-content-service.js';
 import { AWS_WAF_CHALLENGE_HTML } from '../fixtures/aws-waf-challenge.js';
@@ -311,6 +313,341 @@ describe('#296 newly published act partial SPARQL replica fallback (full-stack s
       expect(lookup.structuredContent).toMatchObject({ found: false });
       expect(noticeRequests).toEqual([]);
     });
+  });
+
+  describe('copy-only CELEX hits (#304)', () => {
+    const id = '62024CJ0553';
+    const copy =
+      'http://publications.europa.eu/resource/cellar/03d19506-f868-11f1-a9c0-01aa75ed71a1';
+    const main =
+      'http://publications.europa.eu/resource/cellar/f97859e3-f867-11f1-a9c0-01aa75ed71a1';
+    let verified: Row;
+    let selected: Row;
+
+    beforeEach(() => {
+      selected = {
+        celexNumber: lit(id),
+        work: iri(copy),
+        title: lit('Copy title'),
+        doNotIndex: lit('1'),
+      };
+      verified = { work: iri(main), hasAlias: lit('0') };
+      noticeHandler = () =>
+        new Response(
+          `<NOTICE type="identifier"><URI><VALUE>${main}</VALUE><TYPE>cellar</TYPE></URI><SAMEAS><URI><VALUE>http://publications.europa.eu/resource/celex/${id}</VALUE><TYPE>celex</TYPE><IDENTIFIER>${id}</IDENTIFIER></URI></SAMEAS></NOTICE>`,
+        );
+      sparqlHandler = (q) => {
+        if (q.includes('?hasAlias')) return sparqlJson([verified]);
+        if (q.includes('GROUP BY ?celexNumber')) {
+          return sparqlJson([
+            { celex: lit(id), pageWork: iri(copy), work: iri(copy) },
+            { celex: lit('62012CJ0131') },
+          ]);
+        }
+        if (q.includes('?canonicalAlias') && q.includes('?celexNumber')) {
+          return sparqlJson([selected]);
+        }
+        if (q.includes('?ownCelex')) return sparqlJson([{ ownCelex: lit(id) }]);
+        return sparqlJson([]);
+      };
+    });
+
+    it('characterization: a flag alone never displaces the matching CELEX alias', async () => {
+      selected.canonicalAlias = iri(`http://publications.europa.eu/resource/celex/${id}`);
+      const lookup = await runToolContract(eurlex_lookup_celex, { identifier: id });
+      expect(lookup.structuredContent).toMatchObject({ found: true, work_uri: copy });
+      expect(noticeRequests).toHaveLength(0);
+    });
+
+    it('verifies a copy once per detail request, never carrying over its title', async () => {
+      const expected = { work_uri: main, notice: expect.stringMatching(/not finished loading/i) };
+      const lookup = await runToolContract(eurlex_lookup_celex, { identifier: id });
+      const doc = await runToolContract(eurlex_get_document, {
+        celex_number: id,
+        content_mode: 'metadata_only',
+      });
+      const rel = await runToolContract(eurlex_get_relations, {
+        celex_number: id,
+        relation_types: ['interprets'],
+      });
+      for (const result of [lookup, doc, rel]) {
+        expect(result.structuredContent).toMatchObject(expected);
+        expect(contentText(result)).toContain('not finished loading');
+        expect(contentText(result)).not.toContain('Copy title');
+      }
+      for (const response of [
+        await readDocResource(`eurlex://document/${id}`),
+        await readRelResource(`eurlex://document/${id}/relations`),
+      ]) {
+        expect(JSON.parse(response.result?.contents[0]?.text ?? '{}')).toMatchObject(expected);
+      }
+      expect(noticeRequests).toHaveLength(5);
+      expect(sparqlQueries.filter((q) => q.includes('cdm:do_not_index'))).toHaveLength(5);
+    });
+
+    it.each([404, 200, 202])(
+      'retains a copy with a warning on a failed check (%i)',
+      async (status) => {
+        if (status !== 200) noticeHandler = () => new Response('', { status });
+        verified.ownCelex = lit('62024CJ0554');
+        const lookup = await runToolContract(eurlex_lookup_celex, { identifier: id });
+        expect(lookup.structuredContent).toMatchObject({
+          found: true,
+          work_uri: copy,
+          notice: expect.stringContaining('copy'),
+        });
+        expect(contentText(lookup)).toContain('copy');
+        expect(noticeRequests).toHaveLength(1);
+      },
+    );
+
+    /** Every surface that reads one CELEX, as its answer and the text a caller sees. */
+    const surfaces: Record<string, () => Promise<{ answer: unknown; text: string }>> = {
+      eurlex_lookup_celex: () => tool(eurlex_lookup_celex, { identifier: id }),
+      eurlex_get_document: () =>
+        tool(eurlex_get_document, { celex_number: id, content_mode: 'metadata_only' }),
+      eurlex_get_relations: () =>
+        tool(eurlex_get_relations, { celex_number: id, relation_types: ['interprets'] }),
+      'the document resource': () => resource(readDocResource, `eurlex://document/${id}`),
+      'the relations resource': () =>
+        resource(readRelResource, `eurlex://document/${id}/relations`),
+    };
+    async function tool(
+      definition: Parameters<typeof runToolContract>[0],
+      args: Record<string, unknown>,
+    ) {
+      const result = await runToolContract(definition, args);
+      expect(result.isError, contentText(result)).toBeFalsy();
+      return { answer: result.structuredContent as unknown, text: contentText(result) };
+    }
+    async function resource(read: typeof readDocResource, uri: string) {
+      const text = (await read(uri)).result?.contents[0]?.text ?? '{}';
+      return { answer: JSON.parse(text) as unknown, text };
+    }
+    const COPY_ONLY = `CELLAR holds ${id} only as a copy marked not for indexing, and no main record was found. Its details may be incomplete.`;
+    const RETRY =
+      'CELLAR returned a copy and could not confirm a replacement. Metadata and relations may be incomplete. Retry later.';
+    const otherNotice = () =>
+      new Response(
+        `<NOTICE type="identifier"><URI><VALUE>${main}</VALUE><TYPE>cellar</TYPE></URI></NOTICE>`,
+      );
+    /** What the check met, the sentence it leaves, and the one it must not. */
+    const outcomes: [string, () => void, string, string][] = [
+      [
+        'the resolver holds nothing',
+        () => {
+          noticeHandler = () => new Response('', { status: 404 });
+        },
+        COPY_ONLY,
+        'Retry',
+      ],
+      [
+        'the notice does not list the CELEX',
+        () => {
+          noticeHandler = otherNotice;
+        },
+        COPY_ONLY,
+        'Retry',
+      ],
+      [
+        'the named work carries another CELEX',
+        () => {
+          verified.ownCelex = lit('62024CJ0554');
+        },
+        COPY_ONLY,
+        'Retry',
+      ],
+      [
+        'the named work has an alias and no CELEX yet',
+        () => {
+          verified.hasAlias = lit('1');
+        },
+        RETRY,
+        'no main record',
+      ],
+      ...[202, 403, 429, 500].map((status): [string, () => void, string, string] => [
+        `the resolver answers HTTP ${status}`,
+        () => {
+          noticeHandler = () => new Response('', { status });
+        },
+        RETRY,
+        'no main record',
+      ]),
+      [
+        'the resolver answers a bot-check page',
+        () => {
+          noticeHandler = () => new Response(AWS_WAF_CHALLENGE_HTML);
+        },
+        RETRY,
+        'no main record',
+      ],
+      [
+        'the notice cannot be read',
+        () => {
+          noticeHandler = () => new Response('<html><body>maintenance</body></html>');
+        },
+        RETRY,
+        'no main record',
+      ],
+      [
+        'the connection fails',
+        () => {
+          noticeHandler = () => Promise.reject(new TypeError('fetch failed'));
+        },
+        RETRY,
+        'no main record',
+      ],
+      [
+        'CELLAR refuses the check on the named work (HTTP 403)',
+        () => failCheck(() => new Response('Forbidden', { status: 403 })),
+        RETRY,
+        'no main record',
+      ],
+    ];
+    const failCheck = (fault: () => Promise<Response> | Response) => {
+      const previous = sparqlHandler;
+      sparqlHandler = (q) => (q.includes('?hasAlias') ? fault() : previous(q));
+    };
+    const table = Object.keys(surfaces).flatMap((surface) =>
+      outcomes.map(([name, arrange, sentence, never]) => ({
+        surface,
+        name,
+        arrange,
+        sentence,
+        never,
+      })),
+    );
+    it.each(table)('$surface keeps the copy when $name', async (row) => {
+      row.arrange();
+      const { answer, text } = await surfaces[row.surface]!();
+      expect(answer).toMatchObject({
+        work_uri: copy,
+        notice: expect.stringContaining(row.sentence),
+      });
+      expect(text).toContain(row.sentence);
+      expect((answer as { notice: string }).notice).not.toContain(row.never);
+    });
+
+    describe('under the 10 s bound on the whole check', () => {
+      beforeEach(() => {
+        const config = {
+          cellarSparqlEndpoint: SPARQL_ENDPOINT,
+          eurLexContentBaseUrl: CONTENT_BASE,
+          sparqlQueryTimeoutMs: 55_000,
+          maxSparqlResults: 100,
+        };
+        initCellarSparqlService({} as AppConfig, {} as StorageService, config);
+        initEurLexContentService({} as AppConfig, {} as StorageService, config);
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+        // The native clock behind AbortSignal.timeout is out of the fake timers' reach.
+        vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+          const controller = new AbortController();
+          setTimeout(() => controller.abort(new DOMException('timed out', 'TimeoutError')), ms);
+          return controller.signal;
+        });
+      });
+      afterEach(() => {
+        vi.useRealTimers();
+        vi.restoreAllMocks();
+      });
+      /** Leaves the requests `matches` picks unanswered until their signal aborts. */
+      const hang = (matches: (url: string, body: string) => boolean) => {
+        const answered = globalThis.fetch;
+        vi.stubGlobal('fetch', (url: string, init: RequestInit = {}) =>
+          matches(url, String(init.body ?? ''))
+            ? new Promise((_, reject) => {
+                init.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+              })
+            : answered(url, init),
+        );
+      };
+      const slowNotice = () => {
+        const previous = noticeHandler;
+        noticeHandler = async (url, init) => {
+          await new Promise((resolve) => setTimeout(resolve, 6_000));
+          return previous(url, init);
+        };
+      };
+      const faults: Record<string, () => void> = {
+        'the resolver hangs': () => hang((url) => url.startsWith(CONTENT_BASE)),
+        'the check on the named work hangs': () => hang((_url, body) => body.includes('?hasAlias')),
+        'a slow resolver is followed by a hung check': () => {
+          slowNotice();
+          hang((_url, body) => body.includes('?hasAlias'));
+        },
+        'CELLAR answers the check HTTP 500': () =>
+          failCheck(() => new Response('', { status: 500 })),
+      };
+      it.each(
+        Object.keys(surfaces).flatMap((surface) =>
+          Object.keys(faults).map((fault) => ({ surface, fault })),
+        ),
+      )('$surface keeps the copy when $fault', async ({ surface, fault }) => {
+        faults[fault]!();
+        let settled: Awaited<ReturnType<(typeof surfaces)[string]>> | undefined;
+        const pending = surfaces[surface]!().then((value) => {
+          settled = value;
+        });
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(settled).toBeDefined();
+        await pending;
+        expect(settled?.answer).toMatchObject({
+          work_uri: copy,
+          notice: expect.stringContaining(RETRY),
+        });
+      });
+    });
+
+    it('ends with the caller’s cancellation during the check', async () => {
+      const controller = new AbortController();
+      failCheck(() => {
+        const reason = new DOMException('Stopped', 'AbortError');
+        controller.abort(reason);
+        throw reason;
+      });
+      const context = { signal: controller.signal };
+      const lookup = await runToolContract(eurlex_lookup_celex, { identifier: id }, { context });
+      expect(lookup.structuredContent).toMatchObject({ error: { code: -32011 } });
+    });
+
+    it('keeps pagination alongside the copy warning on lists without identifiers requests', async () => {
+      const docs = await runToolContract(eurlex_search_documents, {
+        document_type: 'JUDG',
+        limit: 1,
+      });
+      const cases = await runToolContract(eurlex_get_cases, { limit: 1 });
+      for (const list of [docs, cases]) {
+        expect(list.structuredContent).toMatchObject({ has_more: true, next_offset: 1 });
+        expect(contentText(list)).toContain('offset=1');
+        expect(contentText(list)).toContain('copy');
+        expect(JSON.stringify(list.structuredContent)).toContain('copy');
+      }
+      expect(noticeRequests).toHaveLength(0);
+    });
+  });
+
+  it('keeps known procedures alongside an incomplete dossier (#302)', async () => {
+    const previous = sparqlHandler;
+    sparqlHandler = (q) =>
+      q.includes('cdm:procedure_code_interinstitutional_reference_procedure')
+        ? sparqlJson([
+            { hasCelex: lit('1') },
+            { partialDossier: lit('1') },
+            { procedureRef: lit('2012/0011/COD') },
+          ])
+        : previous(q);
+    const expected = {
+      procedures: [{ reference: '2012/0011(COD)' }],
+      notice: expect.stringMatching(/not finished loading/),
+    };
+    const doc = await runToolContract(eurlex_get_document, {
+      celex_number: '32016R0679',
+      content_mode: 'metadata_only',
+    });
+    expect(doc.structuredContent).toMatchObject(expected);
+    expect(contentText(doc)).toContain('not finished loading');
+    const resource = await readDocResource('eurlex://document/32016R0679');
+    expect(JSON.parse(resource.result?.contents[0]?.text ?? '{}')).toMatchObject(expected);
   });
 
   describe('reproducing #296: newly published act partial replica recovery', () => {

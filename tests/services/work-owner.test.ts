@@ -8,7 +8,7 @@
 
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it } from 'vitest';
-import { SOURCE_WORK_URI_MAX_LENGTH } from '@/services/cellar-sparql/relation-traversal.js';
+import { SOURCE_WORK_URI_MAX_LENGTH } from '@/services/cellar-sparql/cellar-read.js';
 import {
   CELLAR_REQUEST_LIMIT_BYTES,
   sparqlRequestBytes,

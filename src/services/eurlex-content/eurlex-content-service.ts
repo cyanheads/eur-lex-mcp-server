@@ -58,10 +58,16 @@ import {
   normalizePublicationsEli,
   normalizeWorkUri,
 } from '@/services/cellar-sparql/eli-resolution.js';
-import { type ActHeading, type RankedBoundary, readDocumentStructure } from './act-structure.js';
+import {
+  type ActHeading,
+  isCaseLawCelex,
+  type RankedBoundary,
+  readDocumentStructure,
+} from './act-structure.js';
 import { directChildrenByTag } from './dom-elements.js';
 import { readFormexPackage } from './formex-package.js';
 import { convertBody } from './html-to-markdown.js';
+import { isPdfItem, readPdfText } from './pdf-text.js';
 
 /**
  * Output formats a caller can request. `markdown` is not served by EUR-Lex — it is
@@ -130,6 +136,15 @@ const ACCEPT_BY_FORMAT: Record<WireFormat, readonly string[]> = {
   html: ['application/xhtml+xml', 'text/html'],
   xml: ['application/xml;type=fmx4'],
 };
+
+/**
+ * The three media types CELLAR holds a legislation summary's page as (#313), in one
+ * request: `application/xhtml+xml;type=xhtml5` on the newer ones, and untyped
+ * `application/xhtml+xml` or `text/html` on the older. CELLAR matches the typed form
+ * exactly, so without it a newer summary answers 404.
+ */
+const SUMMARY_ACCEPT =
+  'application/xhtml+xml;type=xhtml5, application/xhtml+xml;q=0.9, text/html;q=0.8';
 
 /**
  * The zipped Formex package (#108): requested only after the Formex variant
@@ -260,6 +275,15 @@ export function parseIdentifiersNotice(xml: string): IdentifiersNotice | undefin
 const PDF_ACCEPT =
   'application/pdf, application/pdf;type=pdfa1a, application/pdf;type=pdfa1b, application/pdf;type=pdfa2a, application/pdf;type=pdfx';
 
+/**
+ * How long finding and fetching a PDF for its text may take, all languages and parts
+ * together (#307), so a stalled PDF does not hold finished metadata for the whole call.
+ * The largest PDF-only works under the parser's 25 MiB ceiling take 1.2 s to find and
+ * 1.8 s to fetch, or up to 4.2 s with three fetched at once, and the longest of them
+ * 8 s of CPU to extract (2026-12-29), which counts here only between two parts.
+ */
+const PDF_READ_TIMEOUT_MS = 20_000;
+
 /** How long a served body stays cached (#127): CELLAR text per CELEX is effectively immutable. */
 const BODY_CACHE_TTL_MS = 60 * 60 * 1000;
 
@@ -295,6 +319,7 @@ interface ServedBody {
   language: EurLexLanguage;
   languageFallback?: string;
   paragraphs?: ActHeading[];
+  pdfNotice?: string;
   rankedBoundaries?: RankedBoundary[];
 }
 
@@ -326,14 +351,16 @@ function renderBody(
     ...(languageFallback ? { languageFallback } : {}),
     ...(tables || images ? { contentOmissions: { tables, ...(images ? { images } : {}) } } : {}),
   };
-  if (!converted) return { content: wire, ...served };
-  const content = converted.markdown;
+  // Every truncated case-law page needs to know what is selectable (#303).
+  // Read the whole representation once, even for HTML and Formex.
+  if (!converted && !isCaseLawCelex(celexNumber)) return { content: wire, ...served };
+  const content = converted?.markdown ?? wire;
   const { headings, boundaries, paragraphs, rankedBoundaries } = readDocumentStructure(
     celexNumber,
     content,
-    'markdown',
+    format,
     language,
-    wire,
+    converted ? wire : undefined,
   );
   return {
     content,
@@ -347,7 +374,8 @@ function renderBody(
 
 /** Characters an entry retains: its text, fallback note, heading strings, and paragraph strings. */
 function retainedChars(body: ServedBody): number {
-  let chars = body.content.length + (body.languageFallback?.length ?? 0);
+  let chars =
+    body.content.length + (body.languageFallback?.length ?? 0) + (body.pdfNotice?.length ?? 0);
   for (const representation of body.alternativeRepresentations ?? []) {
     chars +=
       representation.format.length + representation.language.length + representation.url.length;
@@ -387,7 +415,8 @@ function servedResult(body: ServedBody, format: ContentFormat): FetchContentResu
   return {
     content: body.content,
     contentAvailable: true,
-    format,
+    format: body.pdfNotice ? 'text' : format,
+    ...(body.pdfNotice ? { notice: body.pdfNotice } : {}),
     language: body.language,
     ...(body.contentOmissions ? { contentOmissions: { ...body.contentOmissions } } : {}),
     ...(body.alternativeRepresentations
@@ -497,12 +526,15 @@ ${children.join('\n')}
 }
 
 /** The unrecoverable refusal of a WAF challenge or empty HTTP 202 throttle in place of the act text (#16, #278). */
-function contentChallenge(celexNumber: string, throttled = false) {
+function contentChallenge(identifier: string, throttled = false) {
+  const summary = identifier.startsWith(CELLAR_WORK_NAMESPACE);
+  const target = summary ? `summary ${identifier}` : `CELEX ${identifier}`;
+  const identity = summary ? { workUri: identifier } : { celexNumber: identifier };
   if (throttled) {
     return serviceUnavailable(
-      `CELLAR is temporarily throttling content requests for CELEX ${celexNumber} (empty HTTP 202).`,
+      `CELLAR is temporarily throttling content requests for ${target} (empty HTTP 202).`,
       {
-        celexNumber,
+        ...identity,
         reason: 'content_challenge',
         status: 202,
         retryable: true,
@@ -513,9 +545,9 @@ function contentChallenge(celexNumber: string, throttled = false) {
     );
   }
   return serviceUnavailable(
-    `The EU content endpoint returned a bot-challenge interstitial instead of the act text for CELEX ${celexNumber}.`,
+    `The EU content endpoint returned a bot-challenge interstitial instead of the text for ${target}.`,
     {
-      celexNumber,
+      ...identity,
       reason: 'content_challenge',
       recovery: {
         hint: 'The content host is behind a WAF/bot challenge. Retry shortly; metadata remains reachable via content_mode "metadata_only". A persistent challenge means EURLEX_CONTENT_BASE_URL points at a WAF-protected host rather than the EU Publications Office CELLAR resolver.',
@@ -570,7 +602,7 @@ export interface FetchContentResult {
   contentAvailable: boolean;
   /** Set when the body leaves something out, wherever in it that stands. */
   contentOmissions?: ContentOmissions;
-  format: ContentFormat;
+  format: ContentFormat | 'text';
   /**
    * Headings of an available `markdown` body, parsed against the wire HTML it was
    * rendered from: the conversion drops the table layout that tells an act's own
@@ -581,6 +613,7 @@ export interface FetchContentResult {
   language: EurLexLanguage;
   /** Set when a language fallback occurred. */
   languageFallback?: string;
+  notice?: string;
   /** Numbered paragraphs of an available case-law `markdown` body, read against wire HTML (#280). */
   paragraphs?: ActHeading[];
   /** Rank-scoped stops of an available `markdown` body, e.g. case-law footnote boundaries (#280). */
@@ -715,7 +748,11 @@ export class EurLexContentService {
     const serve = async (text: string, served: EurLexLanguage, languageFallback?: string) => {
       const body = renderBody(celexNumber, text, format, served, languageFallback);
       if (body.contentOmissions) {
-        const alternatives = await this.discoverPdfRepresentations(celexNumber, served, ctx);
+        const { links: alternatives } = await this.discoverPdfRepresentations(
+          celexNumber,
+          served,
+          ctx,
+        );
         if (alternatives.length) body.alternativeRepresentations = alternatives;
       }
       if (!ctx.signal.aborted) this.cache.set(key, body);
@@ -753,21 +790,161 @@ export class EurLexContentService {
     };
   }
 
+  /**
+   * Fetch a legislation summary's page (#313), negotiated on the summary's own work URI,
+   * never on an act's CELEX, in whichever of {@link SUMMARY_ACCEPT}'s types CELLAR holds
+   * it. A language the summary lacks falls back to English. Throws as
+   * {@link fetchContent} does on a bot-challenge page.
+   */
+  async fetchSummary(
+    workUri: string,
+    language: EurLexLanguage,
+    format: ContentFormat,
+    ctx: Context,
+  ): Promise<FetchContentResult> {
+    const id = cellarWorkId(workUri);
+    if (!id) throw new Error('Expected a bare CELLAR summary URI.');
+    const unavailable: FetchContentResult = {
+      content: '',
+      contentAvailable: false,
+      language,
+      format,
+      unavailabilityReason: 'no_representation',
+    };
+    if (format === 'xml') return unavailable;
+    const key = `summary:${id}|${language}|${format}`;
+    const cached = this.cache.get(key);
+    if (cached) return servedResult(cached, format);
+    const url = `${this.baseUrl}/resource/cellar/${encodeURIComponent(id)}`;
+    const languages: EurLexLanguage[] = language === 'EN' ? ['EN'] : [language, 'EN'];
+    for (const served of languages) {
+      const outcome = await this.fetchUrl(url, SUMMARY_ACCEPT, LANGUAGE_TO_ISO_639_2[served], ctx);
+      if (outcome.kind === 'challenge') throw contentChallenge(workUri, outcome.throttled);
+      if (outcome.kind === 'no_representation') continue;
+      if (outcome.kind !== 'content') {
+        unavailable.unavailabilityReason = 'upstream_failure';
+        continue;
+      }
+      const converted = format === 'markdown' ? convertBody(outcome.text) : undefined;
+      const body: ServedBody = {
+        content: converted?.markdown ?? outcome.text,
+        ...(converted?.imagesNotShown
+          ? { contentOmissions: { tables: 0, images: converted.imagesNotShown } }
+          : {}),
+        language: served,
+        ...(served !== language
+          ? {
+              languageFallback: `Requested language ${language} unavailable; returned English content.`,
+            }
+          : {}),
+      };
+      ctx.signal.throwIfAborted();
+      this.cache.set(key, body);
+      return servedResult(body, format);
+    }
+    return unavailable;
+  }
+
+  /**
+   * Resolve the formats held in languages tried after a no_representation miss (#306, #307),
+   * and serve a PDF's text where a language has no other digital body. A PDF that cannot be
+   * found or read leaves the miss, its verified links, and a notice, and is not cached.
+   */
+  async recoverFromHoldings(
+    celex: string,
+    language: EurLexLanguage,
+    format: ContentFormat,
+    holdings: ReadonlyMap<EurLexLanguage, Set<string>>,
+    ctx: Context,
+  ): Promise<FetchContentResult> {
+    const signal = AbortSignal.any([
+      ctx.signal,
+      AbortSignal.timeout(Math.min(PDF_READ_TIMEOUT_MS, this.timeoutMs)),
+    ]);
+    const alternatives: NonNullable<ServedBody['alternativeRepresentations']> = [];
+    const notices: string[] = [];
+    let candidate: { language: EurLexLanguage; items: typeof alternatives } | undefined;
+    const tried: EurLexLanguage[] = language === 'EN' ? ['EN'] : [language, 'EN'];
+    for (const code of tried) {
+      const types = holdings.get(code);
+      if (!types?.size) continue;
+      const onlyPrint = [...types].every((type) => type === 'print' || type.startsWith('print_'));
+      notices.push(
+        `CELLAR lists ${[...types].sort().join(', ')} for ${code}${onlyPrint ? ' and no digital file' : ''}.`,
+      );
+      const html = types.has('html') || types.has('xhtml');
+      const formex = types.has('fmx4');
+      if (format === 'xml' && html) notices.push(`Try format "html" or "markdown" in ${code}.`);
+      if (format !== 'xml' && formex) notices.push(`Try format "xml" in ${code}.`);
+      if (![...types].some((type) => type.startsWith('pdf'))) continue;
+      const { links, complete } = await this.discoverPdfRepresentations(celex, code, ctx, signal);
+      alternatives.push(...links);
+      if (!complete || !links.length) {
+        notices.push(`The PDF listing for ${code} could not be verified in full.`);
+      } else if (!candidate && !formex && !html) {
+        candidate = { language: code, items: links };
+      }
+    }
+    if (candidate && format === 'xml') {
+      notices.push(
+        `Try format "markdown" in ${candidate.language} for text extracted from the PDF.`,
+      );
+    } else if (candidate) {
+      const served = candidate.language;
+      const read = await readPdfText(
+        candidate.items,
+        { Accept: PDF_ACCEPT, 'Accept-Language': LANGUAGE_TO_ISO_639_2[served] },
+        signal,
+        ctx.signal,
+        isChallengeResponse,
+      );
+      if (read.kind === 'content') {
+        const body: ServedBody = {
+          content: read.text,
+          headings: [],
+          alternativeRepresentations: alternatives,
+          language: served,
+          ...(served !== language
+            ? {
+                languageFallback: `Requested language ${language} unavailable; returned English content.`,
+              }
+            : {}),
+          pdfNotice: `Text extracted from the ${served} PDF may misread columns, tables and scanned characters. Check the linked PDF for the original. ${notices.join(' ')}`,
+        };
+        ctx.signal.throwIfAborted();
+        this.cache.set(`${celex}|${language}|${format}`, body);
+        return servedResult(body, format);
+      }
+      notices.push(read.notice);
+    }
+    return {
+      contentAvailable: false,
+      content: '',
+      format,
+      language,
+      unavailabilityReason: 'no_representation',
+      ...(alternatives.length ? { alternativeRepresentations: alternatives } : {}),
+      ...(notices.length ? { notice: notices.join(' ') } : {}),
+    };
+  }
+
   /** Read negotiated PDF locations, never PDF bytes; optional discovery has one three-second budget. */
   private async discoverPdfRepresentations(
     celexNumber: string,
     language: EurLexLanguage,
     ctx: Context,
-  ): Promise<NonNullable<ServedBody['alternativeRepresentations']>> {
+    deadline = ctx.signal,
+  ): Promise<{ links: NonNullable<ServedBody['alternativeRepresentations']>; complete: boolean }> {
     const url = this.buildContentUrl(celexNumber);
-    const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(3_000)]);
+    const signal = AbortSignal.any([deadline, AbortSignal.timeout(3_000)]);
     let response: Response;
     let indexBody: string | undefined;
     try {
       response = await fetch(url, {
         headers: { Accept: PDF_ACCEPT, 'Accept-Language': LANGUAGE_TO_ISO_639_2[language] },
         signal,
-        redirect: 'follow',
+        // Validate the advertised item before reading any PDF bytes.
+        redirect: 'manual',
       });
       if (response.status === 300) {
         indexBody = await response.text();
@@ -776,31 +953,35 @@ export class EurLexContentService {
       }
     } catch (error) {
       if (ctx.signal.aborted) throw error;
-      return [];
+      return { links: [], complete: false };
     }
     let urls: string[] = [];
+    let complete = true;
     if (indexBody !== undefined) {
       const index = parse(indexBody);
-      urls = index.querySelectorAll('li[title="item"]').flatMap((item) => {
-        const name = item.querySelector('li[title="stream_name"]')?.text;
-        const url = item.querySelector('a')?.getAttribute('href');
-        return name?.toLowerCase().endsWith('.pdf') && url ? [url] : [];
-      });
+      const items = index.querySelectorAll('li[title="item"]');
+      urls = items
+        .flatMap((item) => {
+          const name = item.querySelector('li[title="stream_name"]')?.text;
+          const url = item.querySelector('a')?.getAttribute('href');
+          const order = Number(item.querySelector('li[title="stream_order"]')?.text);
+          return name?.toLowerCase().endsWith('.pdf') && url
+            ? [{ url, order: Number.isFinite(order) ? order : docSequence(url) }]
+            : [];
+        })
+        .sort((a, b) => a.order - b.order)
+        .map((item) => item.url);
+      complete = urls.length === items.length;
+    } else if (response.status === 303) {
+      const location = response.headers.get('location');
+      if (location) urls = [location];
     } else if (response.ok && response.headers.get('content-type')?.startsWith('application/pdf')) {
       urls = [response.url];
     }
-    return [...new Set(urls)]
-      .filter((url) => {
-        const parsed = URL.canParse(url) ? new URL(url) : undefined;
-        return (
-          parsed?.hostname === 'publications.europa.eu' &&
-          ['http:', 'https:'].includes(parsed.protocol) &&
-          parsed.pathname.startsWith('/resource/cellar/') &&
-          !parsed.username &&
-          !parsed.password
-        );
-      })
-      .map((url) => ({ format: 'pdf', language, url }));
+    const links = [...new Set(urls)]
+      .filter(isPdfItem)
+      .map((url) => ({ format: 'pdf' as const, language, url }));
+    return { links, complete: complete && links.length === urls.length };
   }
 
   /**

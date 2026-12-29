@@ -730,13 +730,14 @@ describe('case-law paragraph selection (#280)', () => {
     expect(bad.missed).toEqual(['Paragraph 16-14', 'Paragraph 1-999999', 'Paragraph 999']);
   });
 
-  it('parses Paragraph strings in readSelectorString and rejects bare/plural/mixed forms', () => {
+  it('parses Paragraph strings in readSelectorString and rejects bare and mixed forms', () => {
     expect(readSelectorString('Paragraph 85')).toEqual({ paragraphs: '85' });
     expect(readSelectorString('Paragraph 14-16, 85')).toEqual({ paragraphs: '14-16,85' });
     expect(readSelectorString('Paragraph 14–16')).toEqual({ paragraphs: '14-16' });
     expect(readSelectorString('Paragraph 14 - 16, 85')).toEqual({ paragraphs: '14-16,85' });
     expect(readSelectorString('Paragraph')).toBeUndefined();
-    expect(readSelectorString('Paragraphs 85')).toBeUndefined();
+    expect(readSelectorString('Paragraphs 85')).toEqual({ paragraphs: '85' });
+    expect(readSelectorString('Paragraphs 14 to 16 and 85')).toEqual({ paragraphs: '14-16,85' });
     expect(readSelectorString('Paragraph 1, Article 1')).toBeUndefined();
   });
 

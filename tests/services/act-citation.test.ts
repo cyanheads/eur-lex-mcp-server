@@ -233,6 +233,34 @@ describe('readActCitation', () => {
     ).toEqual({});
   });
 
+  it('keeps each deadline and each recorded clause without guessing missing references (#314)', () => {
+    const raw = [
+      '9999-12-31||',
+      '1001-01-01||',
+      '1002-02-02||',
+      '2030-12-31||',
+      `2028-08-02||${encodedComment('{V} {ART} 112.2 {ET} 112.5 {ET} 112.6 {ET} 112.7')}`,
+      `2028-08-02||${encodedComment('{V} {ART} 112.2')}`,
+      `2058-12-31||${encodedComment('{AU+TARD} {V} {ART} 5.2 {ET} {ART} 6')}`,
+      `2027-01-01||${encodedComment('{V} {ART} 19.3 {ET} {32026L2727}')}`,
+      `2026-03-01||${encodedComment('{V} {TEXTE}')}`,
+    ];
+    expect(readActCitation({ deadlines: literal(raw.join(' ')) })).toEqual({
+      deadlines: [
+        { date: '2026-03-01' },
+        { date: '2027-01-01', provision: 'Article 19.3' },
+        { date: '2028-08-02', provision: 'Article 112.2' },
+        { date: '2028-08-02', provision: 'Article 112.5' },
+        { date: '2028-08-02', provision: 'Article 112.6' },
+        { date: '2028-08-02', provision: 'Article 112.7' },
+        { date: '2030-12-31' },
+        { date: '2058-12-31', provision: 'Article 5.2' },
+        { date: '2058-12-31', provision: 'Article 6' },
+      ],
+    });
+    expect(readActCitation({ deadlines: literal('1001-01-01|| 9999-12-31||') })).toEqual({});
+  });
+
   it('prefers the act-by-act publication over an issue', () => {
     expect(
       readActCitation({

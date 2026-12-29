@@ -52,7 +52,12 @@ import {
   LEGACY_FINNISH_ACT_HTML,
   LEGACY_TWO_CHAPTER_ACT_HTML,
 } from '../fixtures/eurlex-legacy-act.js';
-import { bestCpuMs, CPU_TIMED_TEST_TIMEOUT_MS, expectLinearScaling } from '../helpers/cpu-time.js';
+import {
+  bestCpuMs,
+  CPU_TIMED_TEST_TIMEOUT_MS,
+  expectLinearReads,
+  expectLinearScaling,
+} from '../helpers/cpu-time.js';
 import { htmlToMarkdown } from '../helpers/markdown.js';
 
 /** A structured act: two preamble recitals, two chapters, three articles, one annex. */
@@ -1877,25 +1882,6 @@ describe('legacy recitals numbered N) and inflected article keywords (#131)', ()
   });
 });
 
-/**
- * Ten reads per round keep the 5k sample above the clock's resolution. At 320k a
- * linear scan takes about 64 times as long and a quadratic one about 4096. Each
- * input gets its own test so unrelated scans never share a wall-clock deadline.
- */
-async function expectLinearReads(setup: (n: number) => () => unknown) {
-  const timed = (n: number) => {
-    const read = setup(n);
-    return () => {
-      for (let round = 0; round < 10; round++) read();
-    };
-  };
-  const tSmall = await bestCpuMs(timed(5_000));
-  const tLarge = await bestCpuMs(timed(320_000));
-  const timings = `${tLarge.toFixed(3)} ms at 320k, ${tSmall.toFixed(3)} ms at 5k`;
-  expect(tLarge / tSmall, timings).toBeLessThan(256);
-  expect(tLarge, timings).toBeLessThan(1_000);
-}
-
 describe('where an act’s sections stop (#153)', () => {
   const FINAL_PART = '<div class="eli-subdivision" id="fnp_1">';
   const NOTES_RULE = '<hr class="separator-short"/>';
@@ -2524,9 +2510,651 @@ describe('headings beside superscripts, subscripts, and images (#254, #255)', ()
   });
 });
 
+describe('marked guidance (#309)', () => {
+  const row = (n: string, text: string) =>
+    `<table><tr><td/><td><p class="oj-normal">${n}</p></td><td><span>${text}</span></td></tr></table>`;
+
+  it('keeps every concatenated Word body and stops each heading before its own notes', () => {
+    const document = (name: string) => `<html><head><title>Chrome</title></head><body>
+<p class="li Heading1">${name}</p>
+<p>Text of ${name}.</p>
+<dl id="footnotes"><dd id="footnote1"><span>(1)</span><p class="FootnoteText">Extra notes.</p></dd></dl>
+</body></html>`;
+    const html = document('Introduction') + document('Analysis');
+    const md = htmlToMarkdown(html);
+    expect(md).toContain('Text of Analysis.');
+    expect(md).not.toContain('Chrome');
+    expect(htmlToMarkdown('<p>First</p><p>Second</p>')).toBe('First\n\nSecond');
+    expect(htmlToMarkdown('<html><body><p>Only</p></body></html>')).toBe('Only');
+    for (const format of ['html', 'markdown'] as const) {
+      const body = format === 'html' ? html : md;
+      const s = readDocumentStructure('52021SC0084', body, format, 'EN', html);
+      expect(s.headings.map((h) => h.label)).toEqual(['Introduction', 'Analysis']);
+      const sel = extractSections(body, s.headings, { headings: '1-2' }, 'EN', s.boundaries);
+      expect(sel.text).toContain('Text of Introduction.');
+      expect(sel.text).toContain('Text of Analysis.');
+      expect(sel.text).not.toContain('Extra notes.');
+    }
+  });
+
+  it('anchors Markdown on the outer number even when a nested list repeats it', () => {
+    const html = [
+      '<p class="oj-ti-grseq-1">Introduction</p>',
+      '<table><tr><td><p class="oj-normal">1.</p></td><td>',
+      '<p>Outer point.</p>',
+      row('1.', 'Nested point.'),
+      '</td></tr></table>',
+      row('2.', 'Second point.'),
+    ].join('\n');
+    const md = htmlToMarkdown(html);
+    const s = readDocumentStructure('52024XC03014', md, 'markdown', 'EN', html);
+    const sel = extractSections(
+      md,
+      s.headings,
+      { paragraphs: '1' },
+      'EN',
+      s.boundaries,
+      s.rankedBoundaries,
+      s.paragraphs,
+    );
+    expect(sel.text).toContain('Outer point.');
+    expect(sel.text).toContain('Nested point.');
+    expect(sel.text).not.toContain('Second point.');
+  });
+
+  it('reads marked hierarchy past a contents copy, preserves addresses and excludes notes and annex interiors', () => {
+    const html = [
+      '<p><a href="#first">1. Rules</a></p>',
+      '<p class="oj-ti-grseq-1" id="first">1. Rules</p>',
+      '<p class="oj-ti-grseq-1">1.1. Scope</p>',
+      '<p class="oj-ti-grseq-1">1.1.1. Detail</p>',
+      row('1.', 'First point.'),
+      row('2.', 'Second point.'),
+      '<p class="oj-ti-grseq-1">2. Closing</p>',
+      row('3.', 'Last point.'),
+      '<hr class="oj-note"/><p class="oj-note">(1) Extra notes.</p>',
+      '<div id="anx_I"><p class="oj-doc-ti">ANNEX I</p>',
+      '<p class="oj-ti-grseq-1">Form</p></div>',
+    ].join('\n');
+    for (const format of ['html', 'markdown'] as const) {
+      const body = format === 'html' ? html : htmlToMarkdown(html);
+      const s = readDocumentStructure('52024XC03014', body, format, 'EN', html);
+      expect(s.headings.map((h) => h.label)).toEqual([
+        '1. Rules',
+        '1.1. Scope',
+        '1.1.1. Detail',
+        '2. Closing',
+        'ANNEX I',
+      ]);
+      const sel = extractSections(
+        body,
+        s.headings,
+        { headings: '1 to 3', paragraphs: '1 and 2' },
+        'EN',
+        s.boundaries,
+        s.rankedBoundaries,
+        s.paragraphs,
+      );
+      expect(sel.sections).toHaveLength(5);
+      expect(sel.sections[0]?.offset).toBeGreaterThan(0);
+      expect(sel.text.match(/First point\./g)).toHaveLength(1);
+      expect(sel.text).not.toContain('Closing');
+      const last = extractSections(
+        body,
+        s.headings,
+        { paragraphs: '3' },
+        'EN',
+        s.boundaries,
+        s.rankedBoundaries,
+        s.paragraphs,
+      );
+      expect(last.text).toContain('Last point.');
+      expect(last.text).not.toContain('Extra notes.');
+    }
+  });
+
+  /** Outline and selection of one body in both formats, which must agree. */
+  const readBoth = (celex: string, html: string) =>
+    (['html', 'markdown'] as const).map((format) => {
+      const body = format === 'html' ? html : htmlToMarkdown(html);
+      const s = readDocumentStructure(celex, body, format, 'EN', html);
+      const select = (selectors: SectionSelectors) =>
+        extractSections(
+          body,
+          s.headings,
+          selectors,
+          'EN',
+          s.boundaries,
+          s.rankedBoundaries,
+          s.paragraphs,
+        );
+      return { labels: s.headings.map((h) => h.label), paragraphs: s.paragraphs, select };
+    });
+
+  it.each(['oj-', ''])('lists headings and numbered paragraphs marked %jti-grseq-1', (prefix) => {
+    const point = (n: string, text: string) =>
+      `<table width="100%" border="0"><tr><td valign="top"><p class="${prefix}normal">${n}</p></td><td valign="top"><p class="${prefix}normal">${text}</p></td></tr></table>`;
+    const html = [
+      `<p class="${prefix}doc-ti">Stellungnahme</p>`,
+      `<table width="100%" class="${prefix}table"><tr><td class="${prefix}table"><p class="${prefix}normal">1.</p></td><td class="${prefix}table"><p class="${prefix}tbl-txt">Date</p></td></tr></table>`,
+      `<p class="${prefix}ti-grseq-1" id="d1e95-19-1">1. <span class="bold">Conclusions</span></p>`,
+      point('1.', 'First point.'),
+      `<p class="${prefix}ti-grseq-1" id="d1e99-19-1">2. <span class="bold">Background</span></p>`,
+      point('2.', 'Second point.'),
+      `<hr class="${prefix}note"/>`,
+      `<p class="${prefix}note">(1) A footnote.</p>`,
+    ].join('\n');
+    for (const { labels, select } of readBoth('52017AE5365', html)) {
+      expect(labels).toEqual(['1. Conclusions', '2. Background']);
+      expect(select({ paragraphs: '1' }).text).toContain('First point.');
+      const last = select({ headings: '2' });
+      expect(last.text).toContain('Second point.');
+      expect(last.text).not.toContain('A footnote.');
+    }
+  });
+
+  it('lists Word headings whatever the letter case of their class', () => {
+    const html = [
+      '<p class="li HEADING1">1. Inleiding</p>',
+      '<p>Intro.</p>',
+      '<p class="heading2">1.1. Doel</p>',
+      '<p>Goal.</p>',
+      '<p class="Heading10">Kop</p>',
+      '<p class="Heading1Char">Teken</p>',
+    ].join('\n');
+    for (const { labels, select } of readBoth('52025JC0135', html)) {
+      expect(labels).toEqual(['1. Inleiding', '1.1. Doel']);
+      expect(select({ headings: '1' }).text).toContain('Goal.');
+    }
+  });
+
+  it('reads past the annex names of a contents list to the headings and the annexes', () => {
+    const html = [
+      '<p class="normal"><span class="italic">ANNEX I</span></p>',
+      '<p class="normal">Definitions</p>',
+      '<p class="ti-grseq-1">1. Aid measures</p>',
+      '<p class="normal">Aid text.</p>',
+      '<p class="doc-ti">ANNEX I</p>',
+      '<p class="ti-grseq-1">Definitions</p>',
+      '<p class="normal">Annex text.</p>',
+    ].join('\n');
+    for (const { labels, select } of readBoth('52012XC0605(01)', html)) {
+      expect(labels).toEqual(['1. Aid measures', 'ANNEX I']);
+      expect(select({ headings: '1' }).text).not.toContain('Annex text.');
+      const annex = select({ annexes: 'I' });
+      expect(annex.text).toContain('Annex text.');
+      expect(annex.duplicateMatches).toBeUndefined();
+    }
+  });
+
+  it('lists marked headings after the notes and keeps the numbered run before them', () => {
+    const html = [
+      '<p class="oj-ti-grseq-1">Remarks</p>',
+      row('1.', 'First remark.'),
+      row('2.', 'Second remark.'),
+      '<hr class="oj-note"/><p class="oj-note">(1) A footnote.</p>',
+      '<hr class="oj-doc-sep"/><p class="oj-doc-ti">ANNEX TO THE RESOLUTION</p>',
+      '<p class="oj-ti-grseq-1">Recommendation 1</p>',
+      row('1.', 'Requested measure.'),
+    ].join('\n');
+    for (const { labels, paragraphs, select } of readBoth('52021IP0236', html)) {
+      expect(labels).toEqual(['Remarks', 'Recommendation 1']);
+      expect(paragraphs?.map((p) => p.number)).toEqual(['1', '2']);
+      expect(select({ headings: '1' }).text).not.toContain('footnote');
+      expect(select({ paragraphs: '2' }).text).not.toContain('footnote');
+      expect(select({ headings: '2' }).text).toContain('Requested measure.');
+    }
+  });
+
+  it.each([
+    ['points', ''],
+    ['points and notes', '<hr class="oj-note"/><p class="oj-note">(1) An annex footnote.</p>'],
+  ])('serves the whole annex when its own %s number from (1)', (_label, notes) => {
+    const html = [
+      '<p class="oj-ti-grseq-1">Scope</p>',
+      '<p class="oj-normal">Main text.</p>',
+      '<p class="oj-ti-grseq-1">Amendments</p>',
+      '<p class="oj-normal">The Annex is amended.</p>',
+      '<hr class="oj-note"/><p class="oj-note">(1) A main-text footnote.</p>',
+      '<div id="anx_1"><p class="oj-doc-ti">ANNEX</p>',
+      '<p class="oj-normal">Changes:</p>',
+      row('(1)', 'the first section is replaced:'),
+      '<p class="oj-ti-grseq-1">Amendments</p>',
+      '<p class="oj-normal">Replaced text.</p>',
+      `${notes}</div>`,
+    ].join('\n');
+    for (const { labels, select } of readBoth('32025Y05111', html)) {
+      expect(labels).toEqual(['Scope', 'Amendments', 'ANNEX']);
+      const annex = select({ annexes: 'ANNEX' });
+      expect(annex.matched).toEqual(['ANNEX']);
+      expect(annex.text).toContain('the first section is replaced:');
+      expect(annex.text).toContain('Replaced text.');
+      if (notes) expect(annex.text).toContain('An annex footnote.');
+      expect(annex.text).not.toContain('is amended');
+      const last = select({ headings: '2' });
+      expect(last.text).toContain('The Annex is amended.');
+      expect(last.text).not.toContain('footnote');
+      expect(last.text).not.toContain('Changes:');
+    }
+  });
+
+  it('lists a heading broken over two lines, and no row of asterisks or circles', () => {
+    const html = [
+      '<p class="Heading1"><span>Annual report</span><br/><br/><span>on the Charter</span></p>',
+      '<p>Text.</p>',
+      ...['* *', 'o', 'o o'].map((mark) => `<p class="oj-ti-grseq-1">${mark}</p>`),
+      '<p>Closing.</p>',
+    ].join('\n');
+    for (const { labels, select } of readBoth('52021DC0819', html)) {
+      expect(labels).toEqual(['Annual report on the Charter']);
+      expect(select({ headings: '1' }).text).toContain('Closing.');
+    }
+  });
+
+  it('reads no recital from notes that stand before the first marked heading', () => {
+    const html = [
+      row('1.', 'First remark.'),
+      '<hr class="oj-note"/><p class="oj-note">(1) A footnote.</p>',
+      '<p class="oj-ti-grseq-1">Recommendation 1</p>',
+      '<p class="oj-normal">Measure.</p>',
+    ].join('\n');
+    for (const { labels, paragraphs } of readBoth('52021IP0489', html)) {
+      expect(labels).toEqual(['Recommendation 1']);
+      expect(paragraphs).toHaveLength(1);
+    }
+  });
+
+  it.each<[string, (n: number) => string]>([
+    ['recital markers', (n) => `${'<p>(1)</p>\n'.repeat(n / 11)}<p class="ti-grseq-1">A1</p>`],
+    ['contents annexes', (n) => `${'<p>ANNEX I</p>\n'.repeat(n / 15)}<p class="ti-grseq-1">A1</p>`],
+    ['line breaks in one heading', (n) => `<p class="Heading1">A1${'<br/>b'.repeat(n / 6)}</p>`],
+    ['circles in one heading', (n) => `<p class="ti-grseq-1">${'o '.repeat(n / 2)}x</p>`],
+    [
+      'headings and notes',
+      (n) => '<p class="note">(1)</p>\n<p class="ti-grseq-1">A1</p>\n'.repeat(n / 53),
+    ],
+  ])(
+    'outlines marked guidance in time linear in its length: %s',
+    async (_label, build) => {
+      for (const format of ['html', 'markdown'] as const)
+        await expectLinearScaling((n) => {
+          const html = build(n);
+          const body = format === 'html' ? html : htmlToMarkdown(html);
+          return () => readDocumentStructure('52012XC0605(01)', body, format, 'EN', html);
+        }, 2_000);
+    },
+    CPU_TIMED_TEST_TIMEOUT_MS,
+  );
+
+  describe('recitals of a recommendation with marked headings', () => {
+    const preamble = ['<p class="oj-normal">Whereas:</p>', row('(1)', 'First ground.')];
+    const section = '<p class="oj-ti-grseq-1">SECTION 1</p>';
+
+    it('lists and selects the run that ends before the first heading', () => {
+      const html = [
+        ...preamble,
+        row('(2)', 'Second ground.'),
+        '<p class="oj-normal">HAS ADOPTED THIS RECOMMENDATION:</p>',
+        section,
+        row('1.', 'First point.'),
+        '<div id="anx_I"><p class="oj-doc-ti">ANNEX I</p><p>Form.</p></div>',
+      ].join('\n');
+      for (const { labels, paragraphs, select } of readBoth('32020Y0720(01)', html)) {
+        expect(labels).toEqual(['Recital 1', 'Recital 2', 'SECTION 1', 'ANNEX I']);
+        expect(paragraphs).toBeUndefined();
+        const selected = select({ recitals: '1-2' });
+        expect(selected.matched).toEqual(['Recital 1', 'Recital 2']);
+        expect(selected.text).toContain('Second ground.');
+        expect(selected.text).not.toContain('First point.');
+      }
+    });
+
+    it('offers no paragraphs when the only numbered cells are recitals', () => {
+      const html = [...preamble, section, '<p class="oj-normal">Text.</p>'].join('\n');
+      for (const { labels, paragraphs } of readBoth('32026Y00548', html)) {
+        expect(labels).toEqual(['Recital 1', 'SECTION 1']);
+        expect(paragraphs).toBeUndefined();
+      }
+    });
+
+    it.each([
+      ['a gap in the run', [row('(3)', 'Third ground.'), section]],
+      ['a run the sections continue', [section, row('(2)', 'Second point.')]],
+    ])('lists no recital on %s', (_label, rest) => {
+      const html = [...preamble, ...rest].join('\n');
+      for (const { labels } of readBoth('52021SC0084', html)) {
+        expect(labels).toEqual(['SECTION 1']);
+      }
+    });
+  });
+
+  it.each(['1.', '(1)', '3.'])('withholds discontinuous and restarted runs ending in %s', (end) => {
+    const html = `<p class="oj-ti-grseq-1">Scope</p>${row('(1)', 'Recital')}${row(end, 'Point')}`;
+    expect(readDocumentStructure('32023H2829', html, 'html', 'EN').paragraphs).toBeUndefined();
+  });
+});
+
+describe('selector combinations (#305)', () => {
+  const body = 'Article 5\nFive\nArticle 6\nSix\nArticle 7\nSeven\nANNEX III\nForm';
+  const h = parseActStructure(body, 'markdown', 'EN');
+  it('combines aliases, repeated kind words, wrapped endpoints, and nested points', () => {
+    const select = readSelectorString('Art. 5 to Article 7 and 6(1)(f)');
+    expect(select).toBeDefined();
+    expect(extractSections(body, h, select ?? {}, 'EN').sections.map((s) => s.label)).toEqual([
+      'Article 5',
+      'Article 6',
+      'Article 7',
+    ]);
+    const recitals = readSelectorString('Recitals (47) to (49)');
+    expect(extractSections(body, h, recitals ?? {}, 'EN').requested).toEqual([
+      'Recital 47',
+      'Recital 48',
+      'Recital 49',
+    ]);
+    const r = extractSections(body, h, { annexes: 'III, point 4(a)' }, 'EN');
+    expect(r.missed).toEqual([]);
+    expect(r.pinpoints?.[0]).toContain('point 4(a)');
+    expect(readSelectorString('Article 6 and Annex III')).toBeUndefined();
+    expect(readSelectorString('Article 6, Paragraph 1')).toEqual({ articles: '6 Paragraph 1' });
+  });
+  it('keeps pinpoint evidence, serves parent offsets once, and never guesses from malformed tails', () => {
+    const r = extractSections(
+      body,
+      h,
+      { articles: 'Arts. 5–7 and 6(1)(f),6.1,6(bad),6(1', annexes: 'III, point 4' },
+      'EN',
+    );
+    expect(r.sections.map((s) => s.label)).toEqual([
+      'Article 5',
+      'Article 6',
+      'Article 7',
+      'ANNEX III',
+    ]);
+    expect(r.missed).toEqual(['Article 6(BAD)', 'Article 6(1']);
+    expect(r.pinpoints?.join(' ')).toContain('III point 4');
+    expect(r.text.match(/Six/g)).toHaveLength(1);
+    expect(readSelectorString('Annex III, point 4')).toEqual({ annexes: 'III point 4' });
+  });
+  it('bounds ranges across fields and leaves individual siblings selectable', () => {
+    const r = extractSections(
+      body,
+      h,
+      { articles: '1-500,7-5,9007199254740993-9007199254740994', annexes: 'I-III,III' },
+      'EN',
+    );
+    expect(r.invalidRanges).toEqual(['7-5', '9007199254740993-9007199254740994', 'I-III']);
+    expect(r.matched).toEqual(['Article 5', 'Article 6', 'Article 7', 'ANNEX III']);
+    expect(r.requested).toHaveLength(504);
+  });
+
+  /** Read `text` on every path that takes a selector: the string, and each field of the object. */
+  const readEverywhere = (text: string) => {
+    readSelectorString(`Article ${text}`);
+    readSelectorString(`Annex ${text}`);
+    for (const field of ['articles', 'chapters', 'recitals', 'annexes', 'headings', 'paragraphs'])
+      extractSections(body, h, { [field]: text }, 'EN');
+  };
+
+  it('reads a citation of 24 sub-units with a malformed tail in under 50 ms', async () => {
+    const token = `6${'(i)'.repeat(24)}x`;
+    expect(await bestCpuMs(() => readEverywhere(token), 1)).toBeLessThan(50);
+  });
+
+  it.each<[string, (n: number) => string]>([
+    ['sub-units before a malformed tail', (n) => `6${'(i)'.repeat(n / 3)}x`],
+    ['ranges of sub-units', (n) => `6${'(1)-(3)'.repeat(n / 7)}x`],
+    ['named sub-units', (n) => `6${' point (f)'.repeat(n / 10)} x`],
+    ['positions with no name', (n) => `6${' first'.repeat(n / 6)} x`],
+    ['decimal levels', (n) => `6${'.1'.repeat(n / 2)}x`],
+    ['an unclosed Roman label', (n) => `6(${'i'.repeat(n)}`],
+    ['a list of points', (n) => `III, points 4${' and 5'.repeat(n / 6)}`],
+    ['sub-units of one provision', (n) => `6(1)${', (2)'.repeat(n / 5)}`],
+    ['pinpointed provisions', (n) => '6(1) and 7,'.repeat(n / 11)],
+    ['ranges past the budget', (n) => '1-400,'.repeat(n / 6)],
+    ['descending ranges', (n) => '7-5,'.repeat(n / 4)],
+    ['ranges naming both ends', (n) => '5 to Article 7,'.repeat(n / 15)],
+    ['a Roman range', (n) => `${'I'.repeat(n / 2)}-${'V'.repeat(n / 2)}`],
+    ['hyphens', (n) => `6${'-'.repeat(n)}`],
+    ['whitespace', (n) => `6${' '.repeat(n)}(1)`],
+    ['kind words', (n) => 'annex '.repeat(n / 6)],
+    ['numbers the act lacks', (n) => '9999a,'.repeat(n / 6)],
+  ])(
+    'reads a selector in time linear in its length: %s',
+    (_label, build) =>
+      expectLinearScaling((n) => {
+        const text = build(n);
+        return () => readEverywhere(text);
+      }, 2_000),
+    CPU_TIMED_TEST_TIMEOUT_MS,
+  );
+
+  describe('citation forms', () => {
+    const act = [
+      ...['I', 'II', 'III', 'IIIa', 'IV', 'V'].flatMap((n) => [
+        `CHAPTER ${n}`,
+        `Chapter ${n} text.`,
+      ]),
+      ...['1', '2', '4', '5', '5a', '6', '7', '21', '21a', '21b', '22', '23', '23a'].flatMap(
+        (n) => [`Article ${n}`, `Article ${n} text.`],
+      ),
+      ...['I', 'II', 'III', 'IIIa', 'IV', 'V', 'XI'].flatMap((n) => [
+        `ANNEX ${n}`,
+        `Annex ${n} text.`,
+      ]),
+    ].join('\n');
+    const outline = parseActStructure(act, 'markdown', 'EN');
+    const read = (selector: string | SectionSelectors) => {
+      const selectors = typeof selector === 'string' ? readSelectorString(selector) : selector;
+      if (!selectors) return 'no reading';
+      const r = extractSections(act, outline, selectors, 'EN');
+      return {
+        sections: r.sections.map((s) => s.label),
+        missed: r.missed,
+        notes: r.pinpoints ?? [],
+      };
+    };
+    const whole = (citation: string, label: string) =>
+      `For "${citation}", selected the whole ${label}.`;
+
+    it.each<[string | SectionSelectors, string]>([
+      ['Article 21-C', 'Article 21C'],
+      ['Article 21-D', 'Article 21D'],
+      ['Article 5-I', 'Article 5I'],
+      ['Article 5-M', 'Article 5M'],
+      ['Article I-V', 'Article I-V'],
+      [{ recitals: 'I-V' }, 'Recital I-V'],
+      [{ headings: 'I-V' }, 'Heading I-V'],
+      [{ articles: '5-C' }, 'Article 5C'],
+      [{ chapters: '1-C' }, 'CHAPTER 1C'],
+      [{ chapters: 'I-C' }, 'CHAPTER IC'],
+      [{ chapters: 'II-D' }, 'CHAPTER IID'],
+      [{ chapters: 'III-5' }, 'CHAPTER III-5'],
+      [{ annexes: 'I-L' }, 'ANNEX IL'],
+      [{ annexes: 'II-M' }, 'ANNEX IIM'],
+    ])('reads %j as one label, never a range', (selector, missed) => {
+      expect(read(selector)).toEqual({ sections: [], missed: [missed], notes: [] });
+    });
+
+    it.each<[string, string[], string[]]>([
+      ['Article 6(1), point (f)', ['6'], ['6(1) point (f)']],
+      ['Article 6(1) point (f)', ['6'], ['6(1) point (f)']],
+      ['Article 6 point (f)', ['6'], ['6 point (f)']],
+      ['Article 6 paragraph 1 point (f)', ['6'], ['6 paragraph 1 point (f)']],
+      ['Article 6, paragraph 1', ['6'], ['6 paragraph 1']],
+      ['Article 6(1), points (a) and (f)', ['6'], ['6(1) points (a) and (f)']],
+      ['Article 6(1) and (2)', ['6'], ['6(1) and (2)']],
+      ['Article 6(1), (2) and (3)', ['6'], ['6(1), (2) and (3)']],
+      ['Article 6(1)-(3)', ['6'], ['6(1)-(3)']],
+      ['Article 6(1) to (3)', ['6'], ['6(1)-(3)']],
+      ['Article 6(1)(a) to (f)', ['6'], ['6(1)(a)-(f)']],
+      ['Article 6(1), first subparagraph, point (f)', ['6'], ['6(1) first subparagraph point (f)']],
+      [
+        'Article 6(1), first and second subparagraphs',
+        ['6'],
+        ['6(1) first and second subparagraphs'],
+      ],
+      ['Article 6, second sentence', ['6'], ['6 second sentence']],
+      ['Article 6(1), introductory wording', ['6'], ['6(1) introductory wording']],
+      ['Article 6(1)(aa)', ['6'], ['6(1)(aa)']],
+      ['Article 6(1)(i)(i)', ['6'], ['6(1)(i)(i)']],
+      ['Article 6, points 4(a) and 5(b)', ['6'], ['6 points 4(a) and 5(b)']],
+      ['Article 6(1) and 7', ['6', '7'], ['6(1)']],
+      ['Article 6(1), points (a) and (f), 7', ['6', '7'], ['6(1) points (a) and (f)']],
+      ['Article 6, points 1 and 2, 7', ['6', '7'], ['6 points 1 and 2']],
+      ['Article 6(1), Article 7', ['6', '7'], ['6(1)']],
+      ['Articles 5(1) and 7(2)', ['5', '7'], ['5(1)', '7(2)']],
+      ['Articles 4(1) to 6(2)', ['4', '5', '5A', '6'], ['4(1)', '6(2)']],
+      ['Articles 6(1) to 6(3)', ['6'], ['6(1)-6(3)']],
+      ['Art 6', ['6'], []],
+      ['Arts 6 and 7', ['6', '7'], []],
+      ['Article 21a(1)', ['21A'], ['21a(1)']],
+      ['Article 21-A(1)', ['21A'], ['21-A(1)']],
+    ])('reads %j as the provisions it names', (selector, articles, notes) => {
+      const labels = articles.map((n) => `Article ${n}`);
+      const expected = {
+        sections: labels,
+        missed: [],
+        notes: notes.map((note) =>
+          whole(
+            note,
+            `Article ${/^\d+-?[a-z]?/i.exec(note)?.[0].replaceAll('-', '').toUpperCase()}`,
+          ),
+        ),
+      };
+      expect(read(selector)).toEqual(expected);
+      expect(read({ articles: selector.replace(/^\w+ /, '') })).toEqual(expected);
+    });
+
+    it.each<[string | SectionSelectors, string[], string[]]>([
+      ['Chapter III Section 2', ['CHAPTER III'], ['III Section 2']],
+      ['Chapter III, Section 2', ['CHAPTER III'], ['III Section 2']],
+      [{ chapters: 'III, Section 2' }, ['CHAPTER III'], ['III Section 2']],
+      [{ chapters: 'III, Sections 1 to 3' }, ['CHAPTER III'], ['III Sections 1-3']],
+      ['Chapter III, Section 2 and Chapter V', ['CHAPTER III', 'CHAPTER V'], ['III Section 2']],
+      ['Annex XI, Section 1, point 2', ['ANNEX XI'], ['XI Section 1 point 2']],
+      [{ annexes: 'XI, Section 1, point 2' }, ['ANNEX XI'], ['XI Section 1 point 2']],
+      [{ annexes: 'I, Section A' }, ['ANNEX I'], ['I Section A']],
+      [{ annexes: 'III, points 4 and 5' }, ['ANNEX III'], ['III points 4 and 5']],
+      [{ annexes: 'III, points 4, 5 and 6' }, ['ANNEX III'], ['III points 4, 5 and 6']],
+      [{ annexes: 'III, point 4 and 5' }, ['ANNEX III'], ['III point 4 and 5']],
+      ['Annex III point 4 and 5', ['ANNEX III'], ['III point 4 and 5']],
+      [{ annexes: 'III, point 4, V' }, ['ANNEX III', 'ANNEX V'], ['III point 4']],
+      ['Annex III, point 4, Annex 5', ['ANNEX III', 'ANNEX V'], ['III point 4']],
+      [{ annexes: 'III, 5' }, ['ANNEX III', 'ANNEX V'], []],
+      ['Annex V, Appendix 2', ['ANNEX V'], ['V Appendix 2']],
+    ])('reads %j as pinpoints of the enclosing division', (selector, sections, notes) => {
+      expect(read(selector)).toEqual({
+        sections,
+        missed: [],
+        notes: notes.map((note) => whole(note, sections[0] ?? '')),
+      });
+    });
+
+    it('reads a point below a lone annex named by its kind word', () => {
+      const body = 'Article 1\nOne.\nANNEX\nPoints.';
+      const headings = parseActStructure(body, 'markdown', 'EN');
+      for (const select of ['Annex, point 4', 'Annex point 4'].flatMap((annexes) => [
+        readSelectorString(annexes) ?? {},
+        { annexes },
+      ])) {
+        const r = extractSections(body, headings, select, 'EN');
+        expect(r.matched).toEqual(['ANNEX']);
+        expect(r.pinpoints).toHaveLength(1);
+      }
+    });
+
+    it('attaches a sub-unit to a provision number only, never to an item that is none', () => {
+      expect(read({ articles: 'foo, 6, 7' })).toMatchObject({
+        sections: ['Article 6', 'Article 7'],
+      });
+      expect(read({ chapters: 'Section (9), V, 4' })).toMatchObject({
+        sections: ['CHAPTER IV', 'CHAPTER V'],
+        notes: [],
+      });
+    });
+
+    it.each<[SectionSelectors, string[]]>([
+      [{ articles: '4-6' }, ['Article 4', 'Article 5', 'Article 5A', 'Article 6']],
+      [
+        { articles: '21-23' },
+        ['Article 21', 'Article 21A', 'Article 21B', 'Article 22', 'Article 23'],
+      ],
+      [{ articles: '5a-7' }, ['Article 5A', 'Article 6', 'Article 7']],
+      [{ articles: '21-21b' }, ['Article 21', 'Article 21A', 'Article 21B']],
+      [{ articles: '21 a to 21 b' }, ['Article 21A', 'Article 21B']],
+      [{ chapters: 'III-V' }, ['CHAPTER III', 'CHAPTER IIIA', 'CHAPTER IV', 'CHAPTER V']],
+      [{ chapters: '3-4' }, ['CHAPTER III', 'CHAPTER IIIA', 'CHAPTER IV']],
+      [{ annexes: 'II-III' }, ['ANNEX II', 'ANNEX III']],
+      [{ annexes: 'II to V' }, ['ANNEX II', 'ANNEX III', 'ANNEX IIIA', 'ANNEX IV', 'ANNEX V']],
+    ])('expands %j to every provision between its ends', (selector, sections) => {
+      expect(read(selector)).toEqual({ sections, missed: [], notes: [] });
+    });
+
+    it('names the inserted end a range lacks and serves the provisions up to it', () => {
+      expect(read({ articles: '22-23b' })).toEqual({
+        sections: ['Article 22', 'Article 23', 'Article 23A'],
+        missed: ['Article 23B'],
+        notes: [],
+      });
+      expect(read({ articles: '4a-6' })).toEqual({
+        sections: ['Article 5', 'Article 5A', 'Article 6'],
+        missed: ['Article 4A'],
+        notes: [],
+      });
+    });
+
+    it.each(['21b-21a', '21a-21', '6-5a'])('does not expand %s, whose ends descend', (articles) => {
+      const r = extractSections(act, outline, { articles }, 'EN');
+      expect(r).toMatchObject({ invalidRanges: [articles], sections: [] });
+    });
+
+    it('serves a range whose ends the body prints in another order', () => {
+      const body = 'CHAPTER 2\nTwo.\nCHAPTER 1\nOne.';
+      const headings = parseActStructure(body, 'markdown', 'EN');
+      const r = extractSections(body, headings, { chapters: '1-2' }, 'EN');
+      expect(r.matched).toEqual(['CHAPTER 2', 'CHAPTER 1']);
+    });
+
+    it('leaves out an inserted chapter standing outside the run its range names', () => {
+      const titles = ['1', '2', '3', '1', '1a', '2'].map((n, i) => `CHAPTER ${n}\nRun ${i}.`);
+      const body = titles.join('\n');
+      const headings = parseActStructure(body, 'markdown', 'EN');
+      const matched = (chapters: string) =>
+        extractSections(body, headings, { chapters }, 'EN').matched;
+      expect(matched('1-3')).toEqual(['CHAPTER 1', 'CHAPTER 2', 'CHAPTER 3']);
+      expect(matched('1a')).toEqual(['CHAPTER 1A']);
+    });
+
+    it('counts inserted provisions toward the 500 entries a call expands', () => {
+      const expand = (articles: string) => extractSections(act, outline, { articles }, 'EN');
+      expect(expand('1-496').requested).toHaveLength(500);
+      expect(expand('1-497')).toMatchObject({ invalidRanges: ['1-497'], sections: [] });
+    });
+
+    it.each([
+      ['Article 6/7', 'Article 6/7'],
+      ['Article 6 GDPR', 'Article 6 GDPR'],
+      ['Article 6 of', 'Article 6 OF'],
+      ['Article 5 and', 'Article 5 AND'],
+      ['5 to Article', 'Article 5 TO'],
+      ['Article 6(1', 'Article 6(1'],
+      ['Article 6(bad)', 'Article 6(BAD)'],
+      ['Article 9;', 'Article 9;'],
+      ['Article 5..7', 'Article 5..7'],
+      ['Article 9, §2', 'Article 9'],
+    ])('reports %j as a miss, not an unreadable selector', (selector, missed) => {
+      const result = read(selector);
+      expect(result).toMatchObject({ sections: [], notes: [] });
+      expect((result as { missed: string[] }).missed[0]).toBe(missed);
+    });
+  });
+});
+
 describe('a select sent as one string (#195)', () => {
   it.each<[string, SectionSelectors]>([
     ['Article 4', { articles: '4' }],
+    ['Art. 4', { articles: '4' }],
+    ['Articles 4', { articles: '4' }],
     ['4 article', { articles: '4' }],
     ['ARTICLE 4', { articles: '4' }],
     ['Artikel 4', { articles: '4' }],
@@ -2556,8 +3184,6 @@ describe('a select sent as one string (#195)', () => {
     ['a section in another language', 'ABSCHNITT 2'],
     ['two kinds', 'Article 4, Annex II'],
     ['two kind words in one token', 'Article Annex'],
-    ['an abbreviation', 'Art. 4'],
-    ['a plural', 'Articles 4'],
     ['a colon', 'article:50'],
     ['words after the number', 'Article 4 of the Regulation'],
     ['an article word with no number', 'Article'],
@@ -2601,21 +3227,11 @@ describe('a select sent as one string (#195)', () => {
     ['repeated tokens', (n) => 'Article 1,'.repeat(n / 10)],
   ])(
     'reads a caller-sized string in linear time on %s',
-    async (label, build) => {
-      const timed = (n: number) => {
+    (_label, build) =>
+      expectLinearReads((n) => {
         const text = build(n);
-        return () => {
-          for (let round = 0; round < 10; round++) readSelectorString(text);
-        };
-      };
-      const base = await bestCpuMs(timed(5_000));
-      for (let n = 10_000; n <= 320_000; n *= 2) {
-        const t = await bestCpuMs(timed(n));
-        const timings = `${label}: ${t.toFixed(3)} ms at ${n}, ${base.toFixed(3)} ms at 5000`;
-        expect(t, timings).toBeLessThan(1_000);
-        if (n === 320_000) expect(t / base, timings).toBeLessThan(256);
-      }
-    },
+        return () => readSelectorString(text);
+      }),
     CPU_TIMED_TEST_TIMEOUT_MS,
   );
 });
@@ -5347,12 +5963,21 @@ describe('verify fix round: Roman ranges, Greek/Bulgarian single-letter annexes,
       'Body 11.',
     ].join('\n');
     const headings = parseActStructure(md, 'markdown', 'EN');
-    for (const range of ['I-V', 'I-X', 'V-I', 'I-I', 'X-I', 'Ι-V', 'V-Ι', 'Ι-Χ']) {
+    for (const range of ['V-I', 'X-I', 'V-Ι']) {
       const sel = extractSections(md, headings, { chapters: range }, 'EN');
       expect(sel.matched).toEqual([]);
       expect(sel.missed).toHaveLength(1);
     }
 
+    for (const range of ['I-V', 'Ι-V', 'I-X', 'Ι-Χ']) {
+      const sel = extractSections(md, headings, { chapters: range }, 'EN');
+      expect(sel.matched).toEqual(
+        range.endsWith('V')
+          ? ['CHAPTER I', 'CHAPTER II', 'CHAPTER IV']
+          : ['CHAPTER I', 'CHAPTER II', 'CHAPTER IV', 'CHAPTER VI', 'CHAPTER IX'],
+      );
+    }
+    expect(extractSections(md, headings, { chapters: 'I-I' }, 'EN').matched).toEqual(['CHAPTER I']);
     // Real hyphenated lettered insertions still collapse and match.
     const annexMd = 'ANNEX I-A\nA.\nANNEX I-C\nC.\nANNEX III-A\nIIIA.\nCHAPTER 1-A\n1A.';
     const annexHeadings = parseActStructure(annexMd, 'markdown', 'EN');

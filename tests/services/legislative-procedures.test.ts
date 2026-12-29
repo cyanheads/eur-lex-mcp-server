@@ -8,12 +8,12 @@
 import { JsonRpcErrorCode, McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it, vi } from 'vitest';
+import { BEST_EFFORT_READ_TIMEOUT_MS } from '@/services/cellar-sparql/cellar-read.js';
 import type { CellarSparqlService } from '@/services/cellar-sparql/cellar-sparql-service.js';
 import {
   fetchLegislativeProcedures,
   fetchLegislativeProceduresBatch,
 } from '@/services/cellar-sparql/legislative-procedures.js';
-import { BEST_EFFORT_READ_TIMEOUT_MS } from '@/services/cellar-sparql/relation-traversal.js';
 import {
   CELLAR_REQUEST_LIMIT_BYTES,
   sparqlRequestBytes,
@@ -88,10 +88,15 @@ describe('fetchLegislativeProcedures', () => {
     expect(sparql).toContain(
       `{ <${WORK}> cdm:work_part_of_dossier ?procedure . }\n          UNION\n          { ?procedure cdm:dossier_produces_resource_legal <${WORK}> . }\n          UNION\n          { ?procedure cdm:dossier_initiated_by_act_preparatory <${WORK}> . }`,
     );
-    // Only a dossier carrying a procedure reference is a procedure: the pattern is required.
-    expect(sparql).toMatch(
-      /\n {6}\?procedure cdm:procedure_code_interinstitutional_reference_procedure \?procedureRef \.\n/,
+    // A required join would hide a partial dossier before the replica check (#302).
+    expect(sparql).toContain(
+      'OPTIONAL { ?procedure cdm:procedure_code_interinstitutional_reference_procedure ?procedureRef . }',
     );
+    expect(sparql).toContain('!BOUND(?procedureRef)');
+    expect(sparql).toContain('http://publications.europa.eu/resource/procedure/');
+    // A dossier not loaded yet holds its class and a date, with no alias of any kind.
+    expect(sparql).toContain('FILTER(?_dossierType = cdm:dossier)');
+    expect(sparql).toContain('(BOUND(?_dossierType) && !BOUND(?_dossierAlias))');
     for (const [predicate, variable] of [
       ['dossier_adopted-proposal', 'adopted'],
       ['dossier_withdrawn-proposal', 'withdrawn'],
@@ -326,6 +331,7 @@ describe('fetchLegislativeProceduresBatch', () => {
     await expect(fetchLegislativeProceduresBatch({ query }, [], ctx)).resolves.toEqual({
       kind: 'read',
       proceduresByWork: new Map(),
+      partialWorks: new Set(),
     });
     await expect(
       fetchLegislativeProceduresBatch(
@@ -336,6 +342,7 @@ describe('fetchLegislativeProceduresBatch', () => {
     ).resolves.toEqual({
       kind: 'read',
       proceduresByWork: new Map(),
+      partialWorks: new Set(),
     });
     expect(query).not.toHaveBeenCalled();
   });
@@ -380,6 +387,10 @@ describe('fetchLegislativeProceduresBatch', () => {
       // Non-standard reference shape kept verbatim, no flags recorded -> no status.
       batchRow(WORK_GDPR, { ref: '2008/0073/' }),
       // Incomplete rows skipped.
+      {
+        actWork: { type: 'uri', value: WORK_MULTI },
+        partialDossier: { type: 'literal', value: '1' },
+      },
       { actWork: { type: 'uri', value: WORK_NONE } },
       { procedureRef: { type: 'literal', value: '2020/0001/COD' } },
     ]);
@@ -404,6 +415,7 @@ describe('fetchLegislativeProceduresBatch', () => {
       { reference: '2012/0011(COD)' },
     ]);
     expect(readResult.proceduresByWork.has(WORK_NONE)).toBe(false);
+    expect(readResult.partialWorks).toEqual(new Set([WORK_MULTI]));
     // Search-row summaries never carry withdrawal_date or adopted_acts.
     for (const list of readResult.proceduresByWork.values()) {
       for (const proc of list) {

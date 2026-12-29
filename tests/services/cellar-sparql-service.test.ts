@@ -25,6 +25,7 @@ import { eurlex_lookup_celex } from '@/mcp-server/tools/definitions/eurlex-looku
 import { eurlex_query_sparql } from '@/mcp-server/tools/definitions/eurlex-query-sparql.tool.js';
 import { eurlex_search_documents } from '@/mcp-server/tools/definitions/eurlex-search-documents.tool.js';
 import { withTimeoutAlternative } from '@/mcp-server/tools/timeout-alternative.js';
+import { isDegradableCellarError } from '@/services/cellar-sparql/cellar-read.js';
 import {
   CellarSparqlService,
   enforceLimitInQuery,
@@ -36,7 +37,6 @@ import { fetchLegislativeProceduresBatch } from '@/services/cellar-sparql/legisl
 import {
   countUnannotatedInterpretingRulings,
   findConsolidationBaseCelex,
-  isDegradableCellarError,
 } from '@/services/cellar-sparql/relation-traversal.js';
 
 const TEST_SERVER_CONFIG = {

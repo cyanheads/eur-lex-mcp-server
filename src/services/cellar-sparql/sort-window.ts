@@ -53,12 +53,21 @@ const DATE_FLOOR = '1000-01-01';
  * below by the floor: CELLAR's plan for a range open below drops in-range matches,
  * so the page skips rows with no error. The floor admits the same rows as no bound.
  */
-export function dateRangeFilters(dateFrom?: string, dateTo?: string): string[] {
+export function dateRangeFilters(
+  dateFrom?: string,
+  dateTo?: string,
+  variable: '?date' | '?published' = '?date',
+): string[] {
   const lowerBound = dateFrom || (dateTo ? DATE_FLOOR : undefined);
   return [
-    ...(lowerBound ? [`FILTER(?date >= "${lowerBound}"^^xsd:date)`] : []),
-    ...(dateTo ? [`FILTER(?date <= "${dateTo}"^^xsd:date)`] : []),
+    ...(lowerBound ? [`FILTER(${variable} >= "${lowerBound}"^^xsd:date)`] : []),
+    ...(dateTo ? [`FILTER(${variable} <= "${dateTo}"^^xsd:date)`] : []),
   ];
+}
+
+/** An empty later page cannot establish whether the same filters matched earlier rows. */
+export function emptyOffsetNotice(offset: number): string {
+  return `No rows at offset ${offset}. The results may end before this page or nothing may match. Retry with offset 0.`;
 }
 
 /** Rows a sorted CELLAR query can reach: `OFFSET + LIMIT` may not exceed it. */
@@ -97,17 +106,24 @@ export interface WindowedPage {
  * rows bounded by `date_to` alone. The window starts at the caller's `date_from`,
  * or else at the last date's year, the earlier years following one at a time.
  */
-export function windowEndRoute(noun: string, lastDate?: string, dateFrom?: string): string {
+export function windowEndRoute(
+  noun: string,
+  lastDate?: string,
+  dateFrom?: string,
+  field: 'date' | 'published' = 'date',
+): string {
+  const from = `${field}_from`;
+  const to = `${field}_to`;
   if (!lastDate) {
-    return 'To continue, narrow the search with date_from/date_to or another filter and page from offset 0.';
+    return `To continue, narrow the search with ${from}/${to} or another filter and page from offset 0.`;
   }
-  const again = `(results run newest first; ${noun} dated ${lastDate} appear again)`;
+  const again = `(results run newest first; ${noun} ${field === 'published' ? 'published' : 'dated'} ${lastDate} appear again)`;
   if (dateFrom) {
-    return `To continue, search date_from=${dateFrom}, date_to=${lastDate} ${again} and page from offset 0, or narrow with another filter.`;
+    return `To continue, search ${from}=${dateFrom}, ${to}=${lastDate} ${again} and page from offset 0, or narrow with another filter.`;
   }
   const year = lastDate.slice(0, 4);
   const earlier = String(Number(year) - 1).padStart(4, '0');
-  return `To continue, search date_from=${year}-01-01, date_to=${lastDate} ${again} and page from offset 0, then each earlier calendar year in turn (date_from=${earlier}-01-01, date_to=${earlier}-12-31, and so on); a closed window answers much faster than date_to alone. Or narrow with another filter.`;
+  return `To continue, search ${from}=${year}-01-01, ${to}=${lastDate} ${again} and page from offset 0, then each earlier calendar year in turn (${from}=${earlier}-01-01, ${to}=${earlier}-12-31, and so on); a closed window answers much faster than ${to} alone. Or narrow with another filter.`;
 }
 
 /** Read a page of `rowCount` rows fetched at `offset` with {@link windowedLimit}. */

@@ -19,8 +19,8 @@ import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { eurlex_get_document } from '@/mcp-server/tools/definitions/eurlex-get-document.tool.js';
+import { SOURCE_WORK_URI_MAX_LENGTH } from '@/services/cellar-sparql/cellar-read.js';
 import { initCellarSparqlService } from '@/services/cellar-sparql/cellar-sparql-service.js';
-import { SOURCE_WORK_URI_MAX_LENGTH } from '@/services/cellar-sparql/relation-traversal.js';
 import { initEurLexContentService } from '@/services/eurlex-content/eurlex-content-service.js';
 import {
   ALIAS_WORKS,

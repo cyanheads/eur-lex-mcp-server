@@ -1,6 +1,6 @@
 /**
  * @fileoverview An act's citation facts — its ELI, Official Journal reference,
- * typed dates of effect, and transposition deadlines — read by one aggregate-only
+ * typed dates of effect and deadlines — read by one aggregate-only
  * query that eurlex_get_document and the eurlex://document/{celexNumber} resource
  * run beside their other metadata queries; the amending acts that changed an
  * article setting one of those dates (#188); and the amending acts dated after a
@@ -11,9 +11,9 @@
 
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { LANGUAGE_AUTHORITY_URI } from './cdm-labels.js';
+import { BEST_EFFORT_READ_TIMEOUT_MS, isDegradableCellarError } from './cellar-read.js';
 import { CellarSparqlService } from './cellar-sparql-service.js';
 import { normalizePublicationsEli, PUBLICATIONS_ELI_NAMESPACE } from './eli-resolution.js';
-import { BEST_EFFORT_READ_TIMEOUT_MS, isDegradableCellarError } from './relation-traversal.js';
 import { cellarDate } from './sort-window.js';
 import type { SparqlBinding } from './types.js';
 
@@ -33,17 +33,21 @@ export type EffectType = (typeof EFFECT_TYPES)[keyof typeof EFFECT_TYPES];
 /** The `dates_of_effect` types, in the order entries on the same date are listed. */
 export const EFFECT_TYPE_VALUES = Object.values(EFFECT_TYPES) as [EffectType, ...EffectType[]];
 
-/** One typed date of effect. */
-export interface DateOfEffect {
+/** A deadline with the clause setting it, numbered as CELLAR records it. */
+export interface Deadline {
   date: string;
-  /** The clause that sets the date (`Article 113(a)`), numbered as CELLAR records it. */
   provision?: string;
+}
+
+/** One typed date of effect. */
+export interface DateOfEffect extends Deadline {
   type?: EffectType;
 }
 
 /** The citation facts of an act; each is absent when CELLAR records none. */
 export interface ActCitation {
   dates_of_effect?: DateOfEffect[];
+  deadlines?: Deadline[];
   eli?: string;
   oj_reference?: string;
   transposition_deadlines?: string[];
@@ -81,7 +85,7 @@ function mayPredateEnglishEdition(actCelex: string | undefined): boolean {
 
 /**
  * The citation query: the served work's ELI (a consolidated text's own
- * point-in-time ELI), the act's typed entry-into-force dates, transposition
+ * point-in-time ELI), the act's typed dates of effect, annotated deadlines, transposition
  * deadlines, Official Journal facts (the issue it was published in, its
  * act-by-act publication, and the page ranges of its English and, for an act that
  * can predate the English edition, original-language manifestations), and
@@ -120,6 +124,7 @@ SELECT
   (MIN(STR(?eliValue)) AS ?eli)
   (MIN(STR(?eliAliasValue)) AS ?eliAlias)
   (GROUP_CONCAT(DISTINCT CONCAT(STR(?entryIntoForceDate), "|", COALESCE(STR(?effectType), ""), "|", COALESCE(ENCODE_FOR_URI(STR(?effectComment)), "")); separator=" ") AS ?datesOfEffect)
+  (GROUP_CONCAT(DISTINCT CONCAT(STR(?deadline), "||", COALESCE(ENCODE_FOR_URI(STR(?deadlineComment)), "")); separator=" ") AS ?deadlines)
   (GROUP_CONCAT(DISTINCT STR(?transpositionDate); separator=" ") AS ?transposition)
   (MIN(CONCAT(COALESCE(STR(?ojIssueDate), ""), "|", COALESCE(STR(?ojIssueCollection), ""), "|", COALESCE(STR(?ojIssueNumber), ""), "|", COALESCE(STR(?ojIssueClass), ""))) AS ?ojIssue)
   (MIN(CONCAT(COALESCE(STR(?ojActDate), ""), "|", COALESCE(STR(?ojActCollection), ""), "|", COALESCE(STR(?ojActYear), ""), "|", COALESCE(STR(?ojActNumber), ""))) AS ?ojAct)
@@ -138,6 +143,15 @@ WHERE {
         <${OWL}annotatedTarget> ?entryIntoForceDate ;
         ${TYPE_OF_DATE} ?effectType .
       OPTIONAL { ?effectAxiom ${COMMENT_ON_DATE} ?effectComment . }
+    }
+  }
+  OPTIONAL {
+    <${actWork}> cdm:resource_legal_date_deadline ?deadline .
+    OPTIONAL {
+      ?deadlineAxiom <${OWL}annotatedSource> <${actWork}> ;
+        <${OWL}annotatedProperty> cdm:resource_legal_date_deadline ;
+        <${OWL}annotatedTarget> ?deadline ;
+        ${COMMENT_ON_DATE} ?deadlineComment .
     }
   }
   OPTIONAL { <${servedWork}> cdm:resource_legal_eli ?eliValue . }
@@ -317,7 +331,7 @@ function provisionOf(comment: string): string | undefined {
   return;
 }
 
-/** One real-dated item of the `?datesOfEffect` aggregate. */
+/** One real-dated item of the dates of effect or deadlines aggregate. */
 interface DatedItem {
   /** The axiom's `comment_on_date`, decoded, its tokens as CELLAR stores them. */
   comment: string;
@@ -327,7 +341,7 @@ interface DatedItem {
 }
 
 /**
- * The items of the `?datesOfEffect` aggregate, each `date|type|comment` with the
+ * The items of a date aggregate, each `date|type|comment` with the
  * comment URI-encoded after the item's last `|`, split into their parts. An item
  * dated with one of CELLAR's values for no date ({@link cellarDate}) is none (#187).
  */
@@ -395,6 +409,37 @@ export function isActCitationPartial(binding: SparqlBinding | undefined): boolea
   return CellarSparqlService.bindingValue(binding, 'actHasCelex') === '0';
 }
 
+/**
+ * One deadline can cite several provisions. CELLAR can repeat the kind after
+ * {ET} or leave it implicit. A separate CELEX in that list is not a provision.
+ * Only carry a kind across a bare provision number, never across an unknown token.
+ */
+function readDeadlines(value: string | undefined): Deadline[] {
+  const byDate = new Map<string, Set<string>>();
+  for (const { date, comment } of datedItems(value)) {
+    if (date === '9999-12-31') continue;
+    const clauses = byDate.get(date) ?? new Set<string>();
+    byDate.set(date, clauses);
+    const [, provisions, other] = comment.replace(COMMENT_TOKEN, '{$1}').split('{V}');
+    if (!provisions || other !== undefined) continue;
+    let kind: string | undefined;
+    for (const part of provisions.split('{ET}')) {
+      const ref = part.trim();
+      const clause = kind && isProvisionNumber(ref) ? `${kind} ${ref}` : ref;
+      const provision = provisionOf(`{V} ${clause}`);
+      if (provision) clauses.add(provision);
+      kind = provision ? clause.split(/\s+/, 1)[0] : undefined;
+    }
+  }
+  return [...byDate]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .flatMap(([date, clauses]): Deadline[] =>
+      clauses.size
+        ? [...clauses].sort(PROVISION_ORDER.compare).map((provision) => ({ date, provision }))
+        : [{ date }],
+    );
+}
+
 /** The citation facts of the citation query's row ({@link actCitationQuery}). */
 export function readActCitation(binding: SparqlBinding | undefined): ActCitation {
   const value = (name: string) => CellarSparqlService.bindingValue(binding, name);
@@ -426,6 +471,7 @@ export function readActCitation(binding: SparqlBinding | undefined): ActCitation
     originalPages: pairs('ojOriginalPages'),
   });
   const datesOfEffect = readDatesOfEffect(value('datesOfEffect'));
+  const deadlines = readDeadlines(value('deadlines'));
   // A deadline CELLAR records with no date (#187) is dropped, real ones beside it kept.
   const transposition = [
     ...new Set(
@@ -444,11 +490,12 @@ export function readActCitation(binding: SparqlBinding | undefined): ActCitation
     ...(eli ? { eli } : {}),
     ...(ojReference ? { oj_reference: ojReference } : {}),
     ...(datesOfEffect.length > 0 ? { dates_of_effect: datesOfEffect } : {}),
+    ...(deadlines.length > 0 ? { deadlines } : {}),
     ...(transposition.length > 0 ? { transposition_deadlines: transposition } : {}),
   };
 }
 
-/** An amending act that changed an article setting one of an act's dates of effect (#188). */
+/** An amending act that changed an article setting a date of effect or a deadline. */
 export interface DateAmendment {
   /** The date-setting articles it changed, numbered as CELLAR records them, sorted. */
   articles: string[];
@@ -525,10 +572,13 @@ function dateSettingArticles(value: string | undefined): Set<string> {
 export function readDateAmendments(
   bindings: SparqlBinding[],
   citation: SparqlBinding | undefined,
+  deadlines?: readonly Deadline[],
 ): DateAmendment[] {
-  const articles = [
-    ...dateSettingArticles(CellarSparqlService.bindingValue(citation, 'datesOfEffect')),
-  ];
+  const articles = dateSettingArticles(CellarSparqlService.bindingValue(citation, 'datesOfEffect'));
+  for (const { provision } of deadlines ?? []) {
+    const number = /^Article (\d+[a-z]{0,2})/.exec(provision ?? '')?.[1];
+    if (number) articles.add(number);
+  }
   const byCelex = new Map<string, Set<string>>();
   for (const binding of bindings) {
     const celex = CellarSparqlService.bindingValue(binding, 'amenderCelex');

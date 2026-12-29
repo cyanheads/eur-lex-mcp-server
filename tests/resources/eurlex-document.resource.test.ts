@@ -1111,6 +1111,33 @@ describe('eurlex_document_resource', () => {
       return (await eurlex_document_resource.handler(params, ctx)) as Record<string, unknown>;
     };
 
+    it.each(['32024R1689', '02024R1689-20260727'])(
+      'reads deadlines from the base act for %s (#314)',
+      async (celexNumber) => {
+        mockQuery.mockImplementation(async (q: string) => {
+          const rows = await fakeConsolidationCellar(q);
+          if (!q.includes('AS ?deadlines)')) return rows;
+          expect(q).toContain(`<${WORK.aiAct}> cdm:resource_legal_date_deadline ?deadline`);
+          expect(q).toContain('annotatedProperty> cdm:resource_legal_date_deadline');
+          expect(q).toContain('annotatedTarget> ?deadline');
+          expect(q).toContain('annotation#comment_on_date> ?deadlineComment');
+          return [
+            {
+              deadlines: {
+                type: 'literal',
+                value: '2027-08-02||%7BV%7D%20%7BART%7D%20111.3 9999-12-31||',
+              },
+            },
+          ];
+        });
+        const ctx = createMockContext({ errors: eurlex_document_resource.errors });
+        const params = eurlex_document_resource.params!.parse({ celexNumber });
+        expect(await eurlex_document_resource.handler(params, ctx)).toMatchObject({
+          deadlines: [{ date: '2027-08-02', provision: 'Article 111.3' }],
+        });
+      },
+    );
+
     const FIELDS = ['eli', 'oj_reference', 'dates_of_effect', 'transposition_deadlines'];
     // Three of its application dates are partial, each set by a point of Article 113 (#181).
     const AI_ACT_DATES = [

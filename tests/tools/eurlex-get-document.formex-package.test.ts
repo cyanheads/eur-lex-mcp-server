@@ -211,7 +211,7 @@ describe('eurlex_get_document on a zipped Formex package (#108)', () => {
     expect(result.content_unavailability_reason).toBe('no_representation');
     expect(result.available_languages).toEqual(['EN', 'FR']);
     expect(text.split('\n').at(-1)).toBe(
-      '*No xml body exists for this work in the requested language. It is held in EN, but not as xml there: format "html" or "markdown" may serve it.*',
+      '*No xml body exists for this work in the requested language. It is held in EN, but not as xml there.*',
     );
   });
 

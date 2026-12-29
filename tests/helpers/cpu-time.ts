@@ -37,6 +37,30 @@ export async function bestCpuMs(run: () => unknown, rounds = 5): Promise<number>
   return best;
 }
 
+/**
+ * Ten synchronous reads per sample keep the 5k baseline above clock resolution.
+ * Always measure the full baseline. At larger sizes a passing sample settles the
+ * best-of-five assertion because further measurements can only lower the minimum.
+ */
+export async function expectLinearReads(setup: (n: number) => () => unknown) {
+  const batch = (n: number) => {
+    const read = setup(n);
+    return () => {
+      for (let i = 0; i < 10; i++) read();
+    };
+  };
+  const base = await bestCpuMs(batch(5_000));
+  for (let n = 10_000; n <= 320_000; n *= 2) {
+    const run = batch(n);
+    const limit = n === 320_000 ? Math.min(1_000, 256 * base) : 1_000;
+    let best = Number.POSITIVE_INFINITY;
+    for (let round = 0; round < 5 && best >= limit; round++) {
+      best = Math.min(best, await cpuMs(run));
+    }
+    expect(best, `CPU ms per ten reads at ${n}, baseline ${base} ms at 5000`).toBeLessThan(limit);
+  }
+}
+
 const SMALL = 5_000;
 const LARGE = 80_000;
 

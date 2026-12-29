@@ -58,7 +58,7 @@ import { AMENDING_FORMEX, AMENDING_HTML } from '../fixtures/eurlex-amending-act.
 import { CONSOLIDATED_ACT_HTML } from '../fixtures/eurlex-consolidated-act.js';
 import { LEGACY_ACT_HTML, LEGACY_TWO_CHAPTER_ACT_HTML } from '../fixtures/eurlex-legacy-act.js';
 import { readCommonMark, readCommonMarkTarget } from '../helpers/commonmark.js';
-import { bestCpuMs, CPU_TIMED_TEST_TIMEOUT_MS } from '../helpers/cpu-time.js';
+import { CPU_TIMED_TEST_TIMEOUT_MS, expectLinearReads } from '../helpers/cpu-time.js';
 import { htmlToMarkdown } from '../helpers/markdown.js';
 import { queryRoles, roles } from '../helpers/query-roles.js';
 
@@ -5514,6 +5514,36 @@ describe('eurlex_get_document', () => {
       expectNoPlaceholder(result);
     });
 
+    it('reports amendments touching the second deadline article without changing dates of effect (#314)', async () => {
+      mockSparqlQuery.mockImplementation(async (q: string) => {
+        const rows = await fakeConsolidationCellar(q);
+        if (!q.includes('AS ?deadlines)')) return rows;
+        return [
+          {
+            deadlines: {
+              type: 'literal',
+              value: `2028-08-02||${encodedComment('{V} {ART} 111.2 {ET} 113.4')}`,
+            },
+          },
+        ];
+      });
+      const result = await runToolContract(eurlex_get_document, {
+        celex_number: '32024R1689',
+        content_mode: 'metadata_only',
+      });
+      expect(result.structuredContent).toMatchObject({
+        deadlines: [
+          { date: '2028-08-02', provision: 'Article 111.2' },
+          { date: '2028-08-02', provision: 'Article 113.4' },
+        ],
+        notice: expect.stringContaining('deadlines'),
+      });
+      expect(result.structuredContent).not.toHaveProperty('dates_of_effect');
+      expect(textOf(result)).toContain('2028-08-02 (Article 113.4)');
+      expect(textOf(result)).toContain('32026R1744 (Article 113)');
+      expect(textOf(result)).not.toContain('dates_of_effect');
+    });
+
     // --- #188 ---
 
     const AI_ACT_NOTICE =
@@ -6623,7 +6653,9 @@ describe('eurlex_get_document', () => {
       const served: string[] = [];
       for (let call = 0; call < 3; call++) {
         const result = await getByWork(NIM_WORK);
-        served.push(eurlex_get_document.output.parse(result.structuredContent).celex_number);
+        const confirmed = eurlex_get_document.output.parse(result.structuredContent).celex_number;
+        if (!confirmed) throw new Error('Expected a CELEX for a national measure');
+        served.push(confirmed);
       }
       expect(served).toEqual([LOWEST, LOWEST, LOWEST]);
       mockFetchContent.mockResolvedValue({
@@ -6957,7 +6989,111 @@ describe('eurlex_get_document', () => {
       },
     );
 
-    it.each(['4', 'Section 2', 'Article 4, Annex II', 'Art. 4'])(
+    it('characterizes a mixed list of repeated and multilingual sections (#305)', async () => {
+      const result = await fetchSelect(['Artikel 4', 'Annex II', 'Article 4']);
+      expect(result.structuredContent).toMatchObject({
+        selection: { requested: ['Article 4', 'Article 4', 'ANNEX II'], missed: [] },
+        selected_sections: [{ label: 'Article 4' }, { label: 'ANNEX II' }],
+      });
+      expect(contentText(result).match(/Body four\./g)).toHaveLength(1);
+    });
+
+    it.each<[string | string[]]>([
+      ['Article 4(1)(f)'],
+      ['Arts. 4–5 and 4(1)(f)'],
+      [['Art. 4(1)(f)', 'Annex II']],
+    ])('selects whole parents for %j and discloses pinpoints (#305)', async (select) => {
+      const result = await fetchSelect(select);
+      expect(result.structuredContent).toMatchObject({
+        notice: expect.stringContaining('4(1)(f)'),
+        selection: { missed: [] },
+      });
+      expect(contentText(result)).toContain('whole Article 4');
+      expect(contentText(result).match(/Body four\./g)).toHaveLength(1);
+    });
+
+    it.each<[string | Record<string, string>, string, string]>([
+      ['Article 4(1), points (a) and (f)', '4(1) points (a) and (f)', 'Article 4'],
+      ['Annex II, points 4 and 5', 'II points 4 and 5', 'ANNEX II'],
+      [{ annexes: 'II, Section 1, point 2' }, 'II Section 1 point 2', 'ANNEX II'],
+    ])(
+      'discloses the pinpoint of %j on both channels, with no miss (#305)',
+      async (select, cited, label) => {
+        const result = await fetchSelect(select);
+        const disclosed = `For "${cited}", selected the whole ${label}.`;
+        expect(result.structuredContent).toMatchObject({
+          notice: expect.stringContaining(disclosed),
+          selection: { matched: [label], missed: [] },
+        });
+        expect(contentText(result)).toContain(disclosed);
+        expect(contentText(result)).not.toContain('no such section');
+      },
+    );
+
+    it('answers a string that is no citation with a miss on both channels (#305)', async () => {
+      const result = await fetchSelect('Article 4/5');
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        selection: { matched: [], missed: ['Article 4/5'] },
+      });
+      expect(contentText(result)).toContain('Article 4/5');
+    });
+
+    it('returns the recitals of a recommendation beside its headings on both channels (#309)', async () => {
+      mockSparqlQuery.mockResolvedValue([makeMetaBinding({ celex: '32020Y0720(01)' })]);
+      mockFetchContent.mockResolvedValue({
+        content:
+          '<p class="oj-normal">(1)</p>\n<p class="oj-normal">First ground.</p>\n<p class="oj-normal">(2)</p>\n<p class="oj-normal">Second ground.</p>\n<p class="oj-ti-grseq-1">SECTION 1</p>\n<p class="oj-normal">Measures.</p>',
+        contentAvailable: true,
+        format: 'html',
+        language: 'EN',
+      });
+      const celex_number = '32020Y0720(01)';
+      const outline = await runToolContract(eurlex_get_document, { celex_number, outline: true });
+      expect(outline.structuredContent).toMatchObject({
+        outline: [{ label: 'Recitals 1–2' }, { kind: 'heading', number: '1', label: 'SECTION 1' }],
+      });
+      expect(contentText(outline)).toContain('Recitals 1–2');
+      const result = await runToolContract(eurlex_get_document, {
+        celex_number,
+        select: 'Recital 2',
+      });
+      expect(result.structuredContent).toMatchObject({
+        selection: { matched: ['Recital 2'], missed: [] },
+      });
+      expect(contentText(result)).toContain('Second ground.');
+      expect(contentText(result)).not.toContain('Measures.');
+    });
+
+    it('handles guideline paragraphs nested inside headings on both channels (#309)', async () => {
+      mockSparqlQuery.mockResolvedValue([makeMetaBinding({ celex: '52024XC03014' })]);
+      mockFetchContent.mockResolvedValue({
+        content:
+          '<p class="oj-ti-grseq-1">Introduction</p>\n<table><tr><td><p class="oj-normal">1.</p></td><td><p>Example prose.</p></td></tr></table>\n<hr class="oj-note"/><p class="oj-note">Note text.</p>',
+        contentAvailable: true,
+        format: 'html',
+        language: 'EN',
+      });
+      const celex_number = '52024XC03014';
+      const outline = await runToolContract(eurlex_get_document, { celex_number, outline: true });
+      expect(outline.structuredContent).toMatchObject({
+        outline: [{ kind: 'heading', number: '1', label: 'Introduction', offset: 0 }],
+      });
+      expect(contentText(outline)).toContain('Introduction');
+      const result = await runToolContract(eurlex_get_document, {
+        celex_number,
+        select: { headings: '1', paragraphs: '1' },
+      });
+      expect(result.structuredContent).toMatchObject({
+        selection: { matched: ['Introduction', 'Paragraph 1'], missed: [] },
+        structure_detected: true,
+      });
+      expect(contentText(result).match(/Example prose\./g)).toHaveLength(1);
+      expect(contentText(result)).not.toContain('Note text.');
+      expect(contentText(result)).not.toContain('applies to case law');
+    });
+
+    it.each(['4', 'Section 2', 'Article 4, Annex II', 'Art. 4 of the Regulation'])(
       'keeps rejecting select %j as a string',
       async (select) => {
         const result = await fetchSelect(select);
@@ -6998,6 +7134,25 @@ describe('eurlex_get_document', () => {
         selection: { requested: matched, matched, missed: [] },
       });
     });
+
+    it.each<[unknown, string[], string]>([
+      [{ annexes: ['II, point 4', '1'] }, ['ANNEX II', 'ANNEX 1'], 'II point 4'],
+      [{ annexes: ['II, point 4', 1] }, ['ANNEX II', 'ANNEX 1'], 'II point 4'],
+      [{ annexes: ['II, points a and b', 'I'] }, ['ANNEX II', 'ANNEX I'], 'II points a and b'],
+      [{ articles: ['1, points 2', '5'] }, ['Article 1', 'Article 5'], '1 points 2'],
+      [['Annex II, point 4', '1'], ['ANNEX II', 'ANNEX 1'], 'II point 4'],
+      [{ articles: ['4(1)', 'point (f)', '(2)'] }, ['Article 4'], '4(1) point (f), (2)'],
+    ])(
+      'reads a bare number in a list as a provision of its own: %j',
+      async (select, requested, cited) => {
+        const result = await fetchSelect(select);
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toMatchObject({
+          selection: { requested, missed: [] },
+          notice: expect.stringContaining(`For "${cited}", selected the whole ${requested[0]}.`),
+        });
+      },
+    );
 
     it('reads an empty list as the empty string', async () => {
       const asList = await fetchSelect({ articles: [] });
@@ -7257,37 +7412,24 @@ describe('eurlex_get_document', () => {
       ]);
     });
 
-    it(
-      'reads a caller-sized select string or array in linear time',
-      async () => {
-        const span = async (label: string, build: (n: number) => unknown) => {
-          const timed = (n: number) => {
-            const select = build(n);
-            return () => {
-              for (let round = 0; round < 10; round++) {
-                eurlex_get_document.input.safeParse({ celex_number: '32023R1114', select });
-              }
-            };
-          };
-          const base = await bestCpuMs(timed(5_000));
-          for (let n = 10_000; n <= 320_000; n *= 2) {
-            const t = await bestCpuMs(timed(n));
-            const timings = `${label}: ${t.toFixed(3)} ms at ${n}, ${base.toFixed(3)} ms at 5000`;
-            expect(t, timings).toBeLessThan(1_000);
-            if (n === 320_000) expect(t / base, timings).toBeLessThan(256);
-          }
-        };
-        await span('a line-broken run of words', (n) => `${'§1 x'.repeat(n / 4)}\ny`);
-        await span('a run of blank lines', (n) => '  \r\n'.repeat(n / 4));
-        await span('an array with a line-broken run of words', (n) => [
-          'Article 1',
-          `${'§1 x'.repeat(n / 4)}\ny`,
-        ]);
-        await span('an array with repeated blank lines', (n) => [
-          'Article 1',
-          `Annex ${'  \r\n'.repeat(n / 4)}`,
-        ]);
-      },
+    it.each<[string, (n: number) => string | string[]]>([
+      ['a line-broken run of words', (n) => `${'§1 x'.repeat(n / 4)}\ny`],
+      ['a run of blank lines', (n) => '  \r\n'.repeat(n / 4)],
+      [
+        'an array with a line-broken run of words',
+        (n) => ['Article 1', `${'§1 x'.repeat(n / 4)}\ny`],
+      ],
+      [
+        'an array with repeated blank lines',
+        (n) => ['Article 1', `Annex ${'  \r\n'.repeat(n / 4)}`],
+      ],
+    ])(
+      'reads a caller-sized select string or array in linear time on %s',
+      (_label, build) =>
+        expectLinearReads((n) => {
+          const select = build(n);
+          return () => eurlex_get_document.input.safeParse({ celex_number: '32023R1114', select });
+        }),
       CPU_TIMED_TEST_TIMEOUT_MS,
     );
 
@@ -9516,8 +9658,25 @@ describe('eurlex_get_document truncation guidance by served CELEX family (#300)'
   });
 
   describe('case law (sector 6)', () => {
+    it('only suggests available selectors for unanchored judgments (#303)', async () => {
+      for (const heading of ['', '<h2>Legal context</h2>']) {
+        serveDoc('62005CJ0341', 'J'.repeat(120_000) + heading);
+        for (const input of [{ offset: 10, limit: 30 }, { content_mode: 'full' }]) {
+          const response = await runToolContract(eurlex_get_document, {
+            celex_number: '62005CJ0341',
+            ...input,
+          });
+          const hint = noticeOf(response);
+          expect(hint).not.toContain('paragraphs');
+          expect(hint?.includes('select.headings')).toBe(Boolean(heading));
+          expect(hint).toContain(`offset=${input.offset ? 40 : 100000}.`);
+          expect(trailerNotice(response)).toBe(quoted(hint ?? ''));
+        }
+      }
+    });
+
     it('62012CJ0131: paged offset 0, nonzero offset, and capped full suggest paragraphs, outline, then paged continuation', async () => {
-      serveDoc('62012CJ0131', 'J'.repeat(125_000));
+      serveDoc('62012CJ0131', `${'J'.repeat(125_000)}\n<p id="point14">14</p>`);
 
       const first = await runToolContract(eurlex_get_document, {
         celex_number: '62012CJ0131',
@@ -9564,7 +9723,7 @@ describe('eurlex_get_document truncation guidance by served CELEX family (#300)'
           : [makeMetaBinding({ celex: '62012CJ0131', workUri: caseWorkUri })],
       );
       mockFetchContent.mockResolvedValue({
-        content: 'J'.repeat(20_000),
+        content: `${'J'.repeat(20_000)}\n<p id="point14">14</p>`,
         contentAvailable: true,
         format: 'html',
         language: 'EN',
@@ -9635,7 +9794,7 @@ describe('eurlex_get_document truncation guidance by served CELEX family (#300)'
     ])(
       '%s appends partial-metadata trailing notice cleanly after tailored guidance on both channels',
       async (_label, celex, baseGuidance) => {
-        serveDoc(celex, 'M'.repeat(200), { ownCelex: null });
+        serveDoc(celex, `${'M'.repeat(200)}\n<p id="point14">14</p>`, { ownCelex: null });
         const response = await runToolContract(eurlex_get_document, {
           celex_number: celex,
           content_mode: 'paged',
