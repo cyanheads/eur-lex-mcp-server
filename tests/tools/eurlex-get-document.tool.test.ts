@@ -7138,6 +7138,8 @@ describe('eurlex_get_document', () => {
     it.each<[unknown, string[], string]>([
       [{ annexes: ['II, point 4', '1'] }, ['ANNEX II', 'ANNEX 1'], 'II point 4'],
       [{ annexes: ['II, point 4', 1] }, ['ANNEX II', 'ANNEX 1'], 'II point 4'],
+      [{ annexes: ['II, point 4', '', '1'] }, ['ANNEX II', 'ANNEX 1'], 'II point 4'],
+      [{ annexes: ['II, point 4', ',', '1'] }, ['ANNEX II', 'ANNEX 1'], 'II point 4'],
       [{ annexes: ['II, points a and b', 'I'] }, ['ANNEX II', 'ANNEX I'], 'II points a and b'],
       [{ articles: ['1, points 2', '5'] }, ['Article 1', 'Article 5'], '1 points 2'],
       [['Annex II, point 4', '1'], ['ANNEX II', 'ANNEX 1'], 'II point 4'],

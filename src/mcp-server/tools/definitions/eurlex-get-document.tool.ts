@@ -267,15 +267,17 @@ const SELECT_KEYS = new Map<string, string>([
  * Join the items of a list naming sections of one `field` with commas. A bare number
  * after an item that can end in a sub-unit takes the field's kind word, since each item
  * is a section of its own: `["III, point 4", "5"]` names Annexes III and V, where the
- * string "III, point 4, 5" names two points of Annex III.
+ * string "III, point 4, 5" names two points of Annex III. A blank item names nothing and
+ * is left out.
  */
 function joinSelectItems(items: readonly unknown[], field: string | undefined): string {
   const word = Object.entries(SELECT_SINGULAR_ALIASES).find(([, name]) => name === field)?.[0];
   return items
-    .map((item, i) =>
+    .filter((item) => String(item).replaceAll(',', '').trim() !== '')
+    .map((item, i, named) =>
       word &&
       /^\s*(?:\d|[IVXLCDM]+(?!\p{L}))/iu.test(String(item)) &&
-      /\S[\s(.]/.test(String(items[i - 1] ?? ''))
+      /\S[\s(.]/.test(String(named[i - 1] ?? ''))
         ? `${word} ${item}`
         : item,
     )
