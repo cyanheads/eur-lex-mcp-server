@@ -234,8 +234,9 @@ src/
     server-config.ts                    # Server-specific env vars (Zod schema)
   services/
     cellar-sparql/
+      cellar-read.ts                    # Source identifier limits, best-effort read deadlines and failure classification
       cellar-sparql-service.ts          # CELLAR SPARQL POST client, binding mapper, LIMIT enforcement, the trailing-VALUES refusal, per-call query budget, the 8,192-byte request limit
-      act-citation.ts                   # ELI, Official Journal reference, typed dates of effect, transposition deadlines of an act, amending acts that changed an article setting a date of effect, and unmerged amending acts on a current consolidated text
+      act-citation.ts                   # ELI, OJ reference, dates of effect, deadlines, amendments to date-setting articles and unmerged amending acts
       article-designator.ts             # The article input, and the patterns matching an article in provision and citation codes
       case-law-facts.ts                 # The case-law facts a caller selects (countries, procedure types, subjects, procedure languages, appeals, and the rulings that declared it void or confirmed it): one UNION arm per fact from a per-fact table
       cdm-labels.ts                     # CDM authority URI → label maps, case-law procedure/outcome tables and subject matcher, case-law title parser
@@ -246,9 +247,13 @@ src/
       held-celex.ts                     # The CELEX CELLAR holds one numbering convention away from a CELEX that names no work, and the not_found naming them
       in-force.ts                       # CELLAR's in-force flag of a resolved work, a consolidated text's read from its base act
       keyword-match.ts                  # Keyword title phrase and its unaccented spellings, NFC reading, empty-page accent test, EuroVoc dash fold, CELEX arm by keyword shape, CELEX sectors and type codes
+      legislation-summaries.ts          # Current summaries of an act, covered acts and obsolescence of a summary
       legislative-procedures.ts         # Interinstitutional procedures of an act: reference, status, withdrawal date, and the acts produced
+      joined-case.ts                    # Case aliases and joins shared by notices and case searches
+      lodged-case.ts                    # Notice actions, matching rulings and joined cases
       oj-reference.ts                   # Official Journal reference parser and resolution to the act's CELEX
       preparatory-reference.ts          # Commission document number and procedure reference parser and resolution to a CELEX
+      proposed-amendments.ts            # Proposals, partial and full adoption, outcome notices
       relation-traversal.ts             # Relation-type model, paged per-type traversal, and the per-member-state transposition count
       request-chunks.ts                 # Shared splitter: keyed lookups split to CELLAR's 8,192-byte request limit, sent 6 at a time
       search-phrase.ts                  # Attribute full-text refusals to the search predicates sent to CELLAR
@@ -261,7 +266,8 @@ src/
       types.ts                          # SPARQL binding types
     eurlex-content/
       eurlex-content-service.ts         # EUR-Lex content API GET client, language fallback, body cache
-      act-structure.ts                  # Outline and section selection over an act or case-law body
+      pdf-text.ts                       # Verified PDF streams in document order and plain text extraction
+      act-structure.ts                  # Outline and section selection over acts, rulings, guidelines and communications
       formex-package.ts                 # Zipped Formex 4 package reader (manifest-ordered parts)
       html-to-markdown.ts               # Server-side HTML → Markdown conversion
       block-tags.ts                     # HTML tags laid out as blocks

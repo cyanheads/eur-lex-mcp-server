@@ -53,12 +53,18 @@ CELLAR stores most relations one way only. The reverse-named predicates (`…ame
 | Rulings interpreting `?act` | `?ruling cdm:case-law_interpretes_resource_legal ?act`. For a treaty provision, query all four version works (`VALUES ?act { … }`), since rulings sit mostly on the 2007 and 2008 versions |
 | Legal basis of `?act` | `?act cdm:resource_legal_based_on_resource_legal ?basis` |
 | The proposal `?act` adopts | `?act cdm:resource_legal_adopts_resource_legal ?proposal` |
+| Proposed amendments | `?proposal cdm:resource_legal_proposes_to_amend_resource_legal ?act`. Check `?adopter cdm:resource_legal_partially_adopts_resource_legal ?proposal` as well as full adoption |
+| Legislative history | `?dossier cdm:dossier_contains_work ?member`. Require a procedure reference to identify the dossier |
+| Preliminary questions | `?notice a cdm:communication_case_new ; (cdm:communication_case_new_submits_preliminary_question_resource_legal\|cdm:case-law_requests_interpretation_resource_legal) ?act`. Notices up to early 2015 carry only the second predicate. The axiom can name the article |
+| Actions for annulment | `?notice a cdm:communication_case_new ; (cdm:communication_case_new_requests_annulment_of_resource_legal\|cdm:case-law_requests_annulment_of_resource_legal) ?act`, split by date the same way |
+| Current summaries | `?summary cdm:summary_legislation_eu_summarizes_resource_legal ?act ; cdm:summary_legislation_eu_obsolete false` |
 | National measures transposing `?dir` | `?measure cdm:measure_national_implementing_implements_resource_legal ?dir` |
 | Citations | `?a cdm:work_cites_work ?b` (both directions are meaningful) |
 | Subjects | `?work cdm:work_is_about_concept_eurovoc ?concept` |
 | Authors | `?work cdm:work_created_by_agent ?agent . ?agent skos:prefLabel ?name` |
 | Joined cases and their AG opinions | `?ruling cdm:case-law_joins_case_court/owl:sameAs? ?joinedCase` — target IRIs take `/resource/case/celex%3A{CELEX}`, `/resource/case/{CELEX}`, or `/resource/case/{court}-{num}%2F{yy}[%20{suffix}]` (single-digit `{y}` for 2000–2009), either directly or via `owl:sameAs` on a `/resource/cellar/{uuid}` `cdm:case_court` node; a joined ruling's AG opinion is one hop away via `?ruling cdm:case-law_has_conclusions_opinion_advocate-general ?opinion` |
-| Dates | `cdm:work_date_document`, `cdm:resource_legal_date_entry-into-force`, `cdm:resource_legal_date_end-of-validity`, `cdm:directive_date_transposition`, `cdm:measure_national_implementing_date_notification`, `cdm:measure_national_implementing_date_official_journal` |
+| Dates | `cdm:work_date_document`, `cdm:resource_legal_date_entry-into-force`, `cdm:resource_legal_date_end-of-validity`, `cdm:resource_legal_date_deadline`, `cdm:directive_date_transposition`, `cdm:measure_national_implementing_date_notification`, `cdm:measure_national_implementing_date_official_journal` |
+| First Official Journal publication | Earliest `cdm:official-journal-act_date_publication` or `cdm:resource_legal_published_in_official-journal/cdm:publication_general_date_publication`. A later issue can be a reprint |
 
 A consolidated text records no in-force flag, subjects, or legal basis of its own. Read those from the base act through `cdm:act_consolidated_based_on_resource_legal`.
 
