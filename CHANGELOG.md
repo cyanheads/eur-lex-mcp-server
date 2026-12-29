@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.21.10](changelog/0.21.x/0.21.10.md) — 2026-12-29
+
+Adds Official Journal date filters, relations to lodged cases, amending proposals and procedure documents, act deadlines, EUR-Lex summaries, and text from PDF-only works. Section selection reads pinpoints, ranges and guideline headings, and partial CELLAR records carry a warning.
+
 ## [0.21.9](changelog/0.21.x/0.21.9.md) — 2026-12-28
 
 Restores section outlines on General Court (Extracts) judgments starting past paragraph 1, detects split-brain partial CELLAR replicas across parallel document metadata queries, and leads eurlex_get_document truncation notices with CELEX-tailored select and outline hints.

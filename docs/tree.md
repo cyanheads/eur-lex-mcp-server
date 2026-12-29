@@ -1,6 +1,6 @@
 # eur-lex-mcp-server - Directory Structure
 
-Generated on: 2026-12-27 18:48:13
+Generated on: 2026-12-29 15:03:08
 
 ```text
 eur-lex-mcp-server/
@@ -195,6 +195,7 @@ eur-lex-mcp-server/
 │   │   │   ├── article-designator.ts
 │   │   │   ├── case-law-facts.ts
 │   │   │   ├── cdm-labels.ts
+│   │   │   ├── cellar-read.ts
 │   │   │   ├── cellar-sparql-service.ts
 │   │   │   ├── citation-annotations.ts
 │   │   │   ├── corrigenda.ts
@@ -202,10 +203,14 @@ eur-lex-mcp-server/
 │   │   │   ├── eurovoc-hierarchy.ts
 │   │   │   ├── held-celex.ts
 │   │   │   ├── in-force.ts
+│   │   │   ├── joined-case.ts
 │   │   │   ├── keyword-match.ts
+│   │   │   ├── legislation-summaries.ts
 │   │   │   ├── legislative-procedures.ts
+│   │   │   ├── lodged-case.ts
 │   │   │   ├── oj-reference.ts
 │   │   │   ├── preparatory-reference.ts
+│   │   │   ├── proposed-amendments.ts
 │   │   │   ├── relation-traversal.ts
 │   │   │   ├── request-chunks.ts
 │   │   │   ├── search-phrase.ts
@@ -225,6 +230,7 @@ eur-lex-mcp-server/
 │   │       ├── html-to-markdown.ts
 │   │       ├── image-markers.ts
 │   │       ├── markdown-tables.ts
+│   │       ├── pdf-text.ts
 │   │       └── script-runs.ts
 │   ├── utils/
 │   │   └── code-point-boundary.ts
@@ -305,10 +311,13 @@ eur-lex-mcp-server/
 │   │   ├── eurlex-get-document.corrigenda.test.ts
 │   │   ├── eurlex-get-document.formex-package.test.ts
 │   │   ├── eurlex-get-document.markdown-tables.test.ts
+│   │   ├── eurlex-get-document.proposals.test.ts
+│   │   ├── eurlex-get-document.summaries.test.ts
 │   │   ├── eurlex-get-document.tool.test.ts
 │   │   ├── eurlex-get-document.voiding-rulings.test.ts
 │   │   ├── eurlex-get-relations.alias.test.ts
 │   │   ├── eurlex-get-relations.citations.test.ts
+│   │   ├── eurlex-get-relations.graph.test.ts
 │   │   ├── eurlex-get-relations.service.test.ts
 │   │   ├── eurlex-get-relations.tool.test.ts
 │   │   ├── eurlex-lookup-celex.tool.test.ts
