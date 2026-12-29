@@ -2139,11 +2139,13 @@ function parseTextStructure(
     }
   }
 
-  // Prefer article structure, including proposals and recommendations. For
-  // guidance, use the original markup even when Markdown resembles an act.
+  // Prefer the body's own articles or chapters: proposals and recommendations have the
+  // first, explanatory notes and annual reports the second alone. For guidance, use the
+  // original markup even when Markdown resembles an act.
   const source = html ? content : sourceHtml;
   const own = parsedSource?.own ?? structural;
-  if (source && !own.some((h) => h.kind === 'article') && GUIDANCE_MARK_RE.test(source)) {
+  const divided = own.some((h) => h.kind === 'article' || h.kind === 'chapter');
+  if (source && !divided && GUIDANCE_MARK_RE.test(source)) {
     const annexed = ownAnnexes(own, source.search(GUIDANCE_MARK_RE));
     // An annex can repeat the main text's headings and number its points and notes from (1).
     const annexAt = annexed.length

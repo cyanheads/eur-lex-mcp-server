@@ -2751,6 +2751,26 @@ describe('marked guidance (#309)', () => {
     }
   });
 
+  it('keeps the chapters of a body with marked headings and no articles', () => {
+    const html = [
+      '<p class="oj-ti-grseq-1">FOREWORD</p>',
+      '<p class="oj-normal">Opening text.</p>',
+      '<p class="oj-ti-grseq-1">CHAPTER 1</p>',
+      '<p class="oj-ti-grseq-1">LIVE ANIMALS</p>',
+      '<p class="oj-normal">Horses.</p>',
+      '<p class="oj-ti-grseq-1">CHAPTER 2</p>',
+      '<p class="oj-ti-grseq-1">MEAT</p>',
+      '<p class="oj-normal">Offal.</p>',
+    ].join('\n');
+    for (const { labels, select } of readBoth('52019XC0329(02)', html)) {
+      expect(labels).toEqual(['CHAPTER 1', 'CHAPTER 2']);
+      const chapter = select({ chapters: '1' });
+      expect(chapter.missed).toEqual([]);
+      expect(chapter.text).toContain('Horses.');
+      expect(chapter.text).not.toContain('Offal.');
+    }
+  });
+
   it('reads no recital from notes that stand before the first marked heading', () => {
     const html = [
       row('1.', 'First remark.'),
