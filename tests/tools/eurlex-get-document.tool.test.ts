@@ -5566,7 +5566,7 @@ describe('eurlex_get_document', () => {
       const structured = cut.structuredContent as { notice?: string; truncated?: boolean };
       expect(structured.truncated).toBe(true);
       expect(structured.notice).toBe(
-        `More document content is available. Continue with content_mode="paged" and offset=10. ${AI_ACT_NOTICE}`,
+        `For specific articles, use select: { articles: "5,17" }. To find section headings and offsets, use outline: true. Continue with content_mode="paged" and offset=10. ${AI_ACT_NOTICE}`,
       );
       expect(textOf(cut)).toContain(AI_ACT_NOTICE);
 
@@ -7955,7 +7955,7 @@ describe('eurlex_get_document unmerged amending acts on current consolidated tex
       limit: 10,
     });
     expect(noticeOf(cut)).toBe(
-      `More document content is available. Continue with content_mode="paged" and offset=10. ${unmerged} ${dateAmended}`,
+      `For specific articles, use select: { articles: "5,17" }. To find section headings and offsets, use outline: true. Continue with content_mode="paged" and offset=10. ${unmerged} ${dateAmended}`,
     );
     expect(textOf(cut)).toContain(unmerged);
     expect(textOf(cut)).toContain(dateAmended);
@@ -8203,7 +8203,7 @@ describe('eurlex_get_document states each piece of notice guidance once in conte
         });
         const notice = noticeOf(response) as string;
         expect(notice).toBe(
-          `More document content is available. Continue with content_mode="paged" and offset=${offset + 25_000}.`,
+          `For specific articles, use select: { articles: "5,17" }. To find section headings and offsets, use outline: true. Continue with content_mode="paged" and offset=${offset + 25_000}.`,
         );
         expect(trailerNotice(response)).toBe(quoted(notice));
         expect(formatted(response)).toContain(
@@ -8264,7 +8264,7 @@ describe('eurlex_get_document states each piece of notice guidance once in conte
       });
       const notice = noticeOf(response) as string;
       expect(notice).toBe(
-        'More document content is available. Continue with content_mode="paged" and offset=100000.',
+        'For specific articles, use select: { articles: "5,17" }. To find section headings and offsets, use outline: true. Continue with content_mode="paged" and offset=100000.',
       );
       expect(trailerNotice(response)).toBe(quoted(notice));
       expect(continuations(wire(response))).toEqual([100_000]);
@@ -9323,5 +9323,326 @@ describe('eurlex_get_document selection Body line after a cap cut, and outline g
       });
       expect(sent().filter(isResolutionQuery)).toEqual([]);
     });
+  });
+});
+
+// --- #300: truncation guidance tailored by served CELEX family ---
+
+describe('eurlex_get_document truncation guidance by served CELEX family (#300)', () => {
+  beforeEach(() => {
+    mockSparqlQuery.mockReset();
+    mockFetchContent.mockReset();
+    mockFetchIdentifiersNotice.mockReset();
+    mockFetchIdentifiersNotice.mockResolvedValue({ kind: 'not_found' });
+    mockFetchIdentifiersNoticeByWorkUri.mockReset();
+    mockFetchIdentifiersNoticeByWorkUri.mockResolvedValue({ kind: 'not_found' });
+  });
+
+  const CORRIGENDUM_URI =
+    'http://publications.europa.eu/resource/authority/resource-type/CORRIGENDUM';
+  const REG_URI = 'http://publications.europa.eu/resource/authority/resource-type/REG';
+  const PARTIAL_NOTICE =
+    "CELLAR has not finished loading this act's metadata across its SPARQL replicas, so missing fields or relations do not establish their absence; retry later for complete metadata.";
+
+  const noticeOf = (response: ToolResponse) =>
+    (response.structuredContent as { notice?: string }).notice;
+  const rawTrailer = (response: ToolResponse) => (response.content.at(-1) as { text: string }).text;
+  const trailerNotice = (response: ToolResponse) =>
+    readCommonMark(
+      rawTrailer(response)
+        .split('\n')
+        .filter((line) => line.startsWith('>'))
+        .join('\n'),
+    );
+  const quoted = (notice: string) => `⟨blockquote_open⟩\n\n${notice}\n\n⟨blockquote_close⟩`;
+
+  const serveDoc = (
+    celex: string,
+    content: string,
+    metaOpts: Omit<Parameters<typeof makeMetaBinding>[0], 'celex'> = {},
+  ) => {
+    if (celex === '02016R0679-20160504' && Object.keys(metaOpts).length === 0) {
+      mockSparqlQuery.mockImplementation((q: string) => fakeConsolidationCellar(q));
+    } else {
+      mockSparqlQuery.mockResolvedValue([makeMetaBinding({ celex, ...metaOpts })]);
+    }
+    mockFetchContent.mockResolvedValue({
+      content,
+      contentAvailable: true,
+      format: 'html',
+      language: 'EN',
+    });
+  };
+
+  const expectGuidance = (response: ToolResponse, expected: string) => {
+    expect(response.isError).toBeFalsy();
+    expect(response.structuredContent).toMatchObject({ has_more: true, truncated: true });
+    expect(noticeOf(response)).toBe(expected);
+    expect(trailerNotice(response)).toBe(quoted(expected));
+    const trailer = rawTrailer(response);
+    expect(trailer).toContain(`> ${expected}`);
+    expect(trailer).not.toContain('\\`');
+  };
+
+  describe('unchanged negative boundaries', () => {
+    const BODY = 'A'.repeat(60_000);
+
+    it('final page (has_more: false) and offset past end emit no truncation or continuation guidance', async () => {
+      serveDoc('32016R0679', BODY);
+      const last = await runToolContract(eurlex_get_document, {
+        celex_number: '32016R0679',
+        content_mode: 'paged',
+        offset: 50_000,
+      });
+      expect(last.structuredContent).toMatchObject({ has_more: false });
+      expect(noticeOf(last)).toBeUndefined();
+      expect(wire(last)).not.toContain('select:');
+      expect(wire(last)).not.toContain('outline: true');
+      expect(wire(last)).not.toContain('Continue with content_mode="paged"');
+
+      const past = await runToolContract(eurlex_get_document, {
+        celex_number: '32016R0679',
+        content_mode: 'paged',
+        offset: 90_000,
+      });
+      expect(past.structuredContent).toMatchObject({ has_more: false, content_chars_returned: 0 });
+      expect(noticeOf(past)).toBeUndefined();
+    });
+
+    it('outline: true and content_mode: "metadata_only" emit no truncation guidance', async () => {
+      serveDoc('32016R0679', BODY);
+      const outlined = await runToolContract(eurlex_get_document, {
+        celex_number: '32016R0679',
+        outline: true,
+      });
+      expect(outlined.structuredContent).toMatchObject({ has_more: false });
+      expect(noticeOf(outlined)).toBeUndefined();
+
+      const meta = await runToolContract(eurlex_get_document, {
+        celex_number: '32016R0679',
+        content_mode: 'metadata_only',
+      });
+      expect(meta.structuredContent).toMatchObject({ has_more: false });
+      expect(noticeOf(meta)).toBeUndefined();
+    });
+
+    it('capped select keeps its own section-address guidance unchanged', async () => {
+      const oversized = [
+        '<p class="oj-doc-ti">REGULATION</p>',
+        `<p class="oj-ti-art">Article 1</p><p class="oj-normal">${'x'.repeat(60_000)}</p>`,
+        `<p class="oj-ti-art">Article 2</p><p class="oj-normal">${'y'.repeat(60_000)}</p>`,
+      ].join('\n');
+      serveDoc('32016R0679', oversized);
+      const response = await runToolContract(eurlex_get_document, {
+        celex_number: '32016R0679',
+        select: { articles: '1,2' },
+      });
+      const notice = noticeOf(response) as string;
+      expect(response.structuredContent).toMatchObject({ truncated: true, has_more: false });
+      expect(notice).toContain('were cut at the 100000-character body cap');
+      expect(notice).toContain('Read a section on its own with content_mode="paged"');
+      expect(notice).not.toContain('For specific articles, use select');
+      expect(notice).not.toContain('Continue with content_mode="paged"');
+    });
+  });
+
+  describe('article-structured acts (sectors 0–4, non-corrigenda)', () => {
+    const PAGED_BODY = 'L'.repeat(60_000);
+
+    it.each([
+      ['sector 0 consolidated', '02016R0679-20160504'],
+      ['sector 1 treaty', '12016E/TXT'],
+      ['sector 2 agreement', '22021A0430(01)'],
+      ['sector 3 legislation', '32016R0679'],
+      ['sector 4 complementary', '41998A0922(01)'],
+    ])(
+      '%s (%s): paged offset 0 and nonzero offset suggest articles, outline, then paged continuation',
+      async (_label, celex) => {
+        serveDoc(celex, PAGED_BODY);
+        const first = await runToolContract(eurlex_get_document, {
+          celex_number: celex,
+          content_mode: 'paged',
+          offset: 0,
+        });
+        expectGuidance(
+          first,
+          'For specific articles, use select: { articles: "5,17" }. To find section headings and offsets, use outline: true. Continue with content_mode="paged" and offset=25000.',
+        );
+
+        const second = await runToolContract(eurlex_get_document, {
+          celex_number: celex,
+          content_mode: 'paged',
+          offset: 25_000,
+        });
+        expectGuidance(
+          second,
+          'For specific articles, use select: { articles: "5,17" }. To find section headings and offsets, use outline: true. Continue with content_mode="paged" and offset=50000.',
+        );
+      },
+    );
+
+    it('capped full mode (32016R0679) suggests articles, outline, and offset=100000', async () => {
+      serveDoc('32016R0679', 'F'.repeat(125_000));
+      const response = await runToolContract(eurlex_get_document, {
+        celex_number: '32016R0679',
+        content_mode: 'full',
+      });
+      expectGuidance(
+        response,
+        'For specific articles, use select: { articles: "5,17" }. To find section headings and offsets, use outline: true. Continue with content_mode="paged" and offset=100000.',
+      );
+    });
+
+    it('resolving via eli_uri tailors guidance from the served CELEX', async () => {
+      mockSparqlQuery
+        .mockResolvedValueOnce([makeMetaBinding({ celex: '32016R0679' })])
+        .mockResolvedValue([makeMetaBinding({ celex: '32016R0679', type: REG_URI })]);
+      mockFetchContent.mockResolvedValue({
+        content: PAGED_BODY,
+        contentAvailable: true,
+        format: 'html',
+        language: 'EN',
+      });
+      const response = await runToolContract(eurlex_get_document, {
+        eli_uri: 'http://data.europa.eu/eli/reg/2016/679/oj',
+        content_mode: 'paged',
+        limit: 5_000,
+      });
+      expectGuidance(
+        response,
+        'For specific articles, use select: { articles: "5,17" }. To find section headings and offsets, use outline: true. Continue with content_mode="paged" and offset=5000.',
+      );
+    });
+  });
+
+  describe('case law (sector 6)', () => {
+    it('62012CJ0131: paged offset 0, nonzero offset, and capped full suggest paragraphs, outline, then paged continuation', async () => {
+      serveDoc('62012CJ0131', 'J'.repeat(125_000));
+
+      const first = await runToolContract(eurlex_get_document, {
+        celex_number: '62012CJ0131',
+        content_mode: 'paged',
+        offset: 0,
+        limit: 5_000,
+      });
+      expectGuidance(
+        first,
+        'For specific paragraphs, use select: { paragraphs: "14-16" }. To find section headings and offsets, use outline: true. Continue with content_mode="paged" and offset=5000.',
+      );
+
+      const second = await runToolContract(eurlex_get_document, {
+        celex_number: '62012CJ0131',
+        content_mode: 'paged',
+        offset: 5_000,
+        limit: 5_000,
+      });
+      expectGuidance(
+        second,
+        'For specific paragraphs, use select: { paragraphs: "14-16" }. To find section headings and offsets, use outline: true. Continue with content_mode="paged" and offset=10000.',
+      );
+
+      const capped = await runToolContract(eurlex_get_document, {
+        celex_number: '62012CJ0131',
+        content_mode: 'full',
+      });
+      expectGuidance(
+        capped,
+        'For specific paragraphs, use select: { paragraphs: "14-16" }. To find section headings and offsets, use outline: true. Continue with content_mode="paged" and offset=100000.',
+      );
+    });
+
+    it('resolving a sector-6 work_uri tailors guidance from the served CELEX', async () => {
+      const caseWorkUri = `${CELLAR}62012CJ0131`;
+      mockSparqlQuery.mockImplementation(async (q: string) =>
+        q.includes('AS ?celexCount')
+          ? [
+              {
+                celex: { type: 'literal', value: '62012CJ0131' },
+                celexCount: { type: 'literal', value: '1' },
+              },
+            ]
+          : [makeMetaBinding({ celex: '62012CJ0131', workUri: caseWorkUri })],
+      );
+      mockFetchContent.mockResolvedValue({
+        content: 'J'.repeat(20_000),
+        contentAvailable: true,
+        format: 'html',
+        language: 'EN',
+      });
+
+      const response = await runToolContract(eurlex_get_document, {
+        work_uri: caseWorkUri,
+        content_mode: 'paged',
+        limit: 5_000,
+      });
+      expectGuidance(
+        response,
+        'For specific paragraphs, use select: { paragraphs: "14-16" }. To find section headings and offsets, use outline: true. Continue with content_mode="paged" and offset=5000.',
+      );
+    });
+  });
+
+  describe('corrigenda and non-article sectors (5, 7, 8, 9, C, E)', () => {
+    it.each([
+      ['sector 5 preparatory act', '52020DC0066', {}],
+      ['sector 3 corrigendum by R(nn) suffix', '32016R0679R(02)', {}],
+      ['sector 3 corrigendum by resource_type alone', '32016R0679', { type: CORRIGENDUM_URI }],
+      ['sector 3 co-typed corrigendum', '32016R0679', { type: `${CORRIGENDUM_URI} ${REG_URI}` }],
+      ['sector 6 corrigendum by R(nn) suffix', '62012CJ0131R(01)', {}],
+      ['sector 7 national measure', '72016L0680DEU_261768', {}],
+      ['sector 8 national case law', '82015BE0001', {}],
+      ['sector 9 parliamentary question', '92020E001234', {}],
+      ['sector C OJ C series', 'C2020/001/01', {}],
+      ['sector E EFTA', 'E2019C0001', {}],
+    ])('%s (%s): uses generic select guidance', async (_label, celex, metaOpts) => {
+      serveDoc(celex, 'G'.repeat(20_000), metaOpts);
+      const response = await runToolContract(eurlex_get_document, {
+        celex_number: celex,
+        content_mode: 'paged',
+        limit: 5_000,
+      });
+      expectGuidance(
+        response,
+        'To read specific sections, use select. To find section headings and offsets, use outline: true. Continue with content_mode="paged" and offset=5000.',
+      );
+    });
+
+    it('capped full on sector 5 (52020DC0066) uses generic select guidance with offset=100000', async () => {
+      serveDoc('52020DC0066', 'P'.repeat(125_000));
+      const response = await runToolContract(eurlex_get_document, {
+        celex_number: '52020DC0066',
+        content_mode: 'full',
+      });
+      expectGuidance(
+        response,
+        'To read specific sections, use select. To find section headings and offsets, use outline: true. Continue with content_mode="paged" and offset=100000.',
+      );
+    });
+  });
+
+  describe('trailing notice composition', () => {
+    it.each([
+      [
+        'legislation',
+        '32016R0679',
+        'For specific articles, use select: { articles: "5,17" }. To find section headings and offsets, use outline: true. Continue with content_mode="paged" and offset=50.',
+      ],
+      [
+        'case law',
+        '62012CJ0131',
+        'For specific paragraphs, use select: { paragraphs: "14-16" }. To find section headings and offsets, use outline: true. Continue with content_mode="paged" and offset=50.',
+      ],
+    ])(
+      '%s appends partial-metadata trailing notice cleanly after tailored guidance on both channels',
+      async (_label, celex, baseGuidance) => {
+        serveDoc(celex, 'M'.repeat(200), { ownCelex: null });
+        const response = await runToolContract(eurlex_get_document, {
+          celex_number: celex,
+          content_mode: 'paged',
+          limit: 50,
+        });
+        expectGuidance(response, `${baseGuidance} ${PARTIAL_NOTICE}`);
+      },
+    );
   });
 });

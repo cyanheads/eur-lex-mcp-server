@@ -81,11 +81,15 @@ function mayPredateEnglishEdition(actCelex: string | undefined): boolean {
 
 /**
  * The citation query: the served work's ELI (a consolidated text's own
- * point-in-time ELI), and the act's typed entry-into-force dates, transposition
- * deadlines, and Official Journal facts — the issue it was published in, its
+ * point-in-time ELI), the act's typed entry-into-force dates, transposition
+ * deadlines, Official Journal facts (the issue it was published in, its
  * act-by-act publication, and the page ranges of its English and, for an act that
- * can predate the English edition, original-language manifestations. `actCelex`
- * is the act's CELEX, when known. Read the row with {@link readActCitation}.
+ * can predate the English edition, original-language manifestations), and
+ * `?actHasCelex` (`"1"` / `"0"`, whether `actWork` carries `cdm:resource_legal_id_celex`
+ * on this replica, read by {@link isActCitationPartial} so split-brain partial
+ * replicas trigger `PARTIAL_METADATA_NOTICE` without an extra `OPTIONAL` join or
+ * row multiplication on multi-CELEX national measures, #299). `actCelex` is the
+ * act's CELEX, when known. Read the citation facts with {@link readActCitation}.
  *
  * It projects aggregates only, with no `GROUP BY`, so it returns exactly one row
  * whatever the act records. Its `OPTIONAL`s multiply one another's rows; folded
@@ -112,6 +116,7 @@ export function actCitationQuery(
   ).join(', ');
   return `
 SELECT
+  (MIN(IF(EXISTS { <${actWork}> cdm:resource_legal_id_celex ?_c . }, 1, 0)) AS ?actHasCelex)
   (MIN(STR(?eliValue)) AS ?eli)
   (MIN(STR(?eliAliasValue)) AS ?eliAlias)
   (GROUP_CONCAT(DISTINCT CONCAT(STR(?entryIntoForceDate), "|", COALESCE(STR(?effectType), ""), "|", COALESCE(ENCODE_FOR_URI(STR(?effectComment)), "")); separator=" ") AS ?datesOfEffect)
@@ -379,6 +384,15 @@ function readDatesOfEffect(value: string | undefined): DateOfEffect[] {
   return [...byKey.values()].sort(
     (a, b) => a.date.localeCompare(b.date) || rank(a) - rank(b) || byProvision(a, b),
   );
+}
+
+/**
+ * Whether the citation query's row came from a partial SPARQL replica whose act
+ * work lacked `cdm:resource_legal_id_celex` (#299). Checks explicit `"0"` only so
+ * rows omitting `?actHasCelex` read as non-partial.
+ */
+export function isActCitationPartial(binding: SparqlBinding | undefined): boolean {
+  return CellarSparqlService.bindingValue(binding, 'actHasCelex') === '0';
 }
 
 /** The citation facts of the citation query's row ({@link actCitationQuery}). */

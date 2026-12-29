@@ -5,7 +5,11 @@
 
 import { resource, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { actCitationQuery, readActCitation } from '@/services/cellar-sparql/act-citation.js';
+import {
+  actCitationQuery,
+  isActCitationPartial,
+  readActCitation,
+} from '@/services/cellar-sparql/act-citation.js';
 import {
   ENG_LANGUAGE_URI,
   parseCaseLawTitle,
@@ -210,34 +214,55 @@ WHERE {
 
     // Legal bases and EuroVoc subjects are fetched per dimension (never a
     // cross-product with the core rows) with their identifying literal joined as
-    // an OPTIONAL, matching eurlex_get_document (#67). The resource has no
-    // language input, so labels are English.
+    // an OPTIONAL, matching eurlex_get_document (#67). Anchoring on VALUES ?work +
+    // BIND(IF(EXISTS ...)) with the pattern inside OPTIONAL (#299) surfaces a
+    // split-brain partial replica without false positives on zero-row works. The
+    // resource has no language input, so labels are English.
     const legalBasisSparql = `
-SELECT ?legalBasis (SAMPLE(?celexValue) AS ?celex) WHERE {
-  <${actWork}> cdm:resource_legal_based_on_resource_legal ?legalBasis .
-  OPTIONAL { ?legalBasis cdm:resource_legal_id_celex ?celexValue . }
-} GROUP BY ?legalBasis LIMIT ${DIMENSION_LIMIT}`;
-    const eurovocSparql = `
-SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
-  <${actWork}> cdm:work_is_about_concept_eurovoc ?eurovoc .
+SELECT ?legalBasis (SAMPLE(?celexValue) AS ?celex) ?hasCelex WHERE {
+  VALUES ?work { <${actWork}> }
+  BIND(IF(EXISTS { ?work cdm:resource_legal_id_celex ?_c . }, 1, 0) AS ?hasCelex)
   OPTIONAL {
-    ?eurovoc skos:prefLabel ?labelValue .
-    FILTER(LANG(?labelValue) = "en")
+    <${actWork}> cdm:resource_legal_based_on_resource_legal ?legalBasis .
+    OPTIONAL { ?legalBasis cdm:resource_legal_id_celex ?celexValue . }
   }
-} GROUP BY ?eurovoc LIMIT ${DIMENSION_LIMIT}`;
+} GROUP BY ?legalBasis ?hasCelex LIMIT ${DIMENSION_LIMIT}`;
+    const eurovocSparql = `
+SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
+  VALUES ?work { <${actWork}> }
+  BIND(IF(EXISTS { ?work cdm:resource_legal_id_celex ?_c . }, 1, 0) AS ?hasCelex)
+  OPTIONAL {
+    <${actWork}> cdm:work_is_about_concept_eurovoc ?eurovoc .
+    OPTIONAL {
+      ?eurovoc skos:prefLabel ?labelValue .
+      FILTER(LANG(?labelValue) = "en")
+    }
+  }
+} GROUP BY ?eurovoc ?hasCelex LIMIT ${DIMENSION_LIMIT}`;
 
     // Authors come from their own query, shared with eurlex_get_document (#96),
     // never from rows cross-joined with the single-valued fields. So do the
     // legislative procedures (#180), which no case-law work belongs to.
-    const [bindings, citationBindings, agents, legalBasisBindings, eurovocBindings, procedures] =
-      await Promise.all([
-        svc.query(sparql, ctx),
-        svc.query(citationSparql, ctx),
-        fetchWorkAgents(svc, actWork, ctx),
-        svc.query(legalBasisSparql, ctx),
-        svc.query(eurovocSparql, ctx),
-        caseLaw ? [] : fetchLegislativeProcedures(svc, actWork, ctx),
-      ]);
+    const [
+      bindings,
+      citationBindings,
+      agents,
+      legalBasisBindings,
+      eurovocBindings,
+      proceduresResult,
+    ] = await Promise.all([
+      svc.query(sparql, ctx),
+      svc.query(citationSparql, ctx),
+      fetchWorkAgents(svc, actWork, ctx),
+      svc.query(legalBasisSparql, ctx),
+      svc.query(eurovocSparql, ctx),
+      caseLaw
+        ? { procedures: [], partialMetadata: false }
+        : fetchLegislativeProcedures(svc, actWork, ctx),
+    ]);
+
+    const hasMissingCelex = (rows: readonly SparqlBinding[]) =>
+      rows.some((b) => CellarSparqlService.bindingValue(b, 'hasCelex') === '0');
 
     const first = bindings[0];
     const result: Record<string, unknown> = { celex_number: celexNumber, work_uri: workUri };
@@ -247,9 +272,19 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
     // eurlex_get_document tool (previously the resource leaked the raw URI).
     const ownCelex = CellarSparqlService.bindingValue(first, 'ownCelex');
     const consDate = cellarDate(CellarSparqlService.bindingValue(first, 'consDate'));
+    const unlinkedPartialConsolidated =
+      isConsolidatedCelex(celexNumber) && !baseAct && consDate !== undefined;
+    const actWorkPartial =
+      !unlinkedPartialConsolidated &&
+      (isActCitationPartial(citationBindings[0]) ||
+        agents.partialMetadata ||
+        hasMissingCelex(legalBasisBindings) ||
+        hasMissingCelex(eurovocBindings) ||
+        proceduresResult.partialMetadata);
     const partialMetadata =
       resolvedPartial ||
-      (!ownCelex && !(isConsolidatedCelex(celexNumber) && consDate !== undefined));
+      (!ownCelex && !(isConsolidatedCelex(celexNumber) && consDate !== undefined)) ||
+      actWorkPartial;
     const resourceType =
       resolveResourceTypeLabels(CellarSparqlService.bindingValue(first, 'type')) ??
       (consDate ? resolveResourceTypeLabels(CONS_TEXT_RESOURCE_TYPE_URI) : undefined);
@@ -288,7 +323,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
       ({ uri, literal }) => ({ concept_uri: uri, ...(literal ? { label: literal } : {}) }),
     );
     if (eurovoc.length > 0) result.eurovoc_subjects = eurovoc;
-    if (procedures.length > 0) result.procedures = procedures;
+    if (proceduresResult.procedures.length > 0) result.procedures = proceduresResult.procedures;
     if (partialMetadata) result.notice = PARTIAL_METADATA_NOTICE;
 
     return result;

@@ -45,7 +45,7 @@ describe('fetchWorkAgents', () => {
     ['32016R0679', ['Council of the European Union', 'European Parliament'], []],
   ])('reads %s as institutions %j and Advocates General %j', async (celex, institutions, ags) => {
     const { agents } = await read(agentRows, canonicalWork(celex));
-    expect(agents).toEqual({ institutions, advocatesGeneral: ags });
+    expect(agents).toEqual({ institutions, advocatesGeneral: ags, partialMetadata: false });
   });
 
   it('never returns a CELLAR resource URI or UUID as an institution', async () => {
@@ -129,6 +129,7 @@ describe('fetchWorkAgents', () => {
     expect(agents).toEqual({
       institutions: ['European Medicines Agency'],
       advocatesGeneral: ['Kokott'],
+      partialMetadata: false,
     });
   });
 
@@ -148,11 +149,56 @@ describe('fetchWorkAgents', () => {
 
   it('returns two empty lists for a work with no agents', async () => {
     const { agents } = await read([]);
-    expect(agents).toEqual({ institutions: [], advocatesGeneral: [] });
+    expect(agents).toEqual({ institutions: [], advocatesGeneral: [], partialMetadata: false });
   });
 
-  it('reads both roles of the work in one bounded query with separate name and label variables', async () => {
+  it('flags partialMetadata only on explicit hasCelex === "0" and drops zero-row sentinels cleanly (#299)', async () => {
+    const partial = await read([{ hasCelex: { type: 'literal', value: '0' } }]);
+    expect(partial.agents).toEqual({
+      institutions: [],
+      advocatesGeneral: [],
+      partialMetadata: true,
+    });
+
+    const fullZero = await read([{ hasCelex: { type: 'literal', value: '1' } }]);
+    expect(fullZero.agents).toEqual({
+      institutions: [],
+      advocatesGeneral: [],
+      partialMetadata: false,
+    });
+
+    const populatedPartial = await read([
+      {
+        ...agent(`${CB}COM`, 'creator', { label: 'European Commission' }),
+        hasCelex: { type: 'literal', value: '0' },
+      },
+    ]);
+    expect(populatedPartial.agents).toEqual({
+      institutions: ['European Commission'],
+      advocatesGeneral: [],
+      partialMetadata: true,
+    });
+
+    const populatedFull = await read([
+      {
+        ...agent(`${CB}COM`, 'creator', { label: 'European Commission' }),
+        hasCelex: { type: 'literal', value: '1' },
+      },
+    ]);
+    expect(populatedFull.agents).toEqual({
+      institutions: ['European Commission'],
+      advocatesGeneral: [],
+      partialMetadata: false,
+    });
+  });
+
+  it('reads both roles of the work in one bounded query anchored on VALUES + EXISTS + OPTIONAL', async () => {
     const { sparql } = await read([], `${CELLAR}w`);
+    expect(sparql).toContain(`VALUES ?work { <${CELLAR}w> }`);
+    expect(sparql).toContain(
+      'BIND(IF(EXISTS { ?work cdm:resource_legal_id_celex ?_c . }, 1, 0) AS ?hasCelex)',
+    );
+    expect(sparql).toContain('OPTIONAL {\n    { <');
     expect(sparql).toContain(`{ <${CELLAR}w> cdm:work_created_by_agent ?agent .`);
     expect(sparql).toContain(`{ <${CELLAR}w> cdm:case-law_delivered_by_advocate-general ?agent .`);
     expect(sparql).toContain('OPTIONAL { ?agent cdm:agent_name ?personName . }');

@@ -218,3 +218,81 @@ export const PARTIAL_CORE_ROW_32026R2870 = {
   endOfValidity: { type: 'literal', value: '2028-04-20' },
   repealedBy: { type: 'literal', value: '' },
 };
+
+const XSD_INTEGER = 'http://www.w3.org/2001/XMLSchema#integer';
+
+/** Captured live sentinel row from a full-replica zero-row metadata query (#299, 2026-12-28). */
+export const FULL_ZERO_ROW_SENTINEL = {
+  hasCelex: { type: 'literal', datatype: XSD_INTEGER, value: '1' },
+};
+
+/** Captured live sentinel row from a partial-replica metadata query (#299, 2026-12-28). */
+export const PARTIAL_SENTINEL_ROW = {
+  hasCelex: { type: 'literal', datatype: XSD_INTEGER, value: '0' },
+};
+
+/** Captured live actCitationQuery row for 32026R2870 on a full replica (2026-12-28). */
+export const FULL_CITATION_ROW_32026R2870 = {
+  actHasCelex: { type: 'literal', datatype: XSD_INTEGER, value: '1' },
+  eli: { type: 'literal', value: 'http://data.europa.eu/eli/reg_impl/2026/2870/oj' },
+  eliAlias: {
+    type: 'literal',
+    value: 'http://publications.europa.eu/resource/eli/reg_impl/2026/2870/oj',
+  },
+  datesOfEffect: {
+    type: 'literal',
+    value:
+      '2026-12-24|{EV|http://publications.europa.eu/resource/authority/fd_335/EV}|%7BDATPUB%7Chttp%3A%2F%2Fpublications.europa.eu%2Fresource%2Fauthority%2Ffd_335%2FDATPUB%7D%20%2B1%20%7BV%7Chttp%3A%2F%2Fpublications.europa.eu%2Fresource%2Fauthority%2Ffd_335%2FV%7D%20%7BART%7Chttp%3A%2F%2Fpublications.europa.eu%2Fresource%2Fauthority%2Ffd_335%2FART%7D%202',
+  },
+  transposition: { type: 'literal', value: '' },
+  ojIssue: { type: 'literal', value: '|||' },
+  ojAct: {
+    type: 'literal',
+    value:
+      '2026-12-23|http://publications.europa.eu/resource/authority/document-collection/OJ-L|2026|2870',
+  },
+  ojEnglishPages: { type: 'literal', value: '|' },
+};
+
+/** Captured live actCitationQuery row shape on a partial replica: dates only, no ELI/OJ (#299, 2026-12-28). */
+export const PARTIAL_CITATION_ROW_32026R2870 = {
+  actHasCelex: { type: 'literal', datatype: XSD_INTEGER, value: '0' },
+  datesOfEffect: {
+    type: 'literal',
+    value:
+      '2026-12-24|{EV|http://publications.europa.eu/resource/authority/fd_335/EV}|%7BDATPUB%7Chttp%3A%2F%2Fpublications.europa.eu%2Fresource%2Fauthority%2Ffd_335%2FDATPUB%7D%20%2B1%20%7BV%7Chttp%3A%2F%2Fpublications.europa.eu%2Fresource%2Fauthority%2Ffd_335%2FV%7D%20%7BART%7Chttp%3A%2F%2Fpublications.europa.eu%2Fresource%2Fauthority%2Ffd_335%2FART%7D%202',
+  },
+  transposition: { type: 'literal', value: '' },
+  ojIssue: { type: 'literal', value: '|||' },
+  ojAct: { type: 'literal', value: '|||' },
+  ojEnglishPages: { type: 'literal', value: '|' },
+};
+
+/** Captured live national-measure rows for 72016L0680DEU_261768 on a full replica (2026-12-28). */
+export const FULL_NATIONAL_ROWS_72016L0680DEU_261768 = [
+  {
+    field: { type: 'literal', value: 'journal' },
+    value: { type: 'literal', value: 'Gesetz und Verordnungsblatt (Länder)' },
+    hasCelex: { type: 'literal', datatype: XSD_INTEGER, value: '1' },
+  },
+  {
+    field: { type: 'literal', value: 'pages' },
+    value: { type: 'literal', value: '00418-00440' },
+    hasCelex: { type: 'literal', datatype: XSD_INTEGER, value: '1' },
+  },
+  {
+    field: { type: 'literal', value: 'notification_date' },
+    value: { type: 'literal', value: '2018-08-07' },
+    hasCelex: { type: 'literal', datatype: XSD_INTEGER, value: '1' },
+  },
+  {
+    field: { type: 'literal', value: 'publication_date' },
+    value: { type: 'literal', value: '2018-06-23' },
+    hasCelex: { type: 'literal', datatype: XSD_INTEGER, value: '1' },
+  },
+  {
+    field: { type: 'literal', value: 'number' },
+    value: { type: 'literal', value: '16' },
+    hasCelex: { type: 'literal', datatype: XSD_INTEGER, value: '1' },
+  },
+];

@@ -17,6 +17,7 @@ import {
   dateAmendmentsQuery,
   fetchUnmergedAmendments,
   formatOjReference,
+  isActCitationPartial,
   type OjFacts,
   readActCitation,
   readDateAmendments,
@@ -261,6 +262,31 @@ describe('readActCitation', () => {
       }),
     ).toEqual({});
   });
+
+  it('keeps readActCitation free of partial flags and detects actHasCelex === "0" via isActCitationPartial (#299)', () => {
+    const partialBinding = {
+      actHasCelex: {
+        type: 'literal',
+        datatype: 'http://www.w3.org/2001/XMLSchema#integer',
+        value: '0',
+      },
+      datesOfEffect: literal(`2026-12-24|{EV|${FD_335}EV}|`),
+      transposition: literal(''),
+      ojIssue: literal('|||'),
+      ojAct: literal('|||'),
+      ojEnglishPages: literal('|'),
+    };
+    const parsed = readActCitation(partialBinding);
+    expect(parsed).toEqual({
+      dates_of_effect: [{ date: '2026-12-24', type: 'entry_into_force' }],
+    });
+    expect(parsed).not.toHaveProperty('partialMetadata');
+    expect(parsed).not.toHaveProperty('actHasCelex');
+    expect(isActCitationPartial(partialBinding)).toBe(true);
+    expect(isActCitationPartial({ actHasCelex: literal('1') })).toBe(false);
+    expect(isActCitationPartial({})).toBe(false);
+    expect(isActCitationPartial(undefined)).toBe(false);
+  });
 });
 
 /** One `date|type|comment` item of the `?datesOfEffect` aggregate, as CELLAR returns it. */
@@ -425,6 +451,10 @@ describe('actCitationQuery', () => {
         .replace(/\((?:MIN|GROUP_CONCAT)\(.*\) AS \?\w+\)/g, '')
         .trim(),
     ).toBe('');
+    expect(select).toContain(
+      `(MIN(IF(EXISTS { <${ACT}> cdm:resource_legal_id_celex ?_c . }, 1, 0)) AS ?actHasCelex)`,
+    );
+    expect(select).not.toContain(`<${SERVED}> cdm:resource_legal_id_celex`);
     // The ELI (literal and resource/eli/ alias) is the served work's; every other fact the act's.
     expect(patterns).toContain(`<${SERVED}> cdm:resource_legal_eli ?eliValue`);
     expect(patterns.split(`<${SERVED}>`)).toHaveLength(3);

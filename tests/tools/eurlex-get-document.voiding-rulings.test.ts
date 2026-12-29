@@ -202,7 +202,7 @@ describe('the notice in every view, beside the other notices (#256)', () => {
     const { structured } = await getDocument({ celex_number: '32004L0113', limit: 50 });
 
     expect(structured.notice).toBe(
-      `More document content is available. Continue with content_mode="paged" and offset=50. ${TEST_ACHATS}`,
+      `For specific articles, use select: { articles: "5,17" }. To find section headings and offsets, use outline: true. Continue with content_mode="paged" and offset=50. ${TEST_ACHATS}`,
     );
   });
 

@@ -35,6 +35,12 @@ export interface LegislativeProcedure extends LegislativeProcedureSummary {
   withdrawal_date?: string;
 }
 
+/** Procedures of one act work, with whether the replica lacked its CELEX (#299). */
+export interface LegislativeProceduresResult {
+  partialMetadata: boolean;
+  procedures: LegislativeProcedure[];
+}
+
 /** Outcome of reading a page of works' procedures best-effort: a map by work URI, or unread on CELLAR failure. */
 export type LegislativeProceduresBatchRead =
   | { kind: 'read'; proceduresByWork: Map<string, LegislativeProcedureSummary[]> }
@@ -112,40 +118,61 @@ function compareByReference(
  * pending on every withdrawn dossier carrying it. No adoption date is read:
  * `cdm:dossier_date_adopted` is often the Official Journal date and can be
  * multi-valued. Procedures come back sorted by reference; a work in none yields `[]`.
+ *
+ * The CELEX existence check rides a separate top-level `UNION` arm beside an inner
+ * grouped subselect whose 3-arm dossier `UNION` sits inside `SELECT DISTINCT ?procedure`
+ * (#299): Virtuoso rejects an outer `GROUP BY` over `UNION` with HTTP 500 `SQ074`, and
+ * isolating the 3-arm dossier `UNION` in `SELECT DISTINCT ?procedure` mirrors
+ * `batchedProceduresQuery` (#282).
  */
 export async function fetchLegislativeProcedures(
   svc: Pick<CellarSparqlService, 'query'>,
   actWork: string,
   ctx: Context,
-): Promise<LegislativeProcedure[]> {
+): Promise<LegislativeProceduresResult> {
   const query = `
-SELECT ?procedureRef
-  (MAX(STR(?adoptedFlag)) AS ?adopted)
-  (MAX(STR(?withdrawnFlag)) AS ?withdrawn)
-  (MAX(STR(?pendingFlag)) AS ?pending)
-  (MAX(STR(?notAdoptedFlag)) AS ?notAdopted)
-  (MIN(STR(?withdrawalDateValue)) AS ?withdrawalDate)
-  (GROUP_CONCAT(DISTINCT STR(?adoptedCelex); separator=" ") AS ?adoptedActs)
-WHERE {
-  { <${actWork}> cdm:work_part_of_dossier ?procedure . }
-  UNION
-  { ?procedure cdm:dossier_produces_resource_legal <${actWork}> . }
-  UNION
-  { ?procedure cdm:dossier_initiated_by_act_preparatory <${actWork}> . }
-  ?procedure cdm:procedure_code_interinstitutional_reference_procedure ?procedureRef .
-  OPTIONAL { ?procedure cdm:dossier_adopted-proposal ?adoptedFlag . }
-  OPTIONAL { ?procedure cdm:dossier_withdrawn-proposal ?withdrawnFlag . }
-  OPTIONAL { ?procedure cdm:dossier_pending-proposal ?pendingFlag . }
-  OPTIONAL { ?procedure cdm:dossier_not-adopted-proposal ?notAdoptedFlag . }
-  OPTIONAL { ?procedure cdm:dossier_date_withdrawn ?withdrawalDateValue . }
-  OPTIONAL {
-    ?procedure cdm:dossier_produces_resource_legal ?adoptedAct .
-    ?adoptedAct cdm:resource_legal_id_celex ?adoptedCelex .
+SELECT ?procedureRef ?hasCelex ?adopted ?withdrawn ?pending ?notAdopted ?withdrawalDate ?adoptedActs WHERE {
+  {
+    VALUES ?work { <${actWork}> }
+    BIND(IF(EXISTS { ?work cdm:resource_legal_id_celex ?_c . }, 1, 0) AS ?hasCelex)
   }
-} GROUP BY ?procedure ?procedureRef`;
+  UNION
+  {
+    SELECT ?procedureRef
+      (MAX(STR(?adoptedFlag)) AS ?adopted)
+      (MAX(STR(?withdrawnFlag)) AS ?withdrawn)
+      (MAX(STR(?pendingFlag)) AS ?pending)
+      (MAX(STR(?notAdoptedFlag)) AS ?notAdopted)
+      (MIN(STR(?withdrawalDateValue)) AS ?withdrawalDate)
+      (GROUP_CONCAT(DISTINCT STR(?adoptedCelex); separator=" ") AS ?adoptedActs)
+    WHERE {
+      {
+        SELECT DISTINCT ?procedure WHERE {
+          { <${actWork}> cdm:work_part_of_dossier ?procedure . }
+          UNION
+          { ?procedure cdm:dossier_produces_resource_legal <${actWork}> . }
+          UNION
+          { ?procedure cdm:dossier_initiated_by_act_preparatory <${actWork}> . }
+        }
+      }
+      ?procedure cdm:procedure_code_interinstitutional_reference_procedure ?procedureRef .
+      OPTIONAL { ?procedure cdm:dossier_adopted-proposal ?adoptedFlag . }
+      OPTIONAL { ?procedure cdm:dossier_withdrawn-proposal ?withdrawnFlag . }
+      OPTIONAL { ?procedure cdm:dossier_pending-proposal ?pendingFlag . }
+      OPTIONAL { ?procedure cdm:dossier_not-adopted-proposal ?notAdoptedFlag . }
+      OPTIONAL { ?procedure cdm:dossier_date_withdrawn ?withdrawalDateValue . }
+      OPTIONAL {
+        ?procedure cdm:dossier_produces_resource_legal ?adoptedAct .
+        ?adoptedAct cdm:resource_legal_id_celex ?adoptedCelex .
+      }
+    } GROUP BY ?procedure ?procedureRef
+  }
+}`;
 
+  let partialMetadata = false;
   const procedures: LegislativeProcedure[] = [];
   for (const b of await svc.query(query, ctx)) {
+    if (CellarSparqlService.bindingValue(b, 'hasCelex') === '0') partialMetadata = true;
     const stored = CellarSparqlService.bindingValue(b, 'procedureRef');
     if (!stored) continue;
     const { status, isWithdrawn } = readStatusFlags(b);
@@ -164,7 +191,7 @@ WHERE {
       ...(adoptedActs.length > 0 ? { adopted_acts: adoptedActs } : {}),
     });
   }
-  return procedures.sort(compareByReference);
+  return { procedures: procedures.sort(compareByReference), partialMetadata };
 }
 
 /**

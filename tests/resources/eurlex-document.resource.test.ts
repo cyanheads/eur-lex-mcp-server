@@ -1554,4 +1554,73 @@ describe('eurlex_document_resource', () => {
       expect(legislation).not.toHaveProperty('advocates_general');
     });
   });
+
+  describe('split-brain partial metadata detection (#299)', () => {
+    const lit = (value: string) => ({ type: 'literal', value });
+
+    it.each(['citation', 'agents', 'legal_basis', 'eurovoc', 'procedures'] as const)(
+      'sets notice without leaking internal keys when %s returns partial while coreQuery returns full',
+      async (partialRole) => {
+        mockQuery.mockImplementation(async (sparql: string) => {
+          if (isResolutionQuery(sparql)) return resolutionRows(sparql);
+          if (sparql.includes('cdm:work_has_resource-type')) {
+            return [
+              makeMetaBinding({
+                celex: '32026R2870',
+                title: 'Commission Implementing Regulation (EU) 2026/2870',
+                date: '2026-12-22',
+              }),
+            ];
+          }
+          if (sparql.includes('AS ?datesOfEffect)')) {
+            return [{ actHasCelex: lit(partialRole === 'citation' ? '0' : '1') }];
+          }
+          if (sparql.includes('cdm:work_created_by_agent')) {
+            return [{ hasCelex: lit(partialRole === 'agents' ? '0' : '1') }];
+          }
+          if (sparql.includes('cdm:resource_legal_based_on_resource_legal')) {
+            return [{ hasCelex: lit(partialRole === 'legal_basis' ? '0' : '1') }];
+          }
+          if (sparql.includes('cdm:work_is_about_concept_eurovoc')) {
+            return [{ hasCelex: lit(partialRole === 'eurovoc' ? '0' : '1') }];
+          }
+          if (isProcedureLookup(sparql)) {
+            return [{ hasCelex: lit(partialRole === 'procedures' ? '0' : '1') }];
+          }
+          return [];
+        });
+
+        const { result, error } = await readOverWire('eurlex://document/32026R2870');
+        expect(error).toBeUndefined();
+        const body = JSON.parse(result?.contents[0]?.text ?? '{}') as Record<string, unknown>;
+        expect(body.notice).toMatch(/not finished loading/i);
+        expect(body).not.toHaveProperty('actHasCelex');
+        expect(body).not.toHaveProperty('hasCelex');
+        expect(body).not.toHaveProperty('partialMetadata');
+        expect(queryRoles(mockQuery.mock.calls.map((c) => c[0] as string))).toEqual(
+          roles('resolution', ...READ_ROLES, 'procedures'),
+        );
+      },
+    );
+
+    it('emits no notice when all metadata queries return full zero-row sentinels', async () => {
+      mockQuery.mockImplementation(async (sparql: string) => {
+        if (isResolutionQuery(sparql)) return resolutionRows(sparql);
+        if (sparql.includes('cdm:work_has_resource-type')) {
+          return [makeMetaBinding({ celex: '32026R2870', date: '2026-12-22' })];
+        }
+        if (sparql.includes('AS ?datesOfEffect)')) return [{ actHasCelex: lit('1') }];
+        return [{ hasCelex: lit('1') }];
+      });
+
+      const { result, error } = await readOverWire('eurlex://document/32026R2870');
+      expect(error).toBeUndefined();
+      const body = JSON.parse(result?.contents[0]?.text ?? '{}') as Record<string, unknown>;
+      expect(body).not.toHaveProperty('notice');
+      expect(body).not.toHaveProperty('author_institution');
+      expect(body).not.toHaveProperty('legal_basis');
+      expect(body).not.toHaveProperty('eurovoc_subjects');
+      expect(body).not.toHaveProperty('procedures');
+    });
+  });
 });

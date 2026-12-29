@@ -59,26 +59,38 @@ function flagged(ref: string, flag: 'adopted' | 'withdrawn' | 'pending' | 'notAd
 
 async function read(rows: Row[]) {
   const query = vi.fn(async (_sparql: string) => rows);
-  const procedures = await fetchLegislativeProcedures({ query }, WORK, createMockContext());
-  return { procedures, query };
+  const { procedures, partialMetadata } = await fetchLegislativeProcedures(
+    { query },
+    WORK,
+    createMockContext(),
+  );
+  return { procedures, partialMetadata, query };
 }
 
 describe('fetchLegislativeProcedures', () => {
-  it('reads all three dossier links in one grouped query keyed by the work, with no LIMIT', async () => {
+  it('reads all three dossier links inside a SELECT DISTINCT subselect beside a CELEX-existence sentinel UNION arm, with no LIMIT', async () => {
     const { query } = await read([]);
 
     expect(query).toHaveBeenCalledTimes(1);
     const sparql = query.mock.calls[0]?.[0] ?? '';
+    // Sentinel arm checks cdm:resource_legal_id_celex on the work via EXISTS (#299).
+    expect(sparql).toContain(`VALUES ?work { <${WORK}> }`);
+    expect(sparql).toContain(
+      'BIND(IF(EXISTS { ?work cdm:resource_legal_id_celex ?_c . }, 1, 0) AS ?hasCelex)',
+    );
     /**
      * The proposal's link, the adopted act's link, and the initiating act's link, as
-     * three arms of one UNION: many initiating proposals carry only the last.
+     * three arms of one UNION inside SELECT DISTINCT ?procedure: wrapping the 3-arm
+     * UNION in OPTIONAL drops arm 2 (32024R1689) on Virtuoso, and omitting the
+     * subselect inside a UNION arm drops arm 1 (52017PC0010).
      */
+    expect(sparql).toContain('SELECT DISTINCT ?procedure WHERE {');
     expect(sparql).toContain(
-      `{ <${WORK}> cdm:work_part_of_dossier ?procedure . }\n  UNION\n  { ?procedure cdm:dossier_produces_resource_legal <${WORK}> . }\n  UNION\n  { ?procedure cdm:dossier_initiated_by_act_preparatory <${WORK}> . }`,
+      `{ <${WORK}> cdm:work_part_of_dossier ?procedure . }\n          UNION\n          { ?procedure cdm:dossier_produces_resource_legal <${WORK}> . }\n          UNION\n          { ?procedure cdm:dossier_initiated_by_act_preparatory <${WORK}> . }`,
     );
     // Only a dossier carrying a procedure reference is a procedure: the pattern is required.
     expect(sparql).toMatch(
-      /\n {2}\?procedure cdm:procedure_code_interinstitutional_reference_procedure \?procedureRef \.\n/,
+      /\n {6}\?procedure cdm:procedure_code_interinstitutional_reference_procedure \?procedureRef \.\n/,
     );
     for (const [predicate, variable] of [
       ['dossier_adopted-proposal', 'adopted'],
@@ -93,19 +105,50 @@ describe('fetchLegislativeProcedures', () => {
     // The withdrawal date and the produced acts are optional: a dossier recording
     // neither is still a procedure. The acts are the ones the dossier produced.
     expect(sparql).toContain(
-      '\n  OPTIONAL { ?procedure cdm:dossier_date_withdrawn ?withdrawalDateValue . }\n',
+      '\n      OPTIONAL { ?procedure cdm:dossier_date_withdrawn ?withdrawalDateValue . }\n',
     );
     expect(sparql).toContain(
-      '\n  OPTIONAL {\n    ?procedure cdm:dossier_produces_resource_legal ?adoptedAct .\n    ?adoptedAct cdm:resource_legal_id_celex ?adoptedCelex .\n  }\n',
+      '\n      OPTIONAL {\n        ?procedure cdm:dossier_produces_resource_legal ?adoptedAct .\n        ?adoptedAct cdm:resource_legal_id_celex ?adoptedCelex .\n      }\n',
     );
-    expect(sparql).toMatch(/GROUP BY \?procedure \?procedureRef$/);
+    expect(sparql).toContain('} GROUP BY ?procedure ?procedureRef\n  }\n}');
     // Neither the file status nor the adoption date is read.
     expect(sparql).not.toMatch(/file-status|dossier_date_adopted|LIMIT/);
   });
 
   it('reads no procedure from a work in none', async () => {
-    const { procedures } = await read([]);
+    const { procedures, partialMetadata } = await read([]);
     expect(procedures).toEqual([]);
+    expect(partialMetadata).toBe(false);
+  });
+
+  it('flags partialMetadata only on explicit hasCelex === "0" and drops sentinel rows cleanly (#299)', async () => {
+    const partial = await read([{ hasCelex: { type: 'literal', value: '0' } }]);
+    expect(partial.procedures).toEqual([]);
+    expect(partial.partialMetadata).toBe(true);
+
+    const fullZero = await read([
+      { hasCelex: { type: 'literal', value: '1' }, adoptedActs: { type: 'literal', value: '' } },
+    ]);
+    expect(fullZero.procedures).toEqual([]);
+    expect(fullZero.partialMetadata).toBe(false);
+
+    const fullPopulated = await read([
+      { hasCelex: { type: 'literal', value: '1' } },
+      row({ ...flagged('2021/0106/COD', 'adopted'), adoptedActs: '32024R1689' }),
+    ]);
+    expect(fullPopulated.procedures).toEqual([
+      { reference: '2021/0106(COD)', status: 'adopted', adopted_acts: ['32024R1689'] },
+    ]);
+    expect(fullPopulated.partialMetadata).toBe(false);
+
+    const partialPopulated = await read([
+      { hasCelex: { type: 'literal', value: '0' } },
+      row({ ...flagged('2021/0106/COD', 'adopted'), adoptedActs: '32024R1689' }),
+    ]);
+    expect(partialPopulated.procedures).toEqual([
+      { reference: '2021/0106(COD)', status: 'adopted', adopted_acts: ['32024R1689'] },
+    ]);
+    expect(partialPopulated.partialMetadata).toBe(true);
   });
 
   it('52017PC0010: the ePrivacy procedure, withdrawn on 2025-10-06, as CELLAR returns it', async () => {

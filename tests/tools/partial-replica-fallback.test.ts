@@ -20,12 +20,17 @@ import { initCellarSparqlService } from '@/services/cellar-sparql/cellar-sparql-
 import { initEurLexContentService } from '@/services/eurlex-content/eurlex-content-service.js';
 import { AWS_WAF_CHALLENGE_HTML } from '../fixtures/aws-waf-challenge.js';
 import {
+  FULL_CITATION_ROW_32026R2870,
+  FULL_NATIONAL_ROWS_72016L0680DEU_261768,
+  FULL_ZERO_ROW_SENTINEL,
   NOTICE_XML_32026D2858,
   NOTICE_XML_32026R2870,
   NOTICE_XML_62012CJ0131_SUM,
   NOTICE_XML_62025CC0391_1,
   PARTIAL_ACTS,
+  PARTIAL_CITATION_ROW_32026R2870,
   PARTIAL_CORE_ROW_32026R2870,
+  PARTIAL_SENTINEL_ROW,
 } from '../fixtures/cellar-identifiers-notice.js';
 import { readCommonMark } from '../helpers/commonmark.js';
 import { resourceReader } from '../helpers/resource-wire.js';
@@ -863,6 +868,450 @@ describe('#296 newly published act partial SPARQL replica fallback (full-stack s
       expect(invalid.isError).toBe(true);
       expect(sparqlQueries).toEqual([]);
       expect(noticeRequests).toEqual([]);
+    });
+  });
+
+  describe('#299 split-brain partial metadata detection across all parallel metadata queries', () => {
+    const NATIONAL_CELEX = '72016L0680DEU_261768';
+    const NATIONAL_WORK =
+      'http://publications.europa.eu/resource/cellar/530f2417-a176-4f32-807a-2c42666add8b';
+    const CASE_CELEX = '62012CJ0131';
+    const CASE_WORK =
+      'http://publications.europa.eu/resource/cellar/09eb0861-da7a-11e3-8cd4-01aa75ed71a1';
+    const CONS_LINKED_CELEX = '02016R0679-20160504';
+    const CONS_LINKED_WORK =
+      'http://publications.europa.eu/resource/cellar/5f2552c2-cc45-11e6-ad7c-01aa75ed71a1';
+    const CONS_UNLINKED_CELEX = '02097R9997-20260101';
+    const CONS_UNLINKED_WORK =
+      'http://publications.europa.eu/resource/cellar/99970000-0000-11f1-b38b-01aa75ed71a1';
+
+    type CheckedRole =
+      'citation' | 'agents' | 'legal_basis' | 'eurovoc' | 'procedures' | 'national';
+
+    const routeFullMetadata = (opts: {
+      celex: string;
+      workUri: string;
+      partialRoles?: readonly CheckedRole[];
+      zeroRowsRoles?: readonly CheckedRole[];
+    }) => {
+      const partialSet = new Set(opts.partialRoles ?? []);
+      const zeroSet = new Set(opts.zeroRowsRoles ?? []);
+      sparqlHandler = (query) => {
+        if (query.includes(`"${opts.celex}"^^xsd:string`) && query.includes('owl#sameAs')) {
+          return sparqlJson([
+            {
+              celexNumber: lit(opts.celex),
+              work: iri(opts.workUri),
+              canonicalAlias: iri(`http://publications.europa.eu/resource/celex/${opts.celex}`),
+            },
+          ]);
+        }
+        if (query.includes('cdm:work_has_resource-type')) {
+          return sparqlJson([
+            {
+              ownCelex: lit(opts.celex),
+              type: lit(PARTIAL_ACTS.r2870.typeUri),
+              date: lit(PARTIAL_ACTS.r2870.date),
+              title: lit(PARTIAL_ACTS.r2870.title),
+              inForce: lit('1'),
+            },
+          ]);
+        }
+        if (query.includes('AS ?datesOfEffect)')) {
+          return sparqlJson([
+            partialSet.has('citation')
+              ? PARTIAL_CITATION_ROW_32026R2870
+              : FULL_CITATION_ROW_32026R2870,
+          ]);
+        }
+        if (query.includes('cdm:work_created_by_agent')) {
+          if (partialSet.has('agents')) return sparqlJson([PARTIAL_SENTINEL_ROW]);
+          if (zeroSet.has('agents')) return sparqlJson([FULL_ZERO_ROW_SENTINEL]);
+          return sparqlJson([
+            {
+              agent: iri('http://publications.europa.eu/resource/authority/corporate-body/COM'),
+              role: lit('creator'),
+              agentLabel: lit('European Commission'),
+              ...FULL_ZERO_ROW_SENTINEL,
+            },
+          ]);
+        }
+        if (query.includes('cdm:resource_legal_based_on_resource_legal')) {
+          if (partialSet.has('legal_basis')) return sparqlJson([PARTIAL_SENTINEL_ROW]);
+          if (zeroSet.has('legal_basis')) return sparqlJson([FULL_ZERO_ROW_SENTINEL]);
+          return sparqlJson([
+            {
+              legalBasis: iri(PARTIAL_ACTS.r2870.legalBasisWorkUri),
+              celex: lit('32016R0429'),
+              ...FULL_ZERO_ROW_SENTINEL,
+            },
+          ]);
+        }
+        if (query.includes('cdm:work_is_about_concept_eurovoc')) {
+          if (partialSet.has('eurovoc')) return sparqlJson([PARTIAL_SENTINEL_ROW]);
+          if (zeroSet.has('eurovoc')) return sparqlJson([FULL_ZERO_ROW_SENTINEL]);
+          return sparqlJson([
+            {
+              eurovoc: iri('http://eurovoc.europa.eu/5181'),
+              label: lit('data protection'),
+              ...FULL_ZERO_ROW_SENTINEL,
+            },
+          ]);
+        }
+        if (query.includes('cdm:procedure_code_interinstitutional_reference_procedure')) {
+          if (partialSet.has('procedures')) return sparqlJson([PARTIAL_SENTINEL_ROW]);
+          if (zeroSet.has('procedures')) return sparqlJson([FULL_ZERO_ROW_SENTINEL]);
+          return sparqlJson([
+            FULL_ZERO_ROW_SENTINEL,
+            {
+              procedureRef: lit('2021/0106/COD'),
+              adopted: lit('true'),
+              withdrawn: lit('false'),
+              pending: lit('false'),
+              notAdopted: lit('false'),
+              adoptedActs: lit('32024R1689'),
+            },
+          ]);
+        }
+        if (query.includes('measure_national_implementing_name_official_journal')) {
+          if (partialSet.has('national')) return sparqlJson([PARTIAL_SENTINEL_ROW]);
+          if (zeroSet.has('national')) return sparqlJson([FULL_ZERO_ROW_SENTINEL]);
+          return sparqlJson(FULL_NATIONAL_ROWS_72016L0680DEU_261768);
+        }
+        return sparqlJson([]);
+      };
+    };
+
+    const assertNoInternalKeys = (obj: Record<string, unknown>) => {
+      for (const key of ['actHasCelex', 'hasCelex', 'partialMetadata']) {
+        expect(obj).not.toHaveProperty(key);
+      }
+    };
+
+    it('characterization: full-replica zero-row works (case law 62012CJ0131, 0-procedure act, full national measure) emit no partial notice and 0 notice GETs', async () => {
+      // Full-replica 32026R2870 with 0 procedures (captured full sentinel row)
+      routeFullMetadata({
+        celex: '32026R2870',
+        workUri: PARTIAL_ACTS.r2870.workUri,
+        zeroRowsRoles: ['procedures'],
+      });
+      const fullDoc = await runToolContract(eurlex_get_document, {
+        celex_number: '32026R2870',
+        content_mode: 'metadata_only',
+      });
+      expect(fullDoc.isError).toBeFalsy();
+      const fullSc = fullDoc.structuredContent as Record<string, unknown>;
+      expect(fullSc).toMatchObject({
+        celex_number: '32026R2870',
+        eli: PARTIAL_ACTS.r2870.eli,
+        oj_reference: 'OJ L, 2026/2870, 23.12.2026',
+        author_institution: 'European Commission',
+      });
+      expect(fullSc).not.toHaveProperty('procedures');
+      expect(fullSc).not.toHaveProperty('notice');
+      assertNoInternalKeys(fullSc);
+      expect(noticeRequests).toEqual([]);
+      // Baseline 0.21.8 SPARQL count for base act metadata_only: 10 queries.
+      expect(sparqlQueries).toHaveLength(10);
+
+      // Full-replica case law 62012CJ0131 with 0 legal bases and 0 EuroVoc subjects
+      sparqlQueries = [];
+      routeFullMetadata({
+        celex: CASE_CELEX,
+        workUri: CASE_WORK,
+        zeroRowsRoles: ['legal_basis', 'eurovoc'],
+      });
+      const caseDoc = await runToolContract(eurlex_get_document, {
+        celex_number: CASE_CELEX,
+        content_mode: 'metadata_only',
+      });
+      expect(caseDoc.isError).toBeFalsy();
+      const caseSc = caseDoc.structuredContent as Record<string, unknown>;
+      expect(caseSc).not.toHaveProperty('legal_basis');
+      expect(caseSc).not.toHaveProperty('eurovoc_subjects');
+      expect(caseSc).not.toHaveProperty('notice');
+      assertNoInternalKeys(caseSc);
+      expect(sparqlQueries).toHaveLength(8);
+
+      sparqlQueries = [];
+      const caseRes = await readDocResource(`eurlex://document/${CASE_CELEX}`);
+      expect(caseRes.error).toBeUndefined();
+      const caseJson = JSON.parse(caseRes.result?.contents[0]?.text ?? '{}') as Record<
+        string,
+        unknown
+      >;
+      expect(caseJson).not.toHaveProperty('legal_basis');
+      expect(caseJson).not.toHaveProperty('eurovoc_subjects');
+      expect(caseJson).not.toHaveProperty('notice');
+      assertNoInternalKeys(caseJson);
+      expect(sparqlQueries).toHaveLength(6);
+
+      // Full-replica national measure 72016L0680DEU_261768 with all 5 fields
+      sparqlQueries = [];
+      routeFullMetadata({
+        celex: NATIONAL_CELEX,
+        workUri: NATIONAL_WORK,
+        zeroRowsRoles: ['procedures'],
+      });
+      const natDoc = await runToolContract(eurlex_get_document, {
+        celex_number: NATIONAL_CELEX,
+        content_mode: 'metadata_only',
+      });
+      expect(natDoc.isError).toBeFalsy();
+      const natSc = natDoc.structuredContent as Record<string, unknown>;
+      expect(natSc.national_measure).toEqual({
+        journal: 'Gesetz und Verordnungsblatt (Länder)',
+        number: '16',
+        pages: '00418-00440',
+        publication_date: '2018-06-23',
+        notification_date: '2018-08-07',
+      });
+      expect(natSc).not.toHaveProperty('notice');
+      expect(sparqlQueries).toHaveLength(11);
+    });
+
+    it.each<CheckedRole>(['citation', 'agents', 'legal_basis', 'eurovoc', 'procedures'])(
+      'emits PARTIAL_METADATA_NOTICE on both surfaces of eurlex_get_document and on eurlex://document when %s hits a partial replica while coreQuery hits full',
+      async (partialRole) => {
+        routeFullMetadata({
+          celex: '32026R2870',
+          workUri: PARTIAL_ACTS.r2870.workUri,
+          partialRoles: [partialRole],
+        });
+
+        const doc = await runToolContract(eurlex_get_document, {
+          celex_number: '32026R2870',
+          content_mode: 'metadata_only',
+        });
+        expect(doc.isError).toBeFalsy();
+        const sc = doc.structuredContent as Record<string, unknown>;
+        expect(sc.notice).toMatch(/not finished loading/i);
+        expect(readCommonMark(contentText(doc))).toContain(String(sc.notice));
+        assertNoInternalKeys(sc);
+        expect(noticeRequests).toEqual([]);
+        expect(sparqlQueries).toHaveLength(10);
+
+        sparqlQueries = [];
+        const res = await readDocResource('eurlex://document/32026R2870');
+        expect(res.error).toBeUndefined();
+        const json = JSON.parse(res.result?.contents[0]?.text ?? '{}') as Record<string, unknown>;
+        expect(json.notice).toMatch(/not finished loading/i);
+        assertNoInternalKeys(json);
+        expect(noticeRequests).toEqual([]);
+        expect(sparqlQueries).toHaveLength(7);
+      },
+    );
+
+    it('emits PARTIAL_METADATA_NOTICE on eurlex_get_document when sector-7 nationalQuery hits a partial replica while coreQuery hits full, and omits notice when full with 0 national fields', async () => {
+      routeFullMetadata({
+        celex: NATIONAL_CELEX,
+        workUri: NATIONAL_WORK,
+        partialRoles: ['national'],
+        zeroRowsRoles: ['procedures'],
+      });
+      const partialNat = await runToolContract(eurlex_get_document, {
+        celex_number: NATIONAL_CELEX,
+        content_mode: 'metadata_only',
+      });
+      expect(partialNat.isError).toBeFalsy();
+      const partialSc = partialNat.structuredContent as Record<string, unknown>;
+      expect(partialSc).not.toHaveProperty('national_measure');
+      expect(partialSc.notice).toMatch(/not finished loading/i);
+      expect(readCommonMark(contentText(partialNat))).toContain(String(partialSc.notice));
+      assertNoInternalKeys(partialSc);
+      expect(noticeRequests).toEqual([]);
+      expect(sparqlQueries).toHaveLength(11);
+
+      // Full-replica sector-7 work with 0 national-measure fields -> no notice.
+      sparqlQueries = [];
+      routeFullMetadata({
+        celex: NATIONAL_CELEX,
+        workUri: NATIONAL_WORK,
+        zeroRowsRoles: ['national', 'procedures', 'agents', 'legal_basis', 'eurovoc'],
+      });
+      const fullEmptyNat = await runToolContract(eurlex_get_document, {
+        celex_number: NATIONAL_CELEX,
+        content_mode: 'metadata_only',
+      });
+      expect(fullEmptyNat.isError).toBeFalsy();
+      const fullEmptySc = fullEmptyNat.structuredContent as Record<string, unknown>;
+      expect(fullEmptySc).not.toHaveProperty('national_measure');
+      expect(fullEmptySc).not.toHaveProperty('author_institution');
+      expect(fullEmptySc).not.toHaveProperty('legal_basis');
+      expect(fullEmptySc).not.toHaveProperty('eurovoc_subjects');
+      expect(fullEmptySc).not.toHaveProperty('procedures');
+      expect(fullEmptySc).not.toHaveProperty('notice');
+      expect(sparqlQueries).toHaveLength(11);
+    });
+
+    it('linked consolidated text: suppresses core partial on #295, stays clean on full base act, and emits PARTIAL_METADATA_NOTICE when base act hits a partial replica', async () => {
+      const setupLinked = (basePartial: boolean) => {
+        sparqlHandler = (query) => {
+          if (query.includes(CONS_LINKED_CELEX)) {
+            return sparqlJson([
+              {
+                requested: iri(CONS_LINKED_WORK),
+                requestedDate: lit('2016-05-04'),
+                baseWork: iri(GDPR_WORK),
+                baseCelex: lit('32016R0679'),
+                current: lit(`2016-05-04|${CONS_LINKED_CELEX}|${CONS_LINKED_WORK}`),
+              },
+            ]);
+          }
+          if (query.includes('cdm:work_has_resource-type')) {
+            // Consolidated work itself is a #295 partial (no ownCelex, carries consDate).
+            return sparqlJson([{ type: lit(''), consDate: lit('2016-05-04') }]);
+          }
+          if (query.includes('AS ?datesOfEffect)')) {
+            return sparqlJson([
+              basePartial ? PARTIAL_CITATION_ROW_32026R2870 : FULL_CITATION_ROW_32026R2870,
+            ]);
+          }
+          if (query.includes('cdm:work_created_by_agent')) {
+            return sparqlJson([basePartial ? PARTIAL_SENTINEL_ROW : FULL_ZERO_ROW_SENTINEL]);
+          }
+          if (
+            query.includes('cdm:resource_legal_based_on_resource_legal') ||
+            query.includes('cdm:work_is_about_concept_eurovoc') ||
+            query.includes('cdm:procedure_code_interinstitutional_reference_procedure')
+          ) {
+            return sparqlJson([FULL_ZERO_ROW_SENTINEL]);
+          }
+          return sparqlJson([]);
+        };
+      };
+
+      // Full base act -> NO partial notice on tool or resource.
+      setupLinked(false);
+      const cleanDoc = await runToolContract(eurlex_get_document, {
+        celex_number: CONS_LINKED_CELEX,
+        content_mode: 'metadata_only',
+      });
+      expect(cleanDoc.isError).toBeFalsy();
+      expect(cleanDoc.structuredContent).not.toHaveProperty('notice');
+
+      const cleanRes = await readDocResource(`eurlex://document/${CONS_LINKED_CELEX}`);
+      expect(JSON.parse(cleanRes.result?.contents[0]?.text ?? '{}')).not.toHaveProperty('notice');
+
+      // Partial base act -> YES PARTIAL_METADATA_NOTICE on both tool and resource.
+      setupLinked(true);
+      const partialDoc = await runToolContract(eurlex_get_document, {
+        celex_number: CONS_LINKED_CELEX,
+        content_mode: 'metadata_only',
+      });
+      expect(partialDoc.isError).toBeFalsy();
+      const partialSc = partialDoc.structuredContent as Record<string, unknown>;
+      expect(partialSc.notice).toMatch(/not finished loading/i);
+      expect(readCommonMark(contentText(partialDoc))).toContain(String(partialSc.notice));
+
+      const partialRes = await readDocResource(`eurlex://document/${CONS_LINKED_CELEX}`);
+      expect(JSON.parse(partialRes.result?.contents[0]?.text ?? '{}')).toMatchObject({
+        notice: expect.stringMatching(/not finished loading/i),
+      });
+    });
+
+    it('unlinked consolidated text: suppresses #295 partial consolidated work (with consDate) across all actWork queries, but emits notice when consDate is absent (#296)', async () => {
+      const setupUnlinked = (hasConsDate: boolean) => {
+        sparqlHandler = (query) => {
+          if (query.includes(CONS_UNLINKED_CELEX)) {
+            return sparqlJson([
+              {
+                requested: iri(CONS_UNLINKED_WORK),
+                ...(hasConsDate ? { requestedDate: lit('2026-01-01') } : {}),
+              },
+            ]);
+          }
+          if (query.includes('cdm:work_has_resource-type')) {
+            return sparqlJson([
+              {
+                type: lit(''),
+                ...(hasConsDate ? { consDate: lit('2026-01-01') } : {}),
+              },
+            ]);
+          }
+          if (query.includes('AS ?datesOfEffect)')) {
+            return sparqlJson([PARTIAL_CITATION_ROW_32026R2870]);
+          }
+          if (
+            query.includes('cdm:work_created_by_agent') ||
+            query.includes('cdm:resource_legal_based_on_resource_legal') ||
+            query.includes('cdm:work_is_about_concept_eurovoc') ||
+            query.includes('cdm:procedure_code_interinstitutional_reference_procedure')
+          ) {
+            return sparqlJson([PARTIAL_SENTINEL_ROW]);
+          }
+          return sparqlJson([]);
+        };
+      };
+
+      // #295 unlinked partial consolidated text (carries consDate) -> NO false notice.
+      setupUnlinked(true);
+      const doc295 = await runToolContract(eurlex_get_document, {
+        celex_number: CONS_UNLINKED_CELEX,
+        content_mode: 'metadata_only',
+      });
+      expect(doc295.isError).toBeFalsy();
+      expect(doc295.structuredContent).not.toHaveProperty('notice');
+
+      const res295 = await readDocResource(`eurlex://document/${CONS_UNLINKED_CELEX}`);
+      expect(JSON.parse(res295.result?.contents[0]?.text ?? '{}')).not.toHaveProperty('notice');
+
+      // #296 0-triple unlinked consolidated text (no consDate) -> YES notice.
+      setupUnlinked(false);
+      const doc296 = await runToolContract(eurlex_get_document, {
+        celex_number: CONS_UNLINKED_CELEX,
+        content_mode: 'metadata_only',
+      });
+      expect(doc296.isError).toBeFalsy();
+      expect((doc296.structuredContent as Record<string, unknown>).notice).toMatch(
+        /not finished loading/i,
+      );
+
+      const res296 = await readDocResource(`eurlex://document/${CONS_UNLINKED_CELEX}`);
+      expect(JSON.parse(res296.result?.contents[0]?.text ?? '{}')).toMatchObject({
+        notice: expect.stringMatching(/not finished loading/i),
+      });
+    });
+
+    it('emits EXISTS-based CELEX checks on all six parallel metadata queries without UNION+LIMIT-1 subselects', async () => {
+      routeFullMetadata({
+        celex: NATIONAL_CELEX,
+        workUri: NATIONAL_WORK,
+      });
+      await runToolContract(eurlex_get_document, {
+        celex_number: NATIONAL_CELEX,
+        content_mode: 'metadata_only',
+      });
+
+      const citation = sparqlQueries.find((q) => q.includes('AS ?datesOfEffect)')) ?? '';
+      const agents = sparqlQueries.find((q) => q.includes('cdm:work_created_by_agent')) ?? '';
+      const legalBasis =
+        sparqlQueries.find((q) => q.includes('cdm:resource_legal_based_on_resource_legal')) ?? '';
+      const eurovoc =
+        sparqlQueries.find((q) => q.includes('cdm:work_is_about_concept_eurovoc')) ?? '';
+      const procedures =
+        sparqlQueries.find((q) =>
+          q.includes('cdm:procedure_code_interinstitutional_reference_procedure'),
+        ) ?? '';
+      const national =
+        sparqlQueries.find((q) =>
+          q.includes('measure_national_implementing_name_official_journal'),
+        ) ?? '';
+
+      expect(citation).toContain(
+        `(MIN(IF(EXISTS { <${NATIONAL_WORK}> cdm:resource_legal_id_celex ?_c . }, 1, 0)) AS ?actHasCelex)`,
+      );
+      for (const q of [agents, legalBasis, eurovoc, procedures, national]) {
+        expect(q).toContain(`VALUES ?work { <${NATIONAL_WORK}> }`);
+        expect(q).toContain(
+          'BIND(IF(EXISTS { ?work cdm:resource_legal_id_celex ?_c . }, 1, 0) AS ?hasCelex)',
+        );
+      }
+      // Agents must not use the Virtuoso SQ074 UNION + LIMIT 1 subselect shape.
+      expect(agents).not.toMatch(/SELECT \?ownCelex[\s\S]*LIMIT 1/);
+      // Procedures uses top-level UNION + inner SELECT DISTINCT ?procedure (avoids Virtuoso OPTIONAL+UNION drops and outer GROUP BY SQ074).
+      expect(procedures).toContain('SELECT DISTINCT ?procedure WHERE {');
+      expect(procedures).toContain('GROUP BY ?procedure ?procedureRef');
     });
   });
 });

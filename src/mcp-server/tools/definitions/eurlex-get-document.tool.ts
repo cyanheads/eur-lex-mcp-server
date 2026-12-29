@@ -21,6 +21,7 @@ import {
   dateAmendmentsQuery,
   EFFECT_TYPE_VALUES,
   fetchUnmergedAmendments,
+  isActCitationPartial,
   readActCitation,
   readDateAmendments,
   type UnmergedAmendmentsResult,
@@ -672,6 +673,36 @@ function duplicateSelectionNotice(matches: readonly DuplicateSelectionMatch[]): 
     return `${m.label} matches ${m.total} headings in this document; returned the first. Other matches: ${others}${more}.`;
   });
   return `${parts.join(' ')} Use outline: true to list all headings and their offsets, then read another with content_mode="paged" and its offset.`;
+}
+
+/** Sectors whose primary acts are article-structured (consolidated, treaties, agreements, legislation, complementary). */
+const ARTICLE_CELEX_SECTOR_RE = /^[0-4]/;
+/** Corrigendum CELEX suffix (e.g. `32016R0679R(02)`). */
+const CORRIGENDUM_CELEX_RE = /R\(\d+\)$/;
+/** Corrigendum CDM resource-type label (standalone or co-typed). */
+const CORRIGENDUM_TYPE_RE = /\bCorrigendum\b/i;
+
+/**
+ * Truncation guidance for a contiguous `paged` or capped `full` window with
+ * `has_more: true`, leading with targeted retrieval (`select` + `outline: true`)
+ * tailored by served CELEX family before sequential paging (#300). Backticks are
+ * omitted so `renderNoticeBlockquote()` leaves the notice unescaped and
+ * byte-equivalent across `structuredContent.notice` and `content[]`.
+ */
+function truncationGuidance(
+  servedCelex: string,
+  resourceType: string | undefined,
+  nextOffset: number,
+): string {
+  const isCorrigendum =
+    CORRIGENDUM_CELEX_RE.test(servedCelex) || CORRIGENDUM_TYPE_RE.test(resourceType ?? '');
+  const selectHint =
+    !isCorrigendum && ARTICLE_CELEX_SECTOR_RE.test(servedCelex)
+      ? 'For specific articles, use select: { articles: "5,17" }.'
+      : !isCorrigendum && isCaseLawCelex(servedCelex)
+        ? 'For specific paragraphs, use select: { paragraphs: "14-16" }.'
+        : 'To read specific sections, use select.';
+  return `${selectHint} To find section headings and offsets, use outline: true. Continue with content_mode="paged" and offset=${nextOffset}.`;
 }
 
 /**
@@ -1876,31 +1907,46 @@ WHERE {${ecliPatterns}
       // Legal bases and EuroVoc subjects resolve inline (#67): each dimension
       // query joins the identifying literal (CELEX / language-filtered
       // skos:prefLabel) as an OPTIONAL and groups per URI, so the label rides the
-      // same round trip and a URI with no label still yields its row.
+      // same round trip and a URI with no label still yields its row. Anchoring on
+      // VALUES ?work + BIND(IF(EXISTS ...)) with the pattern inside OPTIONAL (#299)
+      // returns a sentinel row distinguishing a zero-row full replica ("1") from a
+      // split-brain partial replica ("0") with zero extra requests.
       const legalBasisQuery = `
-SELECT ?legalBasis (SAMPLE(?celexValue) AS ?celex) WHERE {
-  <${actWork}> cdm:resource_legal_based_on_resource_legal ?legalBasis .
-  OPTIONAL { ?legalBasis cdm:resource_legal_id_celex ?celexValue . }
-} GROUP BY ?legalBasis LIMIT ${META_DIMENSION_LIMIT}`;
-      const eurovocQuery = `
-SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
-  <${actWork}> cdm:work_is_about_concept_eurovoc ?eurovoc .
+SELECT ?legalBasis (SAMPLE(?celexValue) AS ?celex) ?hasCelex WHERE {
+  VALUES ?work { <${actWork}> }
+  BIND(IF(EXISTS { ?work cdm:resource_legal_id_celex ?_c . }, 1, 0) AS ?hasCelex)
   OPTIONAL {
-    ?eurovoc skos:prefLabel ?labelValue .
-    FILTER(LANG(?labelValue) = "${language.toLowerCase()}")
+    <${actWork}> cdm:resource_legal_based_on_resource_legal ?legalBasis .
+    OPTIONAL { ?legalBasis cdm:resource_legal_id_celex ?celexValue . }
   }
-} GROUP BY ?eurovoc LIMIT ${META_DIMENSION_LIMIT}`;
+} GROUP BY ?legalBasis ?hasCelex LIMIT ${META_DIMENSION_LIMIT}`;
+      const eurovocQuery = `
+SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
+  VALUES ?work { <${actWork}> }
+  BIND(IF(EXISTS { ?work cdm:resource_legal_id_celex ?_c . }, 1, 0) AS ?hasCelex)
+  OPTIONAL {
+    <${actWork}> cdm:work_is_about_concept_eurovoc ?eurovoc .
+    OPTIONAL {
+      ?eurovoc skos:prefLabel ?labelValue .
+      FILTER(LANG(?labelValue) = "${language.toLowerCase()}")
+    }
+  }
+} GROUP BY ?eurovoc ?hasCelex LIMIT ${META_DIMENSION_LIMIT}`;
 
-      const nationalQuery = `SELECT ?field (MIN(STR(?rawValue)) AS ?value) WHERE {
-  VALUES (?predicate ?field) {
-    (cdm:measure_national_implementing_name_official_journal "journal")
-    (cdm:measure_national_implementing_number_official_journal "number")
-    (cdm:measure_national_implementing_page_official_journal "pages")
-    (cdm:measure_national_implementing_date_official_journal "publication_date")
-    (cdm:measure_national_implementing_date_notification "notification_date")
+      const nationalQuery = `SELECT ?field (MIN(STR(?rawValue)) AS ?value) ?hasCelex WHERE {
+  VALUES ?work { <${workUri}> }
+  BIND(IF(EXISTS { ?work cdm:resource_legal_id_celex ?_c . }, 1, 0) AS ?hasCelex)
+  OPTIONAL {
+    VALUES (?predicate ?field) {
+      (cdm:measure_national_implementing_name_official_journal "journal")
+      (cdm:measure_national_implementing_number_official_journal "number")
+      (cdm:measure_national_implementing_page_official_journal "pages")
+      (cdm:measure_national_implementing_date_official_journal "publication_date")
+      (cdm:measure_national_implementing_date_notification "notification_date")
+    }
+    <${workUri}> ?predicate ?rawValue .
   }
-  <${workUri}> ?predicate ?rawValue .
-} GROUP BY ?field LIMIT 5`;
+} GROUP BY ?field ?hasCelex LIMIT 5`;
       // A case-law record reads the facts CELLAR records on the case (#178), from
       // its resolved work; any other act the legislative procedures it belongs to
       // (#180), from its base act for a consolidated text. No case-law work links
@@ -1923,7 +1969,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
         eurovocBindings,
         nationalBindings,
         caseLawFacts,
-        procedures,
+        proceduresResult,
         dateAmendmentBindings,
         unmergedAmendments,
         corrigenda,
@@ -1937,7 +1983,9 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
         caseLaw
           ? fetchCaseLawFacts(sparqlSvc, [workUri], CASE_LAW_FACTS, ctx)
           : Promise.resolve(undefined),
-        caseLaw ? Promise.resolve([]) : fetchLegislativeProcedures(sparqlSvc, actWork, ctx),
+        caseLaw
+          ? Promise.resolve({ procedures: [], partialMetadata: false })
+          : fetchLegislativeProcedures(sparqlSvc, actWork, ctx),
         caseLaw ? Promise.resolve([]) : sparqlSvc.query(dateAmendmentsQuery(actWork), ctx),
         currentConsolidated && !caseLaw
           ? fetchUnmergedAmendments(sparqlSvc, actWork, currentConsolidated.asOf, today, ctx)
@@ -1963,6 +2011,9 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
         return [...byUri].map(([uri, literal]) => ({ uri, ...(literal ? { literal } : {}) }));
       };
 
+      const hasMissingCelex = (bindings: readonly SparqlBinding[]) =>
+        bindings.some((b) => CellarSparqlService.bindingValue(b, 'hasCelex') === '0');
+
       const first = coreBindings[0];
       const citation = readActCitation(citationBindings[0]);
       const nationalMeasure = NationalMeasureSchema.parse(
@@ -1978,9 +2029,20 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
       );
       const ownCelex = CellarSparqlService.bindingValue(first, 'ownCelex');
       const consDate = cellarDate(CellarSparqlService.bindingValue(first, 'consDate'));
+      const unlinkedPartialConsolidated =
+        isConsolidatedCelex(celex) && !baseAct && consDate !== undefined;
+      const actWorkPartial =
+        !unlinkedPartialConsolidated &&
+        (isActCitationPartial(citationBindings[0]) ||
+          agents.partialMetadata ||
+          hasMissingCelex(legalBasisBindings) ||
+          hasMissingCelex(eurovocBindings) ||
+          proceduresResult.partialMetadata);
       const partialMetadata =
         partialWorks.has(workUri) ||
-        (!ownCelex && !(isConsolidatedCelex(celex) && consDate !== undefined));
+        (!ownCelex && !(isConsolidatedCelex(celex) && consDate !== undefined)) ||
+        actWorkPartial ||
+        hasMissingCelex(nationalBindings);
       const resourceType =
         resolveResourceTypeLabels(CellarSparqlService.bindingValue(first, 'type')) ??
         (consDate ? resolveResourceTypeLabels(CONS_TEXT_RESOURCE_TYPE_URI) : undefined);
@@ -2023,7 +2085,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
           ...(literal ? { label: literal } : {}),
         })),
         caseLawFacts: caseLawFacts?.get(workUri),
-        procedures,
+        procedures: proceduresResult.procedures,
         dateAmendments: readDateAmendments(dateAmendmentBindings, citationBindings[0]),
         unmergedAmendments,
         corrigenda,
@@ -2608,7 +2670,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) WHERE {
         shown: result.content_chars_returned ?? 0,
         cap,
         guidance: withTrailingNotice(
-          `More document content is available. Continue with content_mode="paged" and offset=${nextOffset}.`,
+          truncationGuidance(servedCelex, result.resource_type, nextOffset),
         ),
       });
     } else if (selectedCharsBeforeCap !== undefined) {
