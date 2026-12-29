@@ -920,7 +920,7 @@ describe('eurlex_query_sparql', () => {
       );
     });
 
-    it('reads 3,000 random results over a hostile alphabet back exactly', () => {
+    describe('reads 3,000 random results over a hostile alphabet back exactly', () => {
       /** mulberry32: a seeded generator, so a failure replays from its seed. */
       let seed = 0x5eed_0192;
       const random = () => {
@@ -990,8 +990,8 @@ describe('eurlex_query_sparql', () => {
         }
       };
 
-      let firstMismatch: Record<string, unknown> | undefined;
-      for (let i = 0; i < 3_000 && !firstMismatch; i++) {
+      // Draw one reproducible stream before splitting it into independent checks.
+      const cases = Array.from({ length: 3_000 }, (_, i) => {
         // A SELECT head names each variable once, and a binding row keys on the name.
         const names = new Set<string>();
         const count = 1 + Math.floor(random() * 3);
@@ -1000,12 +1000,17 @@ describe('eurlex_query_sparql', () => {
         const rows = Array.from({ length: 1 + Math.floor(random() * 2) }, () =>
           variables.map(term),
         );
-        const markdown = render(variables, rows);
-        const read = readCommonMark(markdown);
-        const expected = readBack(variables, rows);
-        if (read !== expected) firstMismatch = { i, variables, rows, markdown, read, expected };
+        return { i, variables, rows };
+      });
+      for (let start = 0; start < cases.length; start += 300) {
+        const batch = cases.slice(start, start + 300);
+        it(`round-trips results ${start + 1}–${start + batch.length}`, () => {
+          for (const { i, variables, rows } of batch) {
+            const markdown = render(variables, rows);
+            expect(readCommonMark(markdown), `Result ${i + 1}`).toBe(readBack(variables, rows));
+          }
+        });
       }
-      expect(firstMismatch).toBeUndefined();
     });
 
     it('reads the untyped-literal notice back as structuredContent carries it', async () => {

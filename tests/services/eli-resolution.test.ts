@@ -822,10 +822,14 @@ async function cpuMsPerCall(run: () => unknown, calls: number): Promise<number> 
  * and returns the call to time. Each measurement repeats the call to cover 320k
  * characters, so a 5k call is timed well above the timer's resolution; each size is
  * timed beside a fresh timing of the 5k baseline, the least of five alternating
- * rounds each, so a round that lands on a slower core slows both. A size fails once
- * its growth over the baseline passes four times linear (256 across the full 64×
- * span) or its per-call CPU time passes its share of `maxSpanMs`, so a super-linear
- * pass fails at the first size that shows it instead of running on to 320k.
+ * rounds each, so a round that lands on a slower core slows both. The baseline is
+ * floored at 0.01 ms: a pass costing less than that per call is only copying the
+ * string, where Node's allocator charges several times more per character once a
+ * string is large, while a quadratic pass over 5k characters costs well above it. A
+ * size fails once its growth over the baseline passes four times linear (256 across
+ * the full 64× span) or its per-call CPU time passes its share of `maxSpanMs`, so a
+ * super-linear pass fails at the first size that shows it instead of running on to
+ * 320k.
  */
 async function expectLinearGrowth(
   setup: (n: number) => () => unknown,
@@ -840,6 +844,7 @@ async function expectLinearGrowth(
       tBase = Math.min(tBase, await cpuMsPerCall(base, SPAN_CHARS / BASE_CHARS));
       tSized = Math.min(tSized, await cpuMsPerCall(sized, SPAN_CHARS / n));
     }
+    tBase = Math.max(0.01, tBase);
     const timings = `${tSized.toFixed(4)} ms at ${n}, ${tBase.toFixed(4)} ms at ${BASE_CHARS}`;
     expect(tSized / tBase, timings).toBeLessThan((4 * n) / BASE_CHARS);
     expect(tSized, timings).toBeLessThan((maxSpanMs * n) / SPAN_CHARS);
