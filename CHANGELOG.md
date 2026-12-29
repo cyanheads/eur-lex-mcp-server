@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.21.9](changelog/0.21.x/0.21.9.md) — 2026-12-28
+
+Restores section outlines on General Court (Extracts) judgments starting past paragraph 1, detects split-brain partial CELLAR replicas across all parallel document metadata queries, and leads eurlex_get_document truncation notices with CELEX-tailored select and outline hints.
+
 ## [0.21.8](changelog/0.21.x/0.21.8.md) — 2026-12-27
 
 Recovers partial consolidated and newly published CELLAR replicas across tools and resources, fixes Romanian ANEXĂ and General Court/Formex case-law outlines, adopts BoundedCache and @cyanheads/mcp-ts-core 0.13.29, and updates runtime and Docker builds to Bun 1.5.0.
