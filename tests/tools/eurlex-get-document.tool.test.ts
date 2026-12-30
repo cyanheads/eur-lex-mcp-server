@@ -58,7 +58,7 @@ import { AMENDING_FORMEX, AMENDING_HTML } from '../fixtures/eurlex-amending-act.
 import { CONSOLIDATED_ACT_HTML } from '../fixtures/eurlex-consolidated-act.js';
 import { LEGACY_ACT_HTML, LEGACY_TWO_CHAPTER_ACT_HTML } from '../fixtures/eurlex-legacy-act.js';
 import { readCommonMark, readCommonMarkTarget } from '../helpers/commonmark.js';
-import { CPU_TIMED_TEST_TIMEOUT_MS, expectLinearReads } from '../helpers/cpu-time.js';
+import { expectLinearReads, SYNC_CPU_TEST_TIMEOUT_MS } from '../helpers/cpu-time.js';
 import { htmlToMarkdown } from '../helpers/markdown.js';
 import { queryRoles, roles } from '../helpers/query-roles.js';
 
@@ -5352,6 +5352,25 @@ describe('eurlex_get_document', () => {
       expect(textOf(result)).toContain('**Repealed by:** 32016R0679');
     });
 
+    it('reports unidentified repealers without writing URIs to repealed_by (#322)', async () => {
+      const uri =
+        'http://publications.europa.eu/resource/cellar/b508fa82-fe71-11f1-b38b-01aa75ed71a1';
+      mockSparqlQuery.mockImplementation(async (q: string) => {
+        const rows = await fakeConsolidationCellar(q);
+        if (!q.includes('AS ?incompleteRepealers')) return rows;
+        return rows.map((r) => ({ ...r, incompleteRepealers: { type: 'literal', value: uri } }));
+      });
+      const result = await runToolContract(eurlex_get_document, {
+        celex_number: '31995L0046',
+        content_mode: 'metadata_only',
+      });
+      expect(result.structuredContent).toMatchObject({
+        repealed_by: ['32016R0679'],
+        notice: expect.stringContaining(uri),
+      });
+      expect(textOf(result)).toContain(uri);
+    });
+
     it('sorts several repealing acts and reads the dates as string aggregates', async () => {
       mockSparqlQuery.mockImplementation(async (q: string) => {
         const rows = await fakeConsolidationCellar(q);
@@ -7039,6 +7058,80 @@ describe('eurlex_get_document', () => {
       expect(contentText(result)).toContain('Article 4/5');
     });
 
+    it('distinguishes a wrong selector field from a missing article on both channels (#319)', async () => {
+      const result = await fetchSelect({ articles: '4(1) and Annex I' });
+      expect(result.structuredContent).toMatchObject({
+        selection: {
+          requested: ['Article 4', 'select.articles: Annex I'],
+          matched: ['Article 4'],
+          missed: ['select.articles: Annex I'],
+        },
+        notice: expect.stringContaining('select.annexes'),
+      });
+      expect(contentText(result)).toContain('select.annexes');
+      expect(contentText(result)).toContain('whole Article 4');
+      expect(contentText(result)).not.toContain('no such section');
+    });
+
+    it('keeps a mismatched list item distinct from the same value in its own field (#319)', async () => {
+      const result = await fetchSelect({ articles: ['4', 'ANNEX I'], annexes: 'I' });
+      expect(result.structuredContent).toMatchObject({
+        selection: { matched: ['Article 4', 'ANNEX I'], missed: ['select.articles: ANNEX I'] },
+      });
+      expect(contentText(result)).toContain('select.articles: ANNEX I');
+    });
+
+    it.each([
+      [
+        '52021PC0206',
+        '<p class="li ManualConsidrant"><span class="num">(1)</span><span>Purpose.</span></p><p>Article 1</p>',
+        'Article 1',
+        true,
+      ],
+      [
+        '32012B0570',
+        '<hr class="oj-note"/><p class="oj-note">(1) Note.</p><p class="oj-ti-grseq-1">Recommendation</p>',
+        'Recommendation',
+        false,
+      ],
+    ] as const)(
+      'reports Markdown recitals consistently for %s (#320, #321)',
+      async (celex_number, html, label, hasRecital) => {
+        const content = htmlToMarkdown(html);
+        mockSparqlQuery.mockResolvedValue([makeMetaBinding({ celex: celex_number })]);
+        mockFetchContent.mockResolvedValue({
+          content,
+          contentAvailable: true,
+          format: 'markdown',
+          language: 'EN',
+          ...readDocumentStructure(celex_number, content, 'markdown', 'EN', html),
+        });
+        const input = { celex_number, format: 'markdown' };
+        for (const include_recitals of [true, false]) {
+          const outline = await runToolContract(eurlex_get_document, {
+            ...input,
+            outline: true,
+            include_recitals,
+          });
+          expect(outline.structuredContent).toMatchObject({
+            outline: hasRecital ? [{ label: 'Recital 1' }, { label }] : [{ label }],
+          });
+          expect(contentText(outline).includes('Recital 1')).toBe(hasRecital);
+        }
+        const result = await runToolContract(eurlex_get_document, {
+          ...input,
+          select: { recitals: '1' },
+        });
+        expect(result.structuredContent).toMatchObject({
+          selection: hasRecital
+            ? { matched: ['Recital 1'], missed: [] }
+            : { matched: [], missed: ['Recital 1'] },
+        });
+        expect(contentText(result)).toContain(hasRecital ? '(1) Purpose.' : 'Not found: Recital 1');
+        expect(contentText(result)).not.toContain('Note.');
+      },
+    );
+
     it('returns the recitals of a recommendation beside its headings on both channels (#309)', async () => {
       mockSparqlQuery.mockResolvedValue([makeMetaBinding({ celex: '32020Y0720(01)' })]);
       mockFetchContent.mockResolvedValue({
@@ -7432,7 +7525,7 @@ describe('eurlex_get_document', () => {
           const select = build(n);
           return () => eurlex_get_document.input.safeParse({ celex_number: '32023R1114', select });
         }),
-      CPU_TIMED_TEST_TIMEOUT_MS,
+      SYNC_CPU_TEST_TIMEOUT_MS,
     );
 
     it.each<[unknown, string[]]>([
@@ -7949,6 +8042,17 @@ describe('eurlex_get_document unmerged amending acts on current consolidated tex
     expect(sent().filter(isUnmergedQuery)).toEqual([]);
     expect(noticeOf(result) ?? '').not.toContain('does not merge a later amending act');
     expect(noticeOf(result) ?? '').not.toContain('does not merge later amending acts');
+  });
+
+  it('reports an undated amender by URI without inferring its effect from the entry date (#322)', async () => {
+    const uri =
+      'http://publications.europa.eu/resource/cellar/b508fa82-fe71-11f1-b38b-01aa75ed71a1';
+    routeWithAmenders({ [WORK.gdpr]: [{ incompleteWork: { type: 'uri', value: uri } }] });
+    const result = await call({ celex_number: '32016R0679', resolve: 'current_consolidated' });
+    expect(noticeOf(result)).toContain(uri);
+    expect(textOf(result)).toContain(uri);
+    expect(noticeOf(result)).not.toContain('does not merge');
+    expect(sent().find(isUnmergedQuery)).toContain('?incompleteWork');
   });
 
   it('resolve "current_consolidated" emits a notice naming an unmerged in-force amending act and omits merged staged acts', async () => {

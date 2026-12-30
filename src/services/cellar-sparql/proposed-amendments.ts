@@ -5,6 +5,7 @@ import { CellarSparqlService } from './cellar-sparql-service.js';
 import { isSafeSparqlIri } from './eli-resolution.js';
 import {
   fetchLegislativeProceduresBatch,
+  hasPartialDossier,
   partialDossierPattern,
 } from './legislative-procedures.js';
 import { queryRequestChunks } from './request-chunks.js';
@@ -71,7 +72,8 @@ export async function proposalNotice(
   work: string,
   ctx: Context,
 ): Promise<string | undefined> {
-  const query = `SELECT DISTINCT ?proposal ?proposalId ?proposalDate ?adopter ?_partial ?terminal WHERE {
+  const query = `SELECT DISTINCT ?proposal ?proposalId ?proposalDate ?adopter ?terminal
+    ?procedureRef ?_procedureType ?_procedureAlias ?_dossierType ?_dossierAlias ?_partial WHERE {
     ?proposal ${PROPOSES_AMENDMENT} <${work}> .
     OPTIONAL { ?proposal cdm:resource_legal_id_celex ?proposalId . }
     OPTIONAL { ?proposal cdm:work_date_document ?proposalDate . }
@@ -109,7 +111,7 @@ export async function proposalNotice(
       continue;
     }
     const date = cellarDate(value(binding, 'proposalDate')?.slice(0, 10));
-    if (!date || value(binding, '_partial') === '1') {
+    if (!date || hasPartialDossier(binding)) {
       partial = true;
       excluded.add(id);
       continue;

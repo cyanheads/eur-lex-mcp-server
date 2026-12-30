@@ -2509,6 +2509,40 @@ describe('CellarSparqlService outages and empty HTTP 202 throttling (#278)', () 
   });
 
   it.each([
+    { results: {} },
+    { results: { bindings: null } },
+    { results: { bindings: {} } },
+    { results: { bindings: [null] } },
+    { results: { bindings: [[]] } },
+    { results: { bindings: [{ work: null }] } },
+    { results: { bindings: [{ work: { type: 'uri', value: 1 } }] } },
+  ])(
+    'reports malformed results as an outage without resending a complete reply: %j',
+    async (body) => {
+      const fetchMock = stubResponse(200, JSON.stringify({ head: { vars: ['work'] }, ...body }));
+      const error = await rejectionOf();
+      expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(error.data?.reason).toBe('sparql_unavailable');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('keeps sparse rows, including an empty solution and variable names on Object.prototype', async () => {
+    stubFetchJson({
+      head: { vars: ['constructor', '__proto__'] },
+      results: { bindings: [{}, { ['__proto__']: { type: 'literal', value: 'held' } }] },
+    });
+    const result = await makeService().queryWithVars(
+      'SELECT ?constructor ?__proto__ WHERE { ?s ?p ?__proto__ }',
+      createMockContext(),
+    );
+    expect(result.variables).toEqual(['constructor', '__proto__']);
+    expect(result.bindings).toHaveLength(2);
+    expect(result.bindings[0]).toEqual({});
+    expect(CellarSparqlService.bindingValue(result.bindings[1], '__proto__')).toBe('held');
+  });
+
+  it.each([
     ['bare empty 202', '', undefined],
     ['empty 202 with x-amzn-waf-action header', '', { 'x-amzn-waf-action': 'challenge' }],
     ['whitespace-only 202', '   \r\n\t  ', undefined],

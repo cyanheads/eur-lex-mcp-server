@@ -98,6 +98,22 @@ export function partialDossierPattern(procedure: string): string {
 }
 
 /**
+ * Ungrouped rows can project _partial as zero despite the evidence (#318).
+ * Apply partialDossierPattern's test directly to the joined bindings as well.
+ */
+export function hasPartialDossier(row: SparqlBinding): boolean {
+  return (
+    !row.procedureRef &&
+    Boolean(
+      row._procedureType ||
+        row._procedureAlias ||
+        (row._dossierType && !row._dossierAlias) ||
+        row._partial?.value === '1',
+    )
+  );
+}
+
+/**
  * Read the four dossier status flags from one grouped row: `status` is set only when
  * exactly one flag is true (absent when none or several are true), and `isWithdrawn`
  * records whether the withdrawn flag itself is true.

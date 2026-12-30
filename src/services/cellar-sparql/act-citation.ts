@@ -14,6 +14,7 @@ import { LANGUAGE_AUTHORITY_URI } from './cdm-labels.js';
 import { BEST_EFFORT_READ_TIMEOUT_MS, isDegradableCellarError } from './cellar-read.js';
 import { CellarSparqlService } from './cellar-sparql-service.js';
 import { normalizePublicationsEli, PUBLICATIONS_ELI_NAMESPACE } from './eli-resolution.js';
+import { incompleteWorksNotice, withIncompleteWorks } from './incomplete-works.js';
 import { cellarDate } from './sort-window.js';
 import type { SparqlBinding } from './types.js';
 
@@ -608,7 +609,8 @@ export interface UnmergedAmendment {
 
 /** Outcome of checking CELLAR for amending acts not yet merged into the current consolidated text (#217). */
 export type UnmergedAmendmentsResult =
-  { amendments: UnmergedAmendment[]; kind: 'checked' } | { kind: 'unchecked' };
+  | { amendments: UnmergedAmendment[]; kind: 'checked'; notice?: string | undefined }
+  | { kind: 'unchecked' };
 
 /** An ISO calendar day (`YYYY-MM-DD`), excluding CELLAR's undated placeholders. */
 function realIsoDate(value: string | undefined): string | undefined {
@@ -625,7 +627,8 @@ function realIsoDate(value: string | undefined): string | undefined {
  * acts such as REACH (`32006R1907`) return over 100 rows and answer in ~230 ms.
  */
 export function actAmendmentsQuery(actWork: string): string {
-  return `
+  return withIncompleteWorks(
+    `
 SELECT DISTINCT ?amendingCelex ?docDate ?eifDate ?effectType
 WHERE {
   ?amender cdm:resource_legal_amends_resource_legal <${actWork}> ;
@@ -640,7 +643,9 @@ WHERE {
         ${TYPE_OF_DATE} ?effectType .
     }
   }
-}`;
+}`,
+    `?incompleteWork cdm:resource_legal_amends_resource_legal <${actWork}> .`,
+  );
 }
 
 /**
@@ -721,5 +726,9 @@ export async function fetchUnmergedAmendments(
     });
     return { kind: 'unchecked' };
   }
-  return { kind: 'checked', amendments: readUnmergedAmendments(bindings, consolidatedAsOf, today) };
+  return {
+    kind: 'checked',
+    amendments: readUnmergedAmendments(bindings, consolidatedAsOf, today),
+    notice: incompleteWorksNotice('amended_by', bindings),
+  };
 }

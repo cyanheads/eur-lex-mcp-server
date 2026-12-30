@@ -144,6 +144,17 @@ function resolvedWorkGuard(codes: readonly string[]): string {
   }`;
 }
 
+/** Complete sources without legal bases in fixtures whose work URI ends in its CELEX. */
+function noBases(q: string) {
+  if (!q.includes('cdm:resource_legal_based_on_resource_legal')) return;
+  return [...q.matchAll(/<(http:\/\/publications\.europa\.eu\/resource\/cellar\/([^>]+))>/g)].map(
+    ([, work, celex]) => ({
+      actWork: { type: 'uri', value: work },
+      ownCelex: { type: 'literal', value: celex },
+    }),
+  );
+}
+
 // --- Service mock ---
 const mockQuery = vi.fn();
 let mockMaxResults = 100;
@@ -197,6 +208,15 @@ function makeDocBinding(
   return b;
 }
 
+/** The exact page SELECT, without the independent diagnostic arm (#322). */
+function pageSelect(query: string): string {
+  const prefix = 'SELECT * WHERE {\n  {';
+  if (!query.startsWith(prefix)) return query;
+  const end = query.lastIndexOf('\n  } UNION {\n    SELECT (COUNT(DISTINCT ?candidate)');
+  if (end < 0) throw new Error('Missing CELLAR loading check');
+  return query.slice(prefix.length, end);
+}
+
 /** Every text block of a tool result's content[], joined. */
 function contentText(result: { content: unknown[] }): string {
   return result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
@@ -224,6 +244,158 @@ describe('eurlex_search_documents', () => {
   beforeEach(() => {
     mockQuery.mockReset();
     mockMaxResults = 100;
+  });
+
+  describe('recent legislation missing a CELEX (#322)', () => {
+    const count = (n: number) => ({ incompleteActs: { type: 'literal', value: String(n) } });
+
+    it.each([
+      { keyword: 'industrial emissions' },
+      { date_from: '2026-11-27' },
+      { published_from: '2026-11-27' },
+    ])('keeps the sentinel last across long CELEX ties for %o', async (filters) => {
+      // At offset 4 CELLAR returned 129, 128, 130, 127 for a bare outer key.
+      const date = 'published_from' in filters ? '?publicationDate' : '?docDate';
+      const rows = [
+        makeDocBinding('72024L1785MLT_202609127', { date: '2026-11-27' }),
+        makeDocBinding('72024L1785MLT_202609128', { date: '2026-11-27' }),
+        makeDocBinding('72024L1785MLT_202609129', { date: '2026-11-27' }),
+        makeDocBinding('72024L1785MLT_202609130', { date: '2026-11-27' }),
+        count(19),
+      ];
+      mockQuery.mockImplementation(async (q: string) =>
+        q.includes('?incompleteActs') ? rows : [],
+      );
+      const result = await runToolContract(eurlex_search_documents, {
+        ...filters,
+        include_consolidated: true,
+        include_corrigenda: true,
+        limit: 3,
+        offset: 4,
+      });
+      expect(result.structuredContent).toMatchObject({
+        documents: [
+          { celex_number: '72024L1785MLT_202609127' },
+          { celex_number: '72024L1785MLT_202609128' },
+          { celex_number: '72024L1785MLT_202609129' },
+        ],
+        has_more: true,
+        next_offset: 7,
+      });
+      const text = readCommonMark(contentText(result));
+      expect(text).toContain('72024L1785MLT_202609127');
+      expect(text).not.toContain('72024L1785MLT_202609130');
+      expect(searchQueries()[0]).toContain('?celexNumber LIMIT 4 OFFSET 4');
+      expect(searchQueries()[0]?.endsWith(`ORDER BY DESC(${date}) STR(?celex)`)).toBe(true);
+    });
+
+    it('keeps date ties and the continuation row on later publication pages', async () => {
+      const rows = ['32026R2841', '32026R2849', '32026R2870'].map((id) => ({
+        ...makeDocBinding(id),
+        publicationDate: { type: 'literal', value: '2026-12-23' },
+      }));
+      mockQuery.mockImplementation(async (q: string) =>
+        q.includes('GROUP BY ?celexNumber') ? rows : [],
+      );
+      const result = await runToolContract(eurlex_search_documents, {
+        published_from: '2026-12-21',
+        document_type: 'REG',
+        limit: 2,
+        offset: 2,
+      });
+      expect(result.structuredContent).toMatchObject({
+        documents: [{ celex_number: '32026R2841' }, { celex_number: '32026R2849' }],
+        total: 2,
+        has_more: true,
+        next_offset: 4,
+      });
+      expect(contentText(result)).not.toContain('32026R2870');
+    });
+
+    it('replaces broadening advice with same-replica evidence even on an empty first page', async () => {
+      mockQuery.mockImplementation(async (q: string) =>
+        q.includes('?incompleteActs') ? [count(42)] : [],
+      );
+      const result = await runToolContract(eurlex_search_documents, {
+        published_from: '2026-12-21',
+        document_type: 'REG',
+      });
+      expect(result.structuredContent).toMatchObject({
+        documents: [],
+        total: 0,
+        has_more: false,
+        notice: expect.stringContaining('42 recently modified'),
+      });
+      const text = readCommonMark(contentText(result));
+      expect(text).toContain('42 recently modified');
+      expect(text).not.toMatch(/Broaden|No documents matched/);
+      expect(mockQuery).toHaveBeenCalledTimes(1);
+      expect(searchQueries()[0]).toContain('cdm:legislation_secondary');
+      expect(searchQueries()[0]).toContain('SELECT\n  (SAMPLE');
+      expect(searchQueries()[0]).toMatch(/ORDER BY DESC\(\?publicationDate\) STR\(\?celex\)$/);
+    });
+
+    it.each([0, 2])('never counts a diagnostic as a document at offset %i', async (offset) => {
+      mockQuery.mockImplementation(async (q: string) =>
+        q.includes('GROUP BY ?celexNumber')
+          ? [count(1), makeDocBinding('32016R0679'), makeDocBinding('32024R1689')]
+          : [],
+      );
+      const result = await runToolContract(eurlex_search_documents, {
+        keyword: 'data',
+        offset,
+        limit: 1,
+      });
+      expect(result.structuredContent).toMatchObject({
+        total: 1,
+        documents: [{ celex_number: '32016R0679' }],
+        has_more: true,
+        next_offset: offset + 1,
+        notice: expect.stringContaining('1 recently modified'),
+      });
+      expect(contentText(result)).toContain('1 recently modified');
+      expect(contentText(result)).toContain(`offset=${offset + 1}`);
+    });
+
+    it('checks the UTC cutoff in both date ranges and only the applicable act families', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(new Date('2026-12-30T12:00:00Z'));
+        mockQuery.mockResolvedValue([]);
+        for (const [filters, checked] of [
+          [{ date_to: '2026-11-30' }, true],
+          [{ document_type: 'DIR', published_to: '2026-12-01' }, true],
+          [{ document_type: 'DEC', date_from: '2020-01-01' }, true],
+          [{ document_type: 'PROP' }, false],
+          [{ document_type: 'JUDG' }, false],
+          [{ published_to: '2026-11-29' }, false],
+          [{ date_to: '2026-11-29', published_to: '2026-12-10' }, false],
+        ] as const) {
+          const result = await runToolContract(eurlex_search_documents, filters);
+          expect(result.isError).toBeFalsy();
+          expect(searchQueries().at(-1)?.includes('?incompleteActs')).toBe(checked);
+          expect(contentText(result)).toContain('Broaden');
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  it('keeps a near-limit request intact and discloses the skipped check', async () => {
+    const { result, queries } = await cellarOnTheWire(
+      mockQuery,
+      () => runToolContract(eurlex_search_documents, { keyword: 'z'.repeat(6800) }),
+      { rows: [] },
+    );
+    expect(result.isError).toBeFalsy();
+    expect(queries).toHaveLength(1);
+    expect(queries[0]).toContain('z'.repeat(6800));
+    expect(queries[0]).not.toContain('?incompleteActs');
+    expect(result.structuredContent).toMatchObject({
+      total: 0,
+      notice: expect.stringContaining('could not be checked'),
+    });
   });
 
   // --- Happy paths ---
@@ -733,7 +905,7 @@ describe('eurlex_search_documents', () => {
       expect(query).toContain('FILTER(?published >= "2016-05-04"^^xsd:date)');
       expect(query).toContain('FILTER(?published <= "2016-05-04"^^xsd:date)');
       expect(query).toContain('ORDER BY DESC(?pagePublication) ?celexNumber LIMIT 21 OFFSET 0');
-      expect(query).toContain('ORDER BY DESC(?publicationDate) ?celexNumber');
+      expect(query).toContain('ORDER BY DESC(?publicationDate) STR(?celexNumber)');
     });
 
     it.each([{ published_from: '2024-02-29' }, { published_to: '2024-02-29' }])(
@@ -777,7 +949,7 @@ describe('eurlex_search_documents', () => {
       expect(result.structuredContent).not.toHaveProperty('query_echo.published_from');
       expect(contentText(result)).not.toContain('published_');
       expect(searchQueries()[0]).not.toContain('official-journal');
-      expect(searchQueries()[0]).toContain('ORDER BY DESC(?docDate) ?celexNumber');
+      expect(searchQueries()[0]).toContain('ORDER BY DESC(?docDate) STR(?celexNumber)');
     });
 
     it('continues the exhausted sort window by publication day', async () => {
@@ -1250,7 +1422,9 @@ describe('eurlex_search_documents', () => {
     expect(sparql).toMatch(
       /\} GROUP BY \?celexNumber ORDER BY DESC\(\?pageDate\) \?celexNumber LIMIT 21 OFFSET 20\n/,
     );
-    expect(sparql).toMatch(/\} GROUP BY \?celexNumber ORDER BY DESC\(\?docDate\) \?celexNumber$/);
+    expect(sparql).toMatch(
+      /\} GROUP BY \?celexNumber ORDER BY DESC\(\?docDate\) STR\(\?celexNumber\)$/,
+    );
     expect(sparql).not.toMatch(/ORDER BY[^\n]*\?celex\b/);
   });
 
@@ -2602,6 +2776,7 @@ describe('eurlex_search_documents', () => {
         if (q.includes('GROUP BY ?celexNumber')) return celexNumbers.map(groupRow);
         if (isResolutionQuery(q)) return caseWorkRows(q, WORKS);
         if (q.includes('procedure_code_interinstitutional_reference_procedure')) return [];
+        if (q.includes('cdm:resource_legal_based_on_resource_legal')) return [];
         throw new Error(`Unexpected query: ${q}`);
       });
     }
@@ -2633,8 +2808,8 @@ describe('eurlex_search_documents', () => {
         },
       ]);
       expect(text).toContain('⟨strong⟩Type:⟨/strong⟩ Regulation');
-      // Search + resolution + batched procedures follow-up (#282).
-      expect(mockQuery).toHaveBeenCalledTimes(3);
+      // Search + resolution + batched procedures and legal basis reads (#282, #326).
+      expect(mockQuery).toHaveBeenCalledTimes(4);
     });
 
     it('reports only the resolved work’s types where a copy carries one it lacks, on both surfaces, with no added query', async () => {
@@ -2650,8 +2825,8 @@ describe('eurlex_search_documents', () => {
       }
       expect(text).not.toContain('Proposal for a Decision,');
       expect(text).not.toContain('Order');
-      // Search + 1 resolution + 1 procedures follow-up for non-sector-6 work 51987PC0204 (#282).
-      expect(mockQuery).toHaveBeenCalledTimes(3);
+      // Search + 1 resolution + procedure and basis batches for non-sector-6 work 51987PC0204.
+      expect(mockQuery).toHaveBeenCalledTimes(4);
       const [resolution] = mockQuery.mock.calls
         .map((c) => c[0] as string)
         .filter(isResolutionQuery);
@@ -2854,8 +3029,8 @@ describe('eurlex_search_documents', () => {
 
       expect(structured).toMatchObject({ total: 2, has_more: true, next_offset: 2 });
       expect(structured.documents.map((d) => d.celex_number)).toEqual(celex.slice(0, 2));
-      // Search + 1 resolution (carrying in_force) + 1 batched procedures follow-up (#282).
-      expect(mockQuery).toHaveBeenCalledTimes(3);
+      // Search + 1 resolution (carrying in_force) + batched procedures and legal basis reads (#282, #326).
+      expect(mockQuery).toHaveBeenCalledTimes(4);
       expect(searchQueries()[0]).not.toContain('in-force');
     });
 
@@ -2889,7 +3064,7 @@ describe('eurlex_search_documents', () => {
     ): void {
       mockQuery.mockImplementation(async (q: string, ctx: { signal: AbortSignal }) => {
         if (isNarrowerCount(q)) return count(ctx.signal);
-        return q.includes('GROUP BY ?celexNumber') ? rows : [];
+        return q.includes('GROUP BY ?celexNumber') ? rows : (noBases(q) ?? []);
       });
     }
 
@@ -3384,7 +3559,10 @@ describe('eurlex_search_documents', () => {
     });
 
     it('carries no notice on an exactly full final page', async () => {
-      mockQuery.mockResolvedValue([makeDocBinding('32016R0679'), makeDocBinding('32022R0868')]);
+      mockQuery.mockImplementation(
+        async (q: string) =>
+          noBases(q) ?? [makeDocBinding('32016R0679'), makeDocBinding('32022R0868')],
+      );
 
       const result = await runToolContract(eurlex_search_documents, { keyword: 'data', limit: 2 });
 
@@ -3450,7 +3628,7 @@ describe('eurlex_search_documents', () => {
                 makeDocBinding('E2008J0006', { types: `${RESOURCE_TYPE_BASE}JUDG` }),
                 makeDocBinding('E2008J0002', { types: `${RESOURCE_TYPE_BASE}JUDG` }),
               ]
-            : answerNothing(q),
+            : (noBases(q) ?? answerNothing(q)),
         );
 
         const result = await runToolContract(eurlex_search_documents, {
@@ -3557,7 +3735,9 @@ describe('eurlex_search_documents', () => {
       const [sparql] = searchQueries();
       expect(sparql).not.toContain('?pageDate');
       expect(sparql).toContain('(SAMPLE(?date) AS ?docDate)');
-      expect(sparql).toMatch(/ORDER BY DESC\(\?docDate\) \?celexNumber LIMIT 21 OFFSET 20$/);
+      expect(pageSelect(sparql ?? '')).toMatch(
+        /ORDER BY DESC\(\?docDate\) \?celexNumber LIMIT 21 OFFSET 20$/,
+      );
     });
 
     it('matches a partial CELEX keyword through the CELEX full-text index alongside the title', async () => {
@@ -3608,7 +3788,54 @@ SELECT
     ?expr cdm:expression_title ?title .
     BIND(?work AS ?titledWork)
   }
-} GROUP BY ?celexNumber ORDER BY DESC(?docDate) ?celexNumber`;
+} GROUP BY ?celexNumber ORDER BY DESC(?docDate) STR(?celexNumber)`;
+
+    it('keeps the historical sentinel behind long tied CELEX numbers after regrouping', async () => {
+      const { bodies, result } = await cellarOnTheWire(
+        mockQuery,
+        () =>
+          runToolContract(eurlex_search_documents, {
+            date_from: '2026-11-27',
+            date_to: '2026-11-27',
+            keyword: 'industrial emissions',
+            include_consolidated: true,
+            include_corrigenda: true,
+            limit: 2,
+          }),
+        {
+          rows: [
+            makeDocBinding('72024L1785MLT_202609124', { date: '2026-11-27' }),
+            makeDocBinding('72024L1785MLT_202609125', { date: '2026-11-27' }),
+            makeDocBinding('72024L1785MLT_202609127', { date: '2026-11-27' }),
+          ],
+        },
+      );
+      expect(bodies[0]).toContain('ORDER BY DESC(?pageDate) ?celexNumber LIMIT 3 OFFSET 0');
+      expect(bodies[0]).toContain('ORDER BY DESC(?docDate) STR(?celexNumber)');
+      expect(result.structuredContent).toMatchObject({
+        documents: [
+          { celex_number: '72024L1785MLT_202609124' },
+          { celex_number: '72024L1785MLT_202609125' },
+        ],
+        next_offset: 2,
+      });
+      const text = readCommonMark(contentText(result));
+      expect(text).toContain('72024L1785MLT_202609125');
+      expect(text).not.toContain('72024L1785MLT_202609127');
+    });
+
+    it('still sends the historical request that occupied exactly 8192 bytes', async () => {
+      const keyword = 'z'.repeat(6614);
+      const { bodies, result } = await cellarOnTheWire(
+        mockQuery,
+        () => runToolContract(eurlex_search_documents, { keyword, date_to: '2024-01-01' }),
+        { rows: [] },
+      );
+      expect(result.isError).toBeFalsy();
+      expect(bodies).toHaveLength(1);
+      expect(bodies[0]).toContain(keyword);
+      expect(Buffer.byteLength(bodies[0] ?? '')).toBeLessThanOrEqual(8192);
+    });
 
     /** `text` with each line's trailing blanks cut. */
     function lineTrimmed(text: string): string {
@@ -3636,6 +3863,7 @@ SELECT
 
     /** Split a page-first query into its page subquery and the outer query around it. */
     function splitPageFirst(sparql: string): { inner: string; outer: string } {
+      sparql = pageSelect(sparql);
       const start = sparql.indexOf(PAGE_SUBQUERY);
       if (start === -1) throw new Error('No page subquery in the generated query');
       const close = /LIMIT \d+ OFFSET \d+\n {2}\}/.exec(sparql.slice(start));
@@ -3671,7 +3899,9 @@ SELECT
       expect(inner).toMatch(
         /\} GROUP BY \?celexNumber ORDER BY DESC\(\?pageDate\) \?celexNumber LIMIT 21 OFFSET 20\n {2}\}$/,
       );
-      expect(outer).toMatch(/\} GROUP BY \?celexNumber ORDER BY DESC\(\?docDate\) \?celexNumber$/);
+      expect(outer).toMatch(
+        /\} GROUP BY \?celexNumber ORDER BY DESC\(\?docDate\) STR\(\?celexNumber\)$/,
+      );
       expect(outer).not.toMatch(/\bLIMIT\b|\bOFFSET\b/);
       expect(outer).toContain('(SAMPLE(?pageDate) AS ?docDate)');
       expect(sparql).not.toMatch(/MAX\(\?(?:date|pageDate)\)/);
@@ -4081,7 +4311,7 @@ SELECT
   });
 
   describe('keyword CELEX arm by keyword shape (#105)', () => {
-    /** Queries other than the grouped search and the page's follow-ups (resolution, procedures): the exact-CELEX lookup. */
+    /** Exclude the grouped search and follow-ups (resolution, procedures, legal bases). */
     function lookupQueries(): string[] {
       return mockQuery.mock.calls
         .map((c) => c[0] as string)
@@ -4089,6 +4319,7 @@ SELECT
           (q) =>
             !q.includes('GROUP BY ?celexNumber') &&
             !q.includes('owl#sameAs') &&
+            !q.includes('cdm:resource_legal_based_on_resource_legal') &&
             !q.includes('procedure_code_interinstitutional_reference_procedure'),
         );
     }
@@ -4122,7 +4353,7 @@ SELECT
 
         expect(sparql).not.toContain('?kwCelex');
         expect(sparql).not.toContain('CONTAINS(');
-        expect(sparql).not.toContain('UNION');
+        expect(pageSelect(sparql)).not.toContain('UNION');
         expect(sparql).toContain('?kwTitle bif:contains');
         expect(lookupQueries()).toEqual([]);
       },
@@ -4214,7 +4445,7 @@ SELECT
 
       expect(lookupQueries()).toEqual([]);
       expect(sparql).not.toContain('?kwCelex');
-      expect(sparql).not.toContain('UNION');
+      expect(pageSelect(sparql)).not.toContain('UNION');
       expect(sparql).toContain(`?kwTitle bif:contains "'0679'"`);
     });
 
@@ -4712,7 +4943,7 @@ describe('eurlex_search_documents CELLAR sort window (#154)', () => {
     return async (q: string) => {
       assertInSortWindow(q);
       const [clause] = pagingClauses(q);
-      if (!clause) return [];
+      if (!clause) return noBases(q) ?? [];
       const { start, end } = pageSpan(clause, total);
       return Array.from({ length: end - start }, (_, i) =>
         makeDocBinding(`3${String(start + i).padStart(9, '0')}`, { date: dateAt(start + i) }),
@@ -5169,9 +5400,9 @@ describe('eurlex_search_documents author_institution echo (#223)', () => {
   });
 });
 
-// --- #282: each search row reports its legislative procedure reference and status ---
+// --- #282, #326: page-level metadata lookups ---
 
-describe('eurlex_search_documents row legislative procedures (#282)', () => {
+describe('eurlex_search_documents row procedures and legal bases (#282, #326)', () => {
   const isProceduresBatchQuery = (sparql: string) =>
     sparql.includes('SELECT DISTINCT ?actWork ?procedure WHERE') &&
     sparql.includes('procedure_code_interinstitutional_reference_procedure');
@@ -5197,6 +5428,8 @@ describe('eurlex_search_documents row legislative procedures (#282)', () => {
   }
 
   const WORK_META: Record<string, MockWorkMeta> = {
+    '32024R1689': { uri: `${CELLAR}ai`, type: 'REG' },
+    '02024R1689-20260727': { uri: `${CELLAR}ai-cons`, type: 'CONS_TEXT', baseWork: `${CELLAR}ai` },
     '52017PC0010': { uri: WORK_EPRIVACY, type: 'PROP_REG' },
     '52023PC0331': { uri: WORK_MULTI, type: 'PROP_DEC' },
     '32016R0679': { uri: WORK_GDPR, type: 'REG', inForce: '1' },
@@ -5240,6 +5473,8 @@ describe('eurlex_search_documents row legislative procedures (#282)', () => {
     opts: {
       narrowerCount?: number;
       proceduresError?: unknown;
+      basisError?: unknown;
+      basisRows?: unknown[];
     } = {},
   ) {
     mockQuery.mockReset();
@@ -5267,6 +5502,10 @@ describe('eurlex_search_documents row legislative procedures (#282)', () => {
           ];
         });
       }
+      if (q.includes('cdm:resource_legal_based_on_resource_legal')) {
+        if (opts.basisError) throw opts.basisError;
+        return opts.basisRows ?? [];
+      }
       if (isProceduresBatchQuery(q)) {
         if (opts.proceduresError) throw opts.proceduresError;
         const requested = [
@@ -5286,6 +5525,73 @@ describe('eurlex_search_documents row legislative procedures (#282)', () => {
       return [];
     });
   }
+
+  it('reads legal bases once per act, names partial rows and keeps the page order and procedure status', async () => {
+    const actWork = iri(`${CELLAR}ai`);
+    const article = {
+      actWork,
+      ownCelex: literal('32024R1689'),
+      legalBasis: iri(`${CELLAR}114`),
+      basisCelex: literal('12016E114'),
+    };
+    const ids = ['02024R1689-20260727', '32024R1689', '52017PC0010', '12016E102', '52023PC0331'];
+    setupMock(ids, {
+      basisRows: [
+        article,
+        article,
+        { ...article, legalBasis: iri(`${CELLAR}16`), basisCelex: literal('12016E016') },
+        { actWork: iri(WORK_EPRIVACY), legalBasis: iri(`${CELLAR}target_no_celex`) },
+        { actWork: iri(WORK_TREATY), ownCelex: literal('12016E102') },
+      ],
+    });
+    const result = await runToolContract(eurlex_search_documents, {
+      date_from: '2015-01-01',
+      include_consolidated: true,
+      limit: 4,
+    });
+    const page = eurlex_search_documents.output.parse(result.structuredContent);
+    expect(page.documents.map((d) => d.celex_number)).toEqual(ids.slice(0, 4));
+    expect(page.next_offset).toBe(4);
+    for (const d of page.documents.slice(0, 2))
+      expect(d.legal_basis).toEqual(['12016E016', '12016E114']);
+    expect(page.documents[2]).toMatchObject({
+      legal_basis: [`${CELLAR}target_no_celex`],
+      procedures: [{ status: 'withdrawn' }],
+    });
+    expect(page.documents[3]).not.toHaveProperty('legal_basis');
+    const text = readCommonMark(contentText(result));
+    expect(text.split('12016E016, 12016E114')).toHaveLength(3);
+    expect(text).toContain(`${CELLAR}target_no_celex`);
+    const warning = 'incomplete legal basis metadata for 52017PC0010.';
+    expect(result.structuredContent).toMatchObject({ notice: expect.stringContaining(warning) });
+    expect(text).toContain(warning);
+    const queries = mockQuery.mock.calls
+      .map(([q]) => q as string)
+      .filter((q) => q.includes('cdm:resource_legal_based_on_resource_legal'));
+    expect(queries).toHaveLength(1);
+    expect(queries[0]?.split(`<${CELLAR}ai>`)).toHaveLength(2);
+    expect(queries[0]).not.toContain(`${CELLAR}ai-cons`);
+    expect(queries[0]).not.toContain(WORK_MULTI);
+  });
+
+  it('keeps procedure data and pagination when the legal basis read fails', async () => {
+    setupMock(['52017PC0010', '52023PC0331'], {
+      basisError: serviceUnavailable('Unavailable', { reason: 'sparql_unavailable' }),
+    });
+    const result = await runToolContract(eurlex_search_documents, {
+      document_type: 'PROP',
+      limit: 1,
+    });
+    const page = eurlex_search_documents.output.parse(result.structuredContent);
+    expect(page.documents[0]?.procedures).toEqual([
+      { reference: '2017/0003(COD)', status: 'withdrawn' },
+    ]);
+    expect(page.documents[0]).not.toHaveProperty('legal_basis');
+    for (const message of ['offset=1', 'Legal bases could not be read']) {
+      expect(result.structuredContent).toMatchObject({ notice: expect.stringContaining(message) });
+      expect(contentText(result)).toContain(message);
+    }
+  });
 
   it('attaches sorted procedures on matching rows, maps consolidated texts via ?baseWork even without in_force, omits on non-procedure rows, and skips sector 6', async () => {
     setupMock([

@@ -173,6 +173,95 @@ describe('EurLexContentService', () => {
     expect(result.contentAvailable).toBe(true);
   });
 
+  describe('document body deadlines (#316)', () => {
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+      vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    });
+    afterEach(() => {
+      vi.mocked(Math.random).mockRestore();
+      vi.useRealTimers();
+    });
+
+    it('retries a dropped connection and spends only the remaining time on fallback', async () => {
+      const attempts: string[] = [];
+      mockFetch.mockImplementation(async (_url, init: RequestInit) => {
+        attempts.push(new Headers(init.headers).get('Accept-Language')!);
+        if (attempts.length === 1) throw new TypeError('fetch failed');
+        if (attempts.length <= 3) return new Response(null, { status: 404 });
+        return new Promise<Response>((_, reject) => {
+          init.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+        });
+      });
+      const pending = makeService().fetchContent('32016R0679', 'FR', 'html', createMockContext());
+      await vi.advanceTimersByTimeAsync(4999);
+      expect(attempts).toEqual(['fra', 'fra', 'fra', 'eng']);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(mockFetch.mock.calls.at(-1)?.[1].signal.aborted).toBe(true);
+      await expect(pending).resolves.toMatchObject({ unavailabilityReason: 'upstream_failure' });
+      expect(attempts).toHaveLength(4);
+    });
+
+    it('propagates caller cancellation during backoff before any retry', async () => {
+      const controller = new AbortController();
+      mockFetch.mockRejectedValue(new TypeError('fetch failed'));
+      const pending = makeService().fetchContent('32016R0679', 'FR', 'html', {
+        signal: controller.signal,
+      });
+      await vi.advanceTimersByTimeAsync(500);
+      controller.abort(new DOMException('Cancelled during backoff', 'AbortError'));
+      await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('never starts another GET when a Formex index consumes the remaining budget', async () => {
+      mockFetch.mockImplementation(async () => {
+        vi.setSystemTime(Date.now() + 5000);
+        return new Response(FORMEX_MULTIPART_INDEX_300, { status: 300 });
+      });
+      const result = await makeService().fetchContent(
+        '32016R0679',
+        'FR',
+        'xml',
+        createMockContext(),
+      );
+      expect(result.unavailabilityReason).toBe('multipart_incomplete');
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('retains the body but skips optional PDF discovery after expiry', async () => {
+      const source = `${GDPR_XHTML}&gt;TABLE&gt;`;
+      mockFetch.mockImplementation(async () => {
+        vi.setSystemTime(Date.now() + 5000);
+        return new Response(source);
+      });
+      const result = await makeService().fetchContent(
+        '32016R0679',
+        'EN',
+        'html',
+        createMockContext(),
+      );
+      expect(result.content).toBe(source);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it.each([
+    'https://elsewhere.invalid/work',
+    'http://publications.europa.eu/resource/cellar/work.0001/DOC_1',
+  ])('does not negotiate a PDF on %s', async (work) => {
+    const result = await makeService().recoverFromHoldings(
+      '51988PC0188',
+      work,
+      'EN',
+      'markdown',
+      new Map([['EN', new Set(['pdfa1b'])]]),
+      createMockContext(),
+    );
+    expect(mockFetch).not.toHaveBeenCalled();
+    expect(result.notice).toContain('could not be verified');
+  });
+
   it.each(['html', 'markdown'] as const)(
     'retains source omission counts through the %s cache',
     async (format) => {
@@ -1397,6 +1486,21 @@ ${strip(PACKAGE_ANNEX)}
       );
 
       expect(result.boundaries).toEqual([]);
+    });
+
+    it('caches recital offsets after separating Word markers in Markdown (#320)', async () => {
+      serve(
+        '<p class="li ManualConsidrant"><span class="num"><span>(1)</span></span><span>The purpose.</span></p><p>Article 1</p><p>Scope</p>',
+      );
+      const service = makeService();
+      const read = () => service.fetchContent('52021PC0206', 'EN', 'markdown', createMockContext());
+      await read();
+      const cached = await read();
+      expect(cached.content).toBe('(1) The purpose.\n\nArticle 1\n\nScope');
+      expect(cached.headings).toMatchObject([
+        { label: 'Recital 1', offset: 0 },
+        { label: 'Article 1', offset: 18 },
+      ]);
     });
 
     it('reads a case-law Markdown body’s headings by the case-law parser, cached under its CELEX (#117)', async () => {

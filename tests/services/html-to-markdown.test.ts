@@ -15,11 +15,29 @@ import { ACT_XHTML, NESTED_TABLE_XHTML } from '../fixtures/eurlex-act-html.js';
 import { AMENDING_HTML, CRR2_EXCERPT_HTML } from '../fixtures/eurlex-amending-act.js';
 import { CONSOLIDATED_ACT_HTML } from '../fixtures/eurlex-consolidated-act.js';
 import { LEGACY_ACT_HTML } from '../fixtures/eurlex-legacy-act.js';
-import { CPU_TIMED_TEST_TIMEOUT_MS, expectLinearScaling } from '../helpers/cpu-time.js';
+import { expectLinearScaling, SYNC_CPU_TEST_TIMEOUT_MS } from '../helpers/cpu-time.js';
 import { htmlToMarkdown } from '../helpers/markdown.js';
 
 describe('htmlToMarkdown', () => {
   const md = htmlToMarkdown(ACT_XHTML);
+
+  it('separates Word numbering from the next span through nested wrappers (#320)', () => {
+    const html = [
+      '<p><span class="num"><span>1.1.</span></span><span>Reasons</span></p>',
+      '<p><span><span class="num">(1)</span></span><span>improv</span><span>e</span></p>',
+      '<p><span class="num">(2)</span>Text</p>',
+    ].join('');
+    expect(htmlToMarkdown(html)).toBe('1.1. Reasons\n\n(1) improve\n\n(2) Text');
+  });
+
+  it('preserves spaced Word markers and words split across inline spans (#320)', () => {
+    expect(
+      htmlToMarkdown('<p><span class="num"><span>(1) </span></span><span>improve</span></p>'),
+    ).toBe('(1) improve');
+    expect(
+      htmlToMarkdown('<p><span class="num">(1)</span><span> improv</span><span>e</span></p>'),
+    ).toBe('(1) improve');
+  });
 
   it('leaks no raw HTML for layout content (no <table>/<div>/<td>/<tr>/<p>)', () => {
     expect(md).not.toMatch(/<table|<div|<td|<tr|<p[ >]|<\/p>/i);
@@ -298,7 +316,7 @@ describe('consolidated-text point labels (#120)', () => {
         const html = build(n);
         return () => htmlToMarkdown(html);
       }, 100),
-    CPU_TIMED_TEST_TIMEOUT_MS,
+    SYNC_CPU_TEST_TIMEOUT_MS,
   );
 });
 

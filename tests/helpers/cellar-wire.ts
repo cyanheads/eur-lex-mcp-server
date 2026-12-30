@@ -11,6 +11,19 @@ import { isResolutionQuery, requestedCelex } from '../fixtures/cellar-works.js';
 
 type WireBinding = Record<string, { type: string; value: string }>;
 
+/** Extract the unchanged paged SELECT for byte comparisons across the #322 UNION. */
+export function relationPage(query: string): string {
+  const prefix = 'SELECT * WHERE {\n  { ';
+  const start = query.indexOf(prefix);
+  if (start < 0) return query;
+  const arm = query.indexOf(' }\n  UNION {\n    SELECT DISTINCT ?incompleteWork WHERE {', start);
+  const end = query.indexOf('\n    }', arm);
+  const suffix = '\n    }\n  }\n} ORDER BY ?direction DESC(?relatedDateMax) ?relatedWork';
+  if (arm < 0 || query.slice(end) !== suffix)
+    throw new Error('Expected a separate incomplete-work arm and the original page order');
+  return query.slice(0, start) + query.slice(start + prefix.length, arm);
+}
+
 /** What the stubbed CELLAR holds. */
 interface WireCellar {
   /** CELEX a whole-CELEX family lookup finds carried. */

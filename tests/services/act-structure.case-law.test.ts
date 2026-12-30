@@ -42,7 +42,7 @@ import {
   LEGACY_ORDER,
   ORDER_WORD,
 } from '../fixtures/eurlex-case-law.js';
-import { bestCpuMs, CPU_TIMED_TEST_TIMEOUT_MS } from '../helpers/cpu-time.js';
+import { bestCpuMs, SYNC_CPU_TEST_TIMEOUT_MS } from '../helpers/cpu-time.js';
 import { htmlToMarkdown } from '../helpers/markdown.js';
 
 const GOOGLE_SPAIN_EN = [
@@ -320,7 +320,7 @@ describe('case-law outline (#117)', () => {
       );
       expect(best).toBeLessThan(150);
     },
-    CPU_TIMED_TEST_TIMEOUT_MS,
+    SYNC_CPU_TEST_TIMEOUT_MS,
   );
 
   describe('a judgment quoting the formula before its ruling', () => {
@@ -395,7 +395,7 @@ describe('case-law outline (#117)', () => {
         await bestCpuMs(() => parseDocumentStructure('62012CJ0131', text, 'html', 'EN')),
       ).toBeLessThan(20);
     },
-    CPU_TIMED_TEST_TIMEOUT_MS,
+    SYNC_CPU_TEST_TIMEOUT_MS,
   );
 });
 
@@ -876,7 +876,7 @@ describe('case-law paragraph selection (#280)', () => {
         return () => extractSections('1 Start', [], { paragraphs: raw }, 'EN');
       });
     },
-    CPU_TIMED_TEST_TIMEOUT_MS,
+    SYNC_CPU_TEST_TIMEOUT_MS,
   );
 });
 
@@ -1115,7 +1115,7 @@ describe('numbered Word-export and coj-normal headings, and Formex level-1 outli
       async (label, runFor) => {
         await assertLinearSpan(label, runFor);
       },
-      CPU_TIMED_TEST_TIMEOUT_MS,
+      SYNC_CPU_TEST_TIMEOUT_MS,
     );
   });
 });

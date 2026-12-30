@@ -91,6 +91,45 @@ async function call(args: Record<string, unknown>) {
   };
 }
 const act = { celex_number: '32016R0679', content_mode: 'metadata_only' };
+it('deducts URI resolution from the summary body deadline and skips English on expiry', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  try {
+    const answer = globalThis.fetch;
+    const languages: string[] = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      if (url === config.cellarSparqlEndpoint) {
+        if (String(init.body).includes('AS ?celexAlias')) {
+          await new Promise((resolve) => setTimeout(resolve, 4500));
+        }
+        return answer(url, init);
+      }
+      languages.push(new Headers(init.headers).get('Accept-Language')!);
+      return new Promise<Response>((_, reject) => {
+        init.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+      });
+    });
+    let settled: Awaited<ReturnType<typeof call>> | undefined;
+    const pending = call({ work_uri: summary, language: 'fr' }).then((result) => {
+      settled = result;
+    });
+    await vi.advanceTimersByTimeAsync(4499);
+    expect(languages).toEqual([]);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(languages).toEqual(['fra']);
+    expect(settled).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled?.result).toMatchObject({
+      work_uri: summary,
+      content_status: 'unavailable',
+      content_unavailability_reason: 'upstream_failure',
+    });
+    expect(settled?.text).toContain('upstream_failure');
+    expect(languages).toEqual(['fra']);
+    await pending;
+  } finally {
+    vi.useRealTimers();
+  }
+});
 it('propagates cancellation rather than treating the current summary list as unknown', async () => {
   abortLookup = new AbortController();
   const result = await runToolContract(eurlex_get_document, act, {

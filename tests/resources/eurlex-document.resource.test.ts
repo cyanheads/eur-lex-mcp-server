@@ -15,6 +15,7 @@ import { escapeSparqlLiteral } from '@/services/cellar-sparql/eli-resolution.js'
 import {
   ACTS,
   fakeConsolidationCellar,
+  isConsolidationLookup,
   isProcedureLookup,
   WORK,
 } from '../fixtures/cellar-consolidations.js';
@@ -1023,13 +1024,80 @@ describe('eurlex_document_resource', () => {
       expect(result.author_institutions).toEqual(['Provisional data']);
     });
 
-    it('leaves a base act unchanged, with no base_act_celex and no lookup', async () => {
+    it.each([
+      ['32024R1689', true, '02024R1689-20260727', '2026-07-27'],
+      ['02024R1689-20240712', true, '02024R1689-20260727', '2026-07-27'],
+      ['02024R1689-20260727', false, '02024R1689-20260727', '2026-07-27'],
+      ['02002L0087-20270130', false, '02002L0087-20240109', '2024-01-09'],
+    ] as const)(
+      'reports the current version beside %s without changing the requested text',
+      async (celex, superseded, current, asOf) => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        try {
+          vi.setSystemTime(new Date('2026-09-25T12:00:00Z'));
+          mockQuery.mockImplementation(fakeConsolidationCellar);
+          const { result, error } = await readOverWire(`eurlex://document/${celex}`);
+          expect(error).toBeUndefined();
+          expect(JSON.parse(result?.contents[0]?.text ?? '')).toMatchObject({
+            celex_number: celex,
+            is_superseded: superseded,
+            current_consolidated_celex: current,
+            consolidated_as_of: asOf,
+          });
+        } finally {
+          vi.useRealTimers();
+        }
+      },
+    );
+
+    it.each(['32021D1442', '02021D1442-20261001', '32026R2099', '52021PC0206', '62012CJ0131'])(
+      'omits all three fields when no version of %s applies',
+      async (celex) => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        try {
+          vi.setSystemTime(new Date('2026-09-25T12:00:00Z'));
+          const result = await read(celex);
+          for (const key of ['is_superseded', 'current_consolidated_celex', 'consolidated_as_of'])
+            expect(result).not.toHaveProperty(key);
+        } finally {
+          vi.useRealTimers();
+        }
+      },
+    );
+
+    it('discloses a failed extra lookup, preserves partial metadata and propagates caller cancellation', async () => {
+      const controller = new AbortController();
+      const outage = serviceUnavailable('Failed lookup', { reason: 'sparql_unavailable' });
+      mockQuery.mockImplementation(async (q: string) => {
+        if (isConsolidationLookup(q)) throw outage;
+        if (isResolutionQuery(q)) return resolutionRows(q);
+        return [makeMetaBinding({ celex: '32024R1689', title: 'AI Act', ownCelex: null })];
+      });
+      const lookup = (celexNumber: string) =>
+        eurlex_document_resource.handler(
+          { celexNumber },
+          createMockContext({ signal: controller.signal, errors: eurlex_document_resource.errors }),
+        );
+      const result = await lookup('32024R1689');
+      expect(result).toMatchObject({
+        title: 'AI Act',
+        notice: expect.stringMatching(/not finished loading.*consolidated version/i),
+      });
+      expect(result).not.toHaveProperty('is_superseded');
+      await expect(lookup('02024R1689-20260727')).rejects.toBe(outage);
+      controller.abort();
+      await expect(lookup('32024R1689')).rejects.toBe(outage);
+    });
+
+    it('checks a base act once without changing identity or adding base_act_celex', async () => {
       const result = await read('32024R1689');
 
       expect(result).not.toHaveProperty('base_act_celex');
       expect(result.work_uri).toBe(WORK.aiAct);
       const queries = mockQuery.mock.calls.map((c) => c[0] as string);
-      expect(queryRoles(queries)).toEqual(roles('resolution', ...READ_ROLES, 'procedures'));
+      expect(queryRoles(queries)).toEqual(
+        roles('resolution', 'consolidation', ...READ_ROLES, 'procedures'),
+      );
     });
 
     it('resolves a sector-0 CELEX and its base act in one consolidation lookup without a separate resolution query (#295)', async () => {
@@ -1236,7 +1304,9 @@ describe('eurlex_document_resource', () => {
       const result = await read('32016R0679');
       expect(result.oj_reference).toBe('OJ L 119, 4.5.2016, p. 1–88');
       const queries = mockQuery.mock.calls.map((c) => c[0] as string);
-      expect(queryRoles(queries)).toEqual(roles('resolution', ...READ_ROLES, 'procedures'));
+      expect(queryRoles(queries)).toEqual(
+        roles('resolution', 'consolidation', ...READ_ROLES, 'procedures'),
+      );
       const core = queries.find((q) => q.includes('cdm:work_has_resource-type')) as string;
       expect(core).toMatch(/\} GROUP BY \?date \?inForce LIMIT 5$/);
       for (const pattern of [
@@ -1333,7 +1403,7 @@ describe('eurlex_document_resource', () => {
     it('sends no query for the amending acts of a date-setting article (#188)', async () => {
       await read('32024R1689');
       expect(queryRoles(mockQuery.mock.calls.map((c) => c[0] as string))).toEqual(
-        roles('resolution', ...READ_ROLES, 'procedures'),
+        roles('resolution', 'consolidation', ...READ_ROLES, 'procedures'),
       );
     });
   });
@@ -1425,7 +1495,9 @@ describe('eurlex_document_resource', () => {
 
     it('reads them in the core query, sending no query of its own', async () => {
       await read('32004L0113');
-      expect(queryRoles(sent())).toEqual(roles('resolution', ...READ_ROLES, 'procedures'));
+      expect(queryRoles(sent())).toEqual(
+        roles('resolution', 'consolidation', ...READ_ROLES, 'procedures'),
+      );
     });
 
     it('leaves both fields off an act no ruling struck down', async () => {
@@ -1481,7 +1553,7 @@ describe('eurlex_document_resource', () => {
         expect(result.declared_void_by_set_aside).toEqual(setAside);
         const expectedRoles = celex.startsWith('0')
           ? roles('consolidation', ...READ_ROLES, 'procedures')
-          : roles('resolution', ...READ_ROLES, 'procedures');
+          : roles('resolution', 'consolidation', ...READ_ROLES, 'procedures');
         expect(queryRoles(sent())).toEqual(expectedRoles);
       },
     );
@@ -1625,7 +1697,7 @@ describe('eurlex_document_resource', () => {
         expect(body).not.toHaveProperty('hasCelex');
         expect(body).not.toHaveProperty('partialMetadata');
         expect(queryRoles(mockQuery.mock.calls.map((c) => c[0] as string))).toEqual(
-          roles('resolution', ...READ_ROLES, 'procedures'),
+          roles('resolution', 'consolidation', ...READ_ROLES, 'procedures'),
         );
       },
     );

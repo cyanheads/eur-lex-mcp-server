@@ -27,6 +27,7 @@ import {
   isResolutionQuery,
   requestedCelex,
 } from '../fixtures/cellar-works.js';
+import { relationPage } from '../helpers/cellar-wire.js';
 import { readCommonMark } from '../helpers/commonmark.js';
 import { bestCpuMs, CPU_TIMED_TEST_TIMEOUT_MS, expectLinearScaling } from '../helpers/cpu-time.js';
 import { assertInSortWindow, pageSpan, pagingClauses } from '../helpers/sort-window.js';
@@ -194,6 +195,8 @@ function routeQuery(handlers: {
   declaredVoidBy?: Row[];
   declaresInvalid?: Row[];
   declaredInvalidBy?: Row[];
+  declaresValid?: Row[];
+  declaredValidBy?: Row[];
   confirms?: Row[];
   confirmedBy?: Row[];
   corrects?: Row[];
@@ -234,6 +237,7 @@ function routeQuery(handlers: {
         'declaresInvalid',
         'declaredInvalidBy',
       ],
+      ['cdm:case-law_declares_valid_resource_legal', 'declaresValid', 'declaredValidBy'],
       ['cdm:case-law_confirms_resource_legal', 'confirms', 'confirmedBy'],
       ['cdm:resource_legal_corrects_resource_legal', 'corrects', 'correctedBy'],
     ] as const) {
@@ -3497,7 +3501,7 @@ describe('eurlex_get_relations', () => {
     ] as const)(
       'joins the English title after paging in the %s query',
       async (type, marker, arms) => {
-        const sparql = await relationQuery(type, marker);
+        const sparql = relationPage(await relationQuery(type, marker));
         // The page is found first: each direction subquery is the unchanged paged form.
         expect(
           sparql.match(/ORDER BY DESC\(\?relatedDateMax\) \?relatedWork LIMIT 26 OFFSET 25 \}/g),
@@ -3916,9 +3920,10 @@ describe('eurlex_get_relations', () => {
    * other end of each (#237): one predicate per pair, outgoing from the ruling, every
    * row carrying the provisions its edge's location axioms record.
    */
-  describe('declares_void, declares_invalid, confirms, and their incoming sides (#237)', () => {
+  describe('case-law outcomes and their incoming sides (#237, #325)', () => {
     const DECLARES_VOID = 'cdm:case-law_declares_void_resource_legal';
     const DECLARES_INVALID = 'cdm:case-law_declares_void_by_preliminary_ruling_resource_legal';
+    const DECLARES_VALID = 'cdm:case-law_declares_valid_resource_legal';
     const CONFIRMS = 'cdm:case-law_confirms_resource_legal';
     const OWL = 'http://www.w3.org/2002/07/owl#';
     const INTEL_GC = `${CELLAR}728bb8b5-f20e-11e3-831f-01aa75ed71a1`;
@@ -3973,6 +3978,28 @@ describe('eurlex_get_relations', () => {
         relatedWork: DATA_RETENTION,
         relatedCelex: '32006L0024',
         provisions: ['A20P1T2'],
+      },
+      {
+        type: 'declares_valid',
+        handler: 'declaresValid',
+        predicate: DECLARES_VALID,
+        direction: 'outgoing',
+        sourceWork: `${CELLAR}schrems`,
+        sourceCelex: '62018CJ0311',
+        relatedWork: `${CELLAR}clauses`,
+        relatedCelex: '32010D0087',
+        provisions: [],
+      },
+      {
+        type: 'declared_valid_by',
+        handler: 'declaredValidBy',
+        predicate: DECLARES_VALID,
+        direction: 'incoming',
+        sourceWork: `${CELLAR}clauses`,
+        sourceCelex: '32010D0087',
+        relatedWork: `${CELLAR}schrems`,
+        relatedCelex: '62018CJ0311',
+        provisions: [],
       },
       {
         type: 'confirmed_by',
@@ -4062,6 +4089,50 @@ describe('eurlex_get_relations', () => {
           expect(text).toContain(`  - provisions: ${provisions.join(', ')}`);
         } else {
           expect(text).not.toContain('provisions:');
+        }
+      },
+    );
+
+    it.each([
+      ['outgoing', '62003CJ0453', '32002L0002', 'declares_valid', 'declares_invalid'],
+      ['incoming', '32002L0002', '62003CJ0453', 'declared_valid_by', 'declared_invalid_by'],
+    ] as const)(
+      'keeps %s validity and invalidity on separate provisions of the same act',
+      async (direction, source, target, valid, invalid) => {
+        const relatedWork = CELLAR + target;
+        const rows = [makeRelationBinding({ relatedWork, direction, relatedCelex: target })];
+        const answer = routeQuery({
+          resolve: [makeResolveBinding(CELLAR + source)],
+          ...(direction === 'outgoing'
+            ? { declaresValid: rows, declaresInvalid: rows }
+            : { declaredValidBy: rows, declaredInvalidBy: rows }),
+        });
+        mockQuery.mockImplementation((q: string) =>
+          isProvisionsQuery(q)
+            ? provisionRows(q, {
+                [relatedWork]: [q.includes(DECLARES_VALID) ? 'A01PT4' : 'A01PT1LB'],
+              })
+            : answer(q),
+        );
+        const result = await runToolContract(eurlex_get_relations, { celex_number: source });
+        const page = eurlex_get_relations.output.parse(result.structuredContent);
+        expect(page.relations).toHaveLength(2);
+        for (const [type, code] of [
+          [valid, 'A01PT4'],
+          [invalid, 'A01PT1LB'],
+        ] as const) {
+          expect(page.relations).toContainEqual(
+            expect.objectContaining({
+              direction,
+              relation_type: type,
+              related_celex_number: target,
+              provisions: [code],
+            }),
+          );
+          const block = contentText(result)
+            .split(`### ${type} (${direction})`)[1]
+            ?.split('### ')[0];
+          expect(block).toContain(`- provisions: ${code}`);
         }
       },
     );
@@ -4492,7 +4563,7 @@ describe('eurlex_get_relations', () => {
       },
     );
 
-    it('traverses all twenty-seven types when relation_types is omitted, the same as listing them', async () => {
+    it('traverses all twenty-nine types when relation_types is omitted, the same as listing them', async () => {
       const ALL = [
         'cites',
         'amends',
@@ -4513,6 +4584,8 @@ describe('eurlex_get_relations', () => {
         'declared_void_by',
         'declares_invalid',
         'declared_invalid_by',
+        'declares_valid',
+        'declared_valid_by',
         'confirms',
         'confirmed_by',
         'corrects',
@@ -4571,13 +4644,14 @@ describe('eurlex_get_relations', () => {
       expect(structured.empty_relation_types).not.toContain('adopts');
 
       // One query per type: the shared predicates each run once in either direction.
-      expect(queries).toHaveLength(27);
+      expect(queries).toHaveLength(29);
       for (const predicate of [
         'cdm:resource_legal_based_on_resource_legal',
         'cdm:case-law_interpretes_resource_legal',
         ADOPTS,
         'cdm:case-law_declares_void_resource_legal',
         'cdm:case-law_declares_void_by_preliminary_ruling_resource_legal',
+        'cdm:case-law_declares_valid_resource_legal',
         'cdm:case-law_confirms_resource_legal',
         'cdm:resource_legal_corrects_resource_legal',
       ]) {
@@ -6474,7 +6548,10 @@ describe('eurlex_get_relations', () => {
         relation_types: ['cites', 'consolidated_version', 'national_transposition'],
       });
 
-      const queryOn = (predicate: string) => pageQueries().find((q) => q.includes(predicate));
+      const queryOn = (predicate: string) =>
+        pageQueries()
+          .map(relationPage)
+          .find((q) => q.includes(predicate));
       expect(queryOn('cdm:work_cites_work')).toBe(`${SELECT_PAGE}
   ${SELECT_ARM}
     <${GDPR_WORK_URI}> cdm:work_cites_work ?relatedWork .
@@ -6629,7 +6706,7 @@ describe('eurlex_get_relations', () => {
       const [sparql = ''] = pageQueries();
       const test = 'FILTER(SUBSTR(STR(?relatedCelex), 1, 1) IN ("3"))';
       expect(sparql.split(test)).toHaveLength(3);
-      for (const arm of sparql.split(' UNION ')) {
+      for (const arm of relationPage(sparql).split(' UNION ')) {
         expect(arm.indexOf(test)).toBeGreaterThan(
           arm.indexOf('?relatedWork cdm:resource_legal_id_celex ?relatedCelex .'),
         );

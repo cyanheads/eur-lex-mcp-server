@@ -26,15 +26,15 @@ vi.mock('@/services/cellar-sparql/cellar-sparql-service.js', () => ({
 }));
 
 /**
- * The request body v0.21.2 sends for an undated keyword search whose keyword takes no
- * CELEX arm, with `expression` as its title arm's full-text expression.
+ * The undated keyword page and loading check, with `expression` as the title arm.
  */
 function keywordSearchBody(expression: string): string {
   return [
     'PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>',
     'PREFIX skos: <http://www.w3.org/2004/02/skos/core#>',
     'PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>',
-    '',
+    'SELECT * WHERE {',
+    '  {',
     'SELECT',
     '  (SAMPLE(?celexNumber) AS ?celex)',
     '  (MAX(?titledWork) AS ?titledWork)',
@@ -63,6 +63,16 @@ function keywordSearchBody(expression: string): string {
     '  ',
     '  FILTER NOT EXISTS { ?work cdm:work_has_resource-type <http://publications.europa.eu/resource/authority/resource-type/CORRIGENDUM> . }',
     '} GROUP BY ?celexNumber ORDER BY DESC(?docDate) ?celexNumber LIMIT 21 OFFSET 0',
+    '  } UNION {',
+    '    SELECT (COUNT(DISTINCT ?candidate) AS ?incompleteActs) WHERE {',
+    '      VALUES ?class { cdm:legislation_secondary }',
+    '      ?candidate a ?class ;',
+    '        <http://publications.europa.eu/ontology/cdm/cmr#lastModificationDate> ?changed .',
+    "      FILTER(?changed >= bif:dateadd('day', -30, NOW()))",
+    '      FILTER NOT EXISTS { ?candidate cdm:resource_legal_id_celex ?id }',
+    '    } GROUP BY ?class',
+    '  }',
+    '} ORDER BY DESC(?docDate) STR(?celex)',
   ].join('\n');
 }
 
@@ -89,7 +99,7 @@ describe('eurlex_search_documents keyword and author_institution folding (#240)'
     vi.unstubAllGlobals();
   });
 
-  it('sends an unaccented keyword the request v0.21.2 sent, byte for byte', async () => {
+  it('sends an unaccented keyword with only its original spelling', async () => {
     const { bodies } = await searchOnTheWire({ keyword: 'Osterreichische Post' });
 
     expect(bodies).toEqual([keywordSearchBody("'Osterreichische Post'")]);
@@ -109,7 +119,7 @@ describe('eurlex_search_documents keyword and author_institution folding (#240)'
     expect(bodies).toEqual([keywordSearchBody("'Société Générale' OR 'Societe Generale'")]);
   });
 
-  it('sends a whole-CELEX keyword the request v0.21.2 sent, its exact CELEX arm beside the phrase', async () => {
+  it('sends the exact CELEX arm beside the phrase for a whole-CELEX keyword', async () => {
     const { bodies } = await cellarOnTheWire(
       mockQuery,
       () => runToolContract(eurlex_search_documents, { keyword: '32016R0679' }),

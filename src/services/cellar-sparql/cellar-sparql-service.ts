@@ -74,9 +74,10 @@ export interface QueryOptions {
   /**
    * This query's deadline in milliseconds: every attempt, backoff, and stall re-send
    * together, inside the call's budget. Omitted, the query runs to the end of that
-   * budget (`sparqlQueryTimeoutMs`).
+   * budget (`sparqlQueryTimeoutMs`). A lookup with dependent reads can reserve
+   * time for them by sizing its deadline from the remaining call budget.
    */
-  timeoutMs?: number;
+  timeoutMs?: number | ((remainingMs: number) => number);
 }
 
 /** How an entry point runs its query through `CellarSparqlService.execute`. */
@@ -157,14 +158,53 @@ function virtuosoFailure(text: string, generatedQuery: string | undefined) {
   };
 }
 
-/** A SPARQL-results JSON body, or `undefined` for any other body. */
-function parseResults(text: string): SparqlResultsJson | undefined {
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Distinguish a results envelope from a plain-text Virtuoso diagnostic. */
+function parseResults(text: string) {
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(text) as Partial<SparqlResultsJson> | null;
-    return parsed?.results ? (parsed as SparqlResultsJson) : undefined;
-  } catch {
-    return;
+    parsed = JSON.parse(text);
+  } catch (error) {
+    if (error instanceof SyntaxError) return;
+    throw error;
   }
+  return isRecord(parsed) && Object.hasOwn(parsed, 'results') ? parsed : undefined;
+}
+
+/** Unbound variables are absent. Keep even an empty solution and preserve every variable name. */
+function isBinding(row: unknown): row is SparqlBinding {
+  return (
+    isRecord(row) &&
+    Object.values(row).every(
+      (term) =>
+        isRecord(term) &&
+        typeof term.type === 'string' &&
+        typeof term.value === 'string' &&
+        (term.datatype === undefined || typeof term.datatype === 'string') &&
+        (term['xml:lang'] === undefined || typeof term['xml:lang'] === 'string'),
+    )
+  );
+}
+
+/** Validate a complete reply outside the retry loop so optional reads can report an outage. */
+function readResults(envelope: Record<string, unknown>): SparqlResultsJson {
+  const { head, results } = envelope;
+  const vars = isRecord(head) ? (head.vars ?? []) : [];
+  if (
+    !Array.isArray(vars) ||
+    !vars.every((v) => typeof v === 'string') ||
+    !isRecord(results) ||
+    !Array.isArray(results.bindings) ||
+    !results.bindings.every(isBinding)
+  ) {
+    throw serviceUnavailable('CELLAR returned malformed SPARQL results.', {
+      reason: 'sparql_unavailable',
+    });
+  }
+  return { head: { vars }, results: { bindings: results.bindings } };
 }
 
 /** The outermost `LIMIT` clause of a query: its position, span, and value. */
@@ -405,7 +445,12 @@ export class CellarSparqlService {
   ): Promise<SparqlBinding[]> {
     const { timeoutMs, resendStalled = true } =
       typeof options === 'number' ? { timeoutMs: options } : (options ?? {});
-    const { parsed } = await this.execute(rawQuery, ctx, timeoutMs, {
+    const deadline = this.callDeadlines.get(ctx);
+    const limitMs =
+      typeof timeoutMs === 'function'
+        ? timeoutMs(deadline === undefined ? this.timeoutMs : Math.max(0, deadline - Date.now()))
+        : timeoutMs;
+    const { parsed } = await this.execute(rawQuery, ctx, limitMs, {
       boundOuterResult: false,
       limitCeiling: this.maxResults,
       resendStalled,
@@ -476,7 +521,7 @@ export class CellarSparqlService {
       },
     );
     return {
-      variables: parsed.head?.vars ?? [],
+      variables: parsed.head.vars,
       bindings: parsed.results.bindings,
       limitEnforced,
       limitPrecedesValues,
@@ -559,7 +604,7 @@ export class CellarSparqlService {
       ladderMs < callBudgetMs ? clientTimeout() : budgetSpent(cause);
 
     let firstAttempt = true;
-    const parsed = await withRetry(
+    const envelope = await withRetry(
       async ({ signal, remainingMs }) => {
         const attemptTimeoutMs = Math.min(effectiveTimeoutMs, remainingMs);
         /*
@@ -723,7 +768,7 @@ export class CellarSparqlService {
       throw error;
     });
 
-    return { parsed, limitEnforced, limitPrecedesValues };
+    return { parsed: readResults(envelope), limitEnforced, limitPrecedesValues };
   }
 
   /** Extract a string value from a binding field, returning undefined if absent. */

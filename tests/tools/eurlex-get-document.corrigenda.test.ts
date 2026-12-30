@@ -136,6 +136,27 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it('reports unidentified corrigenda separately from the CELEX list (#322)', async () => {
+  const uri = 'http://publications.europa.eu/resource/cellar/cab2a207-fe71-11f1-b38b-01aa75ed71a1';
+  vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+    const q = String(init.body);
+    const bindings = isCorrigendaQuery(q)
+      ? [
+          { incompleteWork: { type: 'uri', value: uri } },
+          { celex: { type: 'literal', value: '32016R0679R(01)' } },
+        ]
+      : await fakeConsolidationCellar(q);
+    return Response.json({ head: { vars: [] }, results: { bindings } });
+  });
+  const { structured, text } = await getDocument({
+    celex_number: '32016R0679',
+    content_mode: 'metadata_only',
+  });
+  expect(structured.corrigenda?.map((item) => item.celex_number)).toEqual(['32016R0679R(01)']);
+  expect(structured.notice).toContain(uri);
+  expect(text).toContain(uri);
+});
+
 describe('documents that carry no corrigenda', () => {
   it('serves an act CELLAR records no corrigendum for as before', async () => {
     const { raw } = await getDocument({

@@ -34,7 +34,7 @@
  */
 
 import type { NodeHtmlMarkdown } from 'node-html-markdown';
-import { HTMLElement, type Node, NodeType, parse } from 'node-html-parser';
+import { HTMLElement, type Node, NodeType, parse, TextNode } from 'node-html-parser';
 import { BLOCK_TAGS } from './block-tags.js';
 import { directChildrenByTag, isTag } from './dom-elements.js';
 import { markDataImages } from './image-markers.js';
@@ -98,7 +98,7 @@ export function convertBody(html: string): MarkdownBody {
     markScriptRuns(body);
     expandDataTables(body);
     flattenLayoutTables(body);
-    joinConsolidatedLabels(body);
+    joinNumberLabels(body);
     translateBlocks(body, converter, blocks);
   }
   return { imagesNotShown, markdown: blocks.join('\n\n').trim() };
@@ -265,6 +265,9 @@ function flattenNumberingTable(table: HTMLElement): string {
 }
 
 /**
+ * Word's span.num can sit inside another inline wrapper. Carry the marker
+ * across the closing tags until the next text run reveals whether a
+ * space is missing (#320). A block boundary already separates the two.
  * Join a consolidated text's point labels to the text after them, as the OJ
  * rendering reads (#120), innermost-first so a nested row is already joined when
  * its parent row is rebuilt. A `div.grid-container.grid-list` row becomes its
@@ -272,10 +275,22 @@ function flattenNumberingTable(table: HTMLElement): string {
  * `span.no-parag` paragraph number moves into the element that follows it. Each
  * element's children are read once, so the pass is linear in the body.
  */
-function joinConsolidatedLabels(node: HTMLElement): void {
+function joinNumberLabels(
+  node: HTMLElement,
+  previous: 'space' | 'number' | 'text' = 'space',
+): 'space' | 'number' | 'text' {
   const children = node.childNodes;
   for (const child of children) {
-    if (child instanceof HTMLElement) joinConsolidatedLabels(child);
+    if (child instanceof HTMLElement) {
+      const block = BLOCK_TAGS.has(child.rawTagName.toLowerCase());
+      previous = joinNumberLabels(child, block ? 'space' : previous);
+      if (block) previous = 'space';
+      else if (previous === 'text' && isTag(child, 'span') && child.classList.contains('num'))
+        previous = 'number';
+    } else if (child instanceof TextNode && child.rawText) {
+      if (previous === 'number' && !/^\s/.test(child.text)) child.rawText = ` ${child.rawText}`;
+      previous = /\s$/.test(child.rawText) ? 'space' : 'text';
+    }
   }
   const kept: Node[] = [];
   for (let i = 0; i < children.length; i++) {
@@ -300,6 +315,7 @@ function joinConsolidatedLabels(node: HTMLElement): void {
     }
   }
   node.childNodes = kept;
+  return previous;
 }
 
 /**

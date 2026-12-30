@@ -162,6 +162,8 @@ export interface SelectionResult {
    * of its kind (#276), in document order of the returned matches.
    */
   duplicateMatches?: DuplicateSelectionMatch[];
+  /** Recovery for citations placed in the wrong selector field, once per pair of kinds. */
+  fieldHints?: string[];
   /** Ranges that could not be expanded safely or in ascending order. */
   invalidRanges?: string[];
   /** Descriptors of the sections that were found and sliced. */
@@ -1874,7 +1876,7 @@ function resolveHtmlTitles(
 function parseHtmlHeadings(
   html: string,
   vocabulary: Vocabulary,
-): { found: HeadingLine[]; lines: RawLine[]; own: HeadingLine[] } {
+): { found: HeadingLine[]; lines: RawLine[]; own: HeadingLine[]; pEvents: ParagraphEvent[] } {
   const lines = splitLines(html, true);
   const tableEvents = nestingEvents(html, TABLE_TAG_RE);
   const pEvents = paragraphEvents(html);
@@ -1882,7 +1884,7 @@ function parseHtmlHeadings(
   const found = htmlHeadingLines(html, lines, vocabulary, tableEvents, pEvents, subdivisions);
   const own = found.filter((h) => !h.foreign);
   resolveHtmlTitles(own, lines, vocabulary, tableEvents, pEvents, articleEliTitleEvents);
-  return { found, lines, own };
+  return { found, lines, own, pEvents };
 }
 
 /**
@@ -2108,12 +2110,12 @@ function parseTextStructure(
 ): DocumentStructure {
   let lines: RawLine[];
   let structural: HeadingLine[];
-  let parsedSource: { found: HeadingLine[]; own: HeadingLine[] } | undefined;
+  let parsedSource: ReturnType<typeof parseHtmlHeadings> | undefined;
 
   if (html) {
-    const parsed = parseHtmlHeadings(content, vocabulary);
-    lines = parsed.lines;
-    structural = parsed.own;
+    parsedSource = parseHtmlHeadings(content, vocabulary);
+    lines = parsedSource.lines;
+    structural = parsedSource.own;
   } else {
     lines = splitLines(content, false);
     const nextVisible = nextNonEmptyLines(lines);
@@ -2190,7 +2192,9 @@ function parseTextStructure(
       .filter((h) => h.kind === 'article' || h.kind === 'chapter' || h.kind === 'section')
       .map((h) => h.offset),
   );
-  const recitals = Number.isFinite(firstEnacting) ? recitalsBefore(lines, firstEnacting) : [];
+  const recitals = Number.isFinite(firstEnacting)
+    ? actRecitals(lines, firstEnacting, parsedSource)
+    : [];
 
   const all: ActHeading[] = [
     ...structural.map(
@@ -2230,14 +2234,52 @@ function ownAnnexes(headings: readonly HeadingLine[], start: number): HeadingLin
   return annexes.filter((h) => h.offset >= start || !later.has(h.number));
 }
 
+/**
+ * Word proposals can number objectives in the explanatory memorandum just
+ * like the act's recitals (#320). Prefer explicitly marked paragraphs. In
+ * Markdown match their numbers backwards from the enacting terms, past any
+ * earlier run with the same numbers.
+ */
+function actRecitals(
+  lines: readonly RawLine[],
+  end: number,
+  source: ReturnType<typeof parseHtmlHeadings> | undefined,
+): ActHeading[] {
+  if (!source?.pEvents.some((p) => p.classes.includes('ManualConsidrant'))) {
+    return recitalsBefore(lines, end);
+  }
+  const classes = paragraphClassesFrom(source.pEvents);
+  const sourceEnd = source.own.find((h) => h.kind !== 'annex')?.offset ?? 0;
+  const marked = recitalsBefore(source.lines, sourceEnd, classes);
+  if (!marked.length) return recitalsBefore(lines, end);
+  if (source.lines === lines) return marked;
+  const candidates = recitalsBefore(lines, end);
+  let next = marked.length - 1;
+  const aligned: ActHeading[] = [];
+  for (let i = candidates.length - 1; i >= 0 && next >= 0; i--) {
+    const entry = candidates[i];
+    if (entry && entry.number === marked[next]?.number) {
+      aligned.push(entry);
+      next--;
+    }
+  }
+  return aligned.reverse();
+}
+
 /** The recital markers opening a line before `end`. */
-function recitalsBefore(lines: readonly RawLine[], end: number): ActHeading[] {
+function recitalsBefore(
+  lines: readonly RawLine[],
+  end: number,
+  classes?: (at: number) => readonly string[],
+): ActHeading[] {
   const recitals: ActHeading[] = [];
   for (const ln of lines) {
     if (ln.offset >= end) break;
     const number = RECITAL_RE.exec(ln.visible)?.[1];
-    if (number !== undefined)
-      recitals.push({ kind: 'recital', number, label: `Recital ${number}`, offset: ln.offset });
+    if (number === undefined) continue;
+    if (classes && !classes(ln.offset + firstVisibleOffset(ln.raw)).includes('ManualConsidrant'))
+      continue;
+    recitals.push({ kind: 'recital', number, label: `Recital ${number}`, offset: ln.offset });
   }
   return recitals;
 }
@@ -2422,8 +2464,8 @@ function alignGuidance(markdown: string, landmarks: GuidanceLandmark[], notes: n
   }
   let before = markdown.length;
   const stops: number[] = [];
-  for (const { entry, line } of landmarks.reverse()) {
-    while ((notes.at(-1) ?? -1) > entry.offset) {
+  const alignNotesAfter = (offset: number) => {
+    while ((notes.at(-1) ?? -1) > offset) {
       notes.pop();
       while ((noteLines.at(-1) ?? -1) >= before) noteLines.pop();
       const note = noteLines.pop();
@@ -2432,11 +2474,16 @@ function alignGuidance(markdown: string, landmarks: GuidanceLandmark[], notes: n
         stops.push(note);
       }
     }
+  };
+  for (const { entry, line } of landmarks.reverse()) {
+    alignNotesAfter(entry.offset);
     const list = keys.get(line);
     while (list?.length && (list.at(-1) ?? 0) >= before) list.pop();
     entry.offset = list?.pop() ?? -1;
     if (entry.offset >= 0) before = entry.offset;
   }
+  // A decision's notes may precede every heading and numbered paragraph (#321).
+  alignNotesAfter(-1);
   return stops.reverse();
 }
 
@@ -4358,7 +4405,7 @@ function headingWordKind(word: string): WordKind | undefined {
 
 /** An English kind word, singular, plural, or abbreviated. */
 const ENGLISH_KIND_WORD_RE =
-  /^(?:(?:art|article)s?\.?|chapters?|recitals?|annex(?:es)?|headings?|paragraphs?)$/i;
+  /^(?:(?:art|article)s?\.?|chapters?|recitals?|annex(?:es)?|headings?|paragraphs?|section)$/i;
 
 /** The kind a word names in a citation: a heading keyword, or its English plural or abbreviation. */
 function kindOfWord(word: string): WordKind | undefined {
@@ -4607,8 +4654,16 @@ function readCitation(text: string, kind: WordKind, kindOf: KindReader): Citatio
   const from = readReference(text, 0, kind, kindOf);
   if (from?.end === text.length) return { from };
   if (from && text[from.end] === '-') {
-    const to = readReference(text, from.end + 1, kind, kindOf);
+    const start = from.end + 1;
+    const to = readReference(text, start, kind, kindOf);
     if (to?.end === text.length) return { from, to };
+    // A conflicting kind can have its own pinpoint grammar ("5 to Annex 7(2)").
+    // Keep the endpoint visible to the field check even when this grammar fails.
+    const prefix = execAt(LEADING_WORD_RE, text, start)?.[1];
+    const other = prefix && kindOf(prefix);
+    if (other && other !== kind) {
+      return { from, to: { named: true, number: text.slice(start), units: '' } };
+    }
   }
   const word = execAt(LEADING_WORD_RE, text, 0)?.[1];
   const named = word !== undefined && kindOf(word) === kind;
@@ -4860,8 +4915,11 @@ export function extractSections(
   paragraphs: readonly ActHeading[] = [],
 ): SelectionResult {
   const vocabulary = vocabularyFor(language);
-  const requests: { kind: SectionKind; token: string; descriptor: string; pinpoint?: string }[] =
-    [];
+  const requests: (
+    | { kind: SectionKind; token: string; descriptor: string; pinpoint?: string }
+    | { kind: 'misplaced'; descriptor: string }
+  )[] = [];
+  const fieldHints = new Set<string>();
   const invalidRanges: string[] = [];
   const pinpoints: string[] = [];
   let budget = MAX_SELECTION_RANGE;
@@ -4931,10 +4989,13 @@ export function extractSections(
   };
 
   // A field takes English kind words and those of the language served.
-  const kindOf: KindReader = (word) =>
-    ENGLISH_KIND_WORD_RE.test(word) || vocabulary.selectorWord.test(word)
+  const kindOf: KindReader = (word) => {
+    // A lone annex keyword doubles as its number (#156).
+    if (vocabulary.annexWord.test(word)) return 'annex';
+    return ENGLISH_KIND_WORD_RE.test(word) || vocabulary.selectorWord.test(word)
       ? kindOfWord(word)
       : undefined;
+  };
   const add = (kind: WordKind, raw: string | undefined, label: string) => {
     if (!raw) return;
     const emit = (token: string, pinpoint?: string) => {
@@ -4952,8 +5013,36 @@ export function extractSections(
     const written = ({ number, units }: ProvisionReference) => number + units;
     const pinpointOf = (reference: ProvisionReference) =>
       reference.units ? written(reference) : undefined;
+    // readCitations has already attached sub-units ("Chapter III, Section 2").
+    // Check the remaining number before normalization can strip a conflicting
+    // prefix or suffix, including at either end of a range (#319).
+    const conflictingKind = ({ number }: ProvisionReference) => {
+      const space = number.indexOf(' ');
+      if (space === -1 && /^\d/.test(number)) return;
+      const first = kindOf(space === -1 ? number : number.slice(0, space));
+      if (first && first !== kind) return first;
+      if (space === -1) return;
+      const last = kindOf(number.slice(number.lastIndexOf(' ') + 1));
+      return last !== kind ? last : undefined;
+    };
     for (const { from, to } of readCitations(raw, kind, kindOf)) {
+      if (!to && kind === 'annex' && vocabulary.annexWord.test(from.number)) {
+        emit('', pinpointOf(from));
+        continue;
+      }
       const whole = to ? `${written(from)}-${written(to)}` : written(from);
+      const conflict = conflictingKind(from) ?? (to && conflictingKind(to));
+      if (conflict) {
+        const field = FIELD_OF_KIND[kind];
+        const target = FIELD_OF_KIND[conflict];
+        requests.push({ kind: 'misplaced', descriptor: `select.${field}: ${whole}` });
+        fieldHints.add(
+          target
+            ? `Move ${target} from select.${field} to select.${target}.`
+            : `A section cannot be selected on its own in select.${field}. Read its enclosing chapter or use the outline offset.`,
+        );
+        continue;
+      }
       // A number the act prints as written comes before any reading of it as a range or pinpoint.
       const exact = normalizeToken(whole, kind, vocabulary);
       if (kind !== 'paragraph' && whole !== from.number && isPrinted(kind, exact)) {
@@ -4978,10 +5067,6 @@ export function extractSections(
       }
       // What is no range is one hyphenated number ("21-A", "I-C").
       const provision = to ? { ...to, number: `${written(from)}-${to.number}` } : from;
-      if (kind === 'annex' && vocabulary.annexWord.test(provision.number)) {
-        emit('', pinpointOf(provision));
-        continue;
-      }
       const token = normalizeToken(provision.number, kind, vocabulary);
       if (token) {
         emit(
@@ -5010,6 +5095,10 @@ export function extractSections(
   const duplicateEntries: { firstOffset: number; entry: DuplicateSelectionMatch }[] = [];
   const seenDuplicates = new Set<string>();
   for (const req of requests) {
+    if (req.kind === 'misplaced') {
+      missed.push(req.descriptor);
+      continue;
+    }
     const matchIndices = locate(req.kind, req.token);
     const idx = matchIndices[0] ?? -1;
     const heading = idx === -1 ? undefined : allHeadings[idx];
@@ -5084,6 +5173,7 @@ export function extractSections(
     missed,
     sections,
     ...(duplicateMatches.length > 0 ? { duplicateMatches } : {}),
+    ...(fieldHints.size > 0 ? { fieldHints: [...fieldHints] } : {}),
     ...(invalidRanges.length > 0 ? { invalidRanges } : {}),
     ...(pinpoints.length > 0 ? { pinpoints } : {}),
   };

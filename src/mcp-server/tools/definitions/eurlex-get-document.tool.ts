@@ -50,6 +50,7 @@ import {
   CellarSparqlService,
   getCellarSparqlService,
 } from '@/services/cellar-sparql/cellar-sparql-service.js';
+import { consolidationFields } from '@/services/cellar-sparql/consolidation-fields.js';
 import {
   type CorrigendaRead,
   type Corrigendum,
@@ -75,6 +76,7 @@ import {
   findHeldCelex,
   type HeldCelex,
 } from '@/services/cellar-sparql/held-celex.js';
+import { INCOMPLETE_WORK } from '@/services/cellar-sparql/incomplete-works.js';
 import {
   fetchLegislationSummaries,
   type LegislationSummary,
@@ -995,7 +997,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       ),
     select: selectInput(
       SELECT_OBJECT_SCHEMA.optional().describe(
-        `Return only the text of specific sections by type and number, instead of a raw character window (Roman and Arabic numbers are equivalent; a number may carry an English kind word or one in the language served, e.g. "Article 5", "Artikel 5", "5. cikk"). Use commas or "and", English plurals and ascending ranges ("5-7", "5–7", "I to III", up to ${MAX_SELECTION_RANGE} expanded entries total). A range takes in the provisions inserted between its ends ("4-6" includes 5a). Article, chapter, recital and annex pinpoints return the whole enclosing section with a notice (e.g. "Art. 6(1)(f)", "Article 6(1), points (a) and (f)", "Chapter III, Section 2", "Annex III, point 4"). For marked guidance and case law select headings by position and paragraphs by number, or request the operative part of a judgment or order. An act's section runs to its next heading, and its last article, section, and chapter stop where the enacting terms end: the closing formula, signatures, and footnotes after them belong to no enacting section, nor do the notes closing a consolidated text — read those by paging on from the section's end; annexes are selected with select.annexes in every format. Sections are located in the body of the requested format, so pair select with the same format used for any outline. A section inside another selected section (an article in a selected chapter, or a paragraph in a selected heading) is returned once, within the enclosing one. When a requested number matches multiple headings of its kind, the first match is returned and notice reports the total count and up to five other matches by title and offset. A section that cannot be located — including a number that appears only in text an amending act inserts into another act, or a provision marked deleted in consolidated xml — is reported in selection.missed with no wrong text returned. offset and limit do not apply: the joined sections are capped at ${MAX_CONTENT_LIMIT} characters with no continuation, and each section stays readable on its own from its offset and chars in selected_sections. Ignored when outline is true or in content_mode "metadata_only".`,
+        `Return only the text of specific sections by type and number, instead of a raw character window (Roman and Arabic numbers are equivalent; a number may carry an English kind word or one in the language served, e.g. "Article 5", "Artikel 5", "5. cikk"). Put each kind in its own field (e.g. articles: "6(2)", annexes: "III"). A different kind in the same field misses that item or range. Use commas or "and", English plurals and ascending ranges ("5-7", "5–7", "I to III", up to ${MAX_SELECTION_RANGE} expanded entries total). A range takes in the provisions inserted between its ends ("4-6" includes 5a). Article, chapter, recital and annex pinpoints return the whole enclosing section with a notice (e.g. "Art. 6(1)(f)", "Article 6(1), points (a) and (f)", "Chapter III, Section 2", "Annex III, point 4"). For marked guidance and case law select headings by position and paragraphs by number, or request the operative part of a judgment or order. An act's section runs to its next heading, and its last article, section, and chapter stop where the enacting terms end: the closing formula, signatures, and footnotes after them belong to no enacting section, nor do the notes closing a consolidated text — read those by paging on from the section's end; annexes are selected with select.annexes in every format. Sections are located in the body of the requested format, so pair select with the same format used for any outline. A section inside another selected section (an article in a selected chapter, or a paragraph in a selected heading) is returned once, within the enclosing one. When a requested number matches multiple headings of its kind, the first match is returned and notice reports the total count and up to five other matches by title and offset. A section that cannot be located — including a number that appears only in text an amending act inserts into another act, or a provision marked deleted in consolidated xml — is reported in selection.missed with no wrong text returned. offset and limit do not apply: the joined sections are capped at ${MAX_CONTENT_LIMIT} characters with no continuation, and each section stays readable on its own from its offset and chars in selected_sections. Ignored when outline is true or in content_mode "metadata_only".`,
       ),
     ),
   }),
@@ -1583,6 +1585,8 @@ export const eurlex_get_document = tool('eurlex_get_document', {
   ],
 
   async handler(input, ctx) {
+    // URI resolution and consolidation can delay the first body read.
+    const bodyRequest = { signal: ctx.signal, startedAtMs: Date.now() };
     const sparqlSvc = getCellarSparqlService();
     const contentSvc = getEurLexContentService();
     const language = input.language as EurLexLanguage;
@@ -1594,7 +1598,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
         readSummaryMetadata(sparqlSvc, safeWorkUri, language, ctx),
         input.content_mode === 'metadata_only'
           ? undefined
-          : contentSvc.fetchSummary(safeWorkUri, language, format, ctx),
+          : contentSvc.fetchSummary(safeWorkUri, language, format, bodyRequest),
       ]);
       const title = (body?.language !== 'EN' && summary.languageTitle) || summary.title;
       const notice = [summary.notice];
@@ -1621,6 +1625,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
         body?.contentAvailable && !input.outline && input.select
           ? extractSections(body.content, [], input.select as SectionSelectors, body.language)
           : undefined;
+      if (selection?.fieldHints) notice.push(...selection.fieldHints);
       if (hasMore && page) {
         ctx.enrich.truncated({
           shown: page.windowText.length,
@@ -2096,6 +2101,7 @@ SELECT ?date ?inForce
   (MAX(STR(?consDateValue)) AS ?consDate)
   (MAX(STR(?titleValue)) AS ?title)
   (MAX(STR(?endOfValidityDate)) AS ?endOfValidity)
+  (GROUP_CONCAT(DISTINCT STR(?incompleteWork); separator=" ") AS ?incompleteRepealers)
   (GROUP_CONCAT(DISTINCT STR(?repealerCelex); separator=" ") AS ?repealedBy)${rulingsSelect}${ecliSelect}${languageTitleSelect}
 WHERE {${ecliPatterns}
   OPTIONAL { <${workUri}> cdm:resource_legal_id_celex ?workCelex . }
@@ -2117,6 +2123,10 @@ WHERE {${ecliPatterns}
   OPTIONAL {
     ?repealer cdm:resource_legal_repeals_resource_legal <${actWork}> .
     ?repealer cdm:resource_legal_id_celex ?repealerCelex .
+  }
+  OPTIONAL {
+    ?incompleteWork cdm:resource_legal_repeals_resource_legal <${actWork}> .
+    ${INCOMPLETE_WORK}
   }${rulingsPattern}
 } GROUP BY ?date ?inForce LIMIT 5`;
       // Legal bases and EuroVoc subjects resolve inline (#67): each dimension
@@ -2296,6 +2306,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
           0,
           10,
         ),
+        incompleteRepealers: CellarSparqlService.bindingValue(first, 'incompleteRepealers'),
         repealedBy: (CellarSparqlService.bindingValue(first, 'repealedBy') ?? '')
           .split(' ')
           .filter(Boolean)
@@ -2325,7 +2336,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
     const fetchBody = (celex: string) =>
       input.content_mode === 'metadata_only'
         ? Promise.resolve(null)
-        : contentSvc.fetchContent(celex, language, format, ctx);
+        : contentSvc.fetchContent(celex, language, format, bodyRequest);
 
     // Consolidation lookup + opt-in resolution (#29, #109). The lookup keys on the
     // CELEX alone, so it starts at once and runs concurrently with CELEX
@@ -2427,7 +2438,14 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
       const held = await fetchHeldLanguages(sparqlSvc, metaResult.workUri, language, ctx);
       if (held) {
         if (held.get(language)?.size || held.get('EN')?.size) {
-          body = await contentSvc.recoverFromHoldings(servedCelex, language, format, held, ctx);
+          body = await contentSvc.recoverFromHoldings(
+            servedCelex,
+            metaResult.workUri,
+            language,
+            format,
+            held,
+            bodyRequest,
+          );
         }
         if (!body.contentAvailable) availableLanguages = [...held.keys()].sort();
       }
@@ -2594,19 +2612,8 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
       result.corrigenda = metaResult.corrigenda.corrigenda;
     }
 
-    // #109: staleness describes the served text. It is current when it is the
-    // newest consolidated version in effect, and not superseded either when it is
-    // a consolidated version dated after that one, which does not apply yet. When
-    // resolve served a different work, echo the original request so the redirect
-    // is visible — celex_number already holds the served CELEX.
+    Object.assign(result, consolidationFields(servedCelex, context));
     const { current } = context;
-    if (current) {
-      const servedAsOf = servedCelex === requestedCelex ? context.requestedAsOf : current.asOf;
-      result.is_superseded =
-        servedCelex !== current.celex && !(servedAsOf !== undefined && servedAsOf > current.asOf);
-      result.current_consolidated_celex = current.celex;
-      result.consolidated_as_of = current.asOf;
-    }
     if (servedCelex !== requestedCelex) {
       result.requested_celex = requestedCelex;
     }
@@ -2687,6 +2694,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
     /** Guidance when `select.paragraphs` runs on legislation, an unanchored body, or invalid ranges (#280). */
     let paragraphNotice: string | undefined;
     let pinpointNotice: string | undefined;
+    let selectorFieldNotice: string | undefined;
     let rangeNotice: string | undefined;
     let caseLawStructure: Parameters<typeof truncationGuidance>[3];
 
@@ -2798,6 +2806,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
             annexNotice = `No lone unnumbered annex matches "ANNEX": this act's annexes are numbered (${labels}). Select one by its number, e.g. annexes: "${numberedAnnexes[0].number}".`;
           }
           pinpointNotice = selection.pinpoints?.join(' ');
+          selectorFieldNotice = selection.fieldHints?.join(' ');
           if (selection.invalidRanges?.length) {
             rangeNotice = `Use ascending positive integers, or ascending Roman numerals for chapters and annexes, expanding at most ${MAX_SELECTION_RANGE} entries across all ranges. Read longer spans with content_mode "paged" or "full".`;
           }
@@ -2904,14 +2913,22 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
       annexNotice,
       paragraphNotice,
       pinpointNotice,
+      selectorFieldNotice,
       rangeNotice,
       resolvedNotice,
       consolidationNotice,
       ownerNotice,
       celexNotice,
       unmergedNotice,
+      metaResult.unmergedAmendments?.kind === 'checked'
+        ? metaResult.unmergedAmendments.notice
+        : undefined,
+      metaResult.incompleteRepealers
+        ? `CELLAR links repealing works without a CELEX or document date: ${metaResult.incompleteRepealers}. Retry later for complete repeal information.`
+        : undefined,
       amendmentNotice,
       correctionNotice,
+      metaResult.corrigenda?.kind === 'read' ? metaResult.corrigenda.notice : undefined,
     ]
       .filter(Boolean)
       .join(' ');
@@ -3259,8 +3276,10 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
         if (absent.length > 0) lines.push(`Located, not in content: ${escList(absent)}.`);
         if (result.selection.missed.length > 0) {
           const work = caseLaw || !result.celex_number ? 'document' : 'act';
-          const unresolved = result.selection.missed.some((label) =>
-            /^(?:Article|CHAPTER|ANNEX|Heading|Paragraph|Recital) .*[-–()]/.test(label),
+          const unresolved = result.selection.missed.some(
+            (label) =>
+              label.startsWith('select.') ||
+              /^(?:Article|CHAPTER|ANNEX|Heading|Paragraph|Recital) .*[-–()]/.test(label),
           );
           lines.push(
             `Not found: ${escList(result.selection.missed)} — ${unresolved ? 'could not resolve these selectors' : result.structure_detected ? `no such section in this ${work}` : `no ${work} structure detected`}. ` +

@@ -57,12 +57,12 @@ async function readPart(
   const chunks: Uint8Array[] = [];
   let size = 0;
   try {
-    if (Number(response.headers.get('content-length')) > remaining) return;
+    if (Number(response.headers.get('content-length')) > remaining) return { status, pdf };
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > remaining) return;
+      if (size > remaining) return { status, pdf };
       chunks.push(value);
     }
   } finally {
@@ -72,39 +72,52 @@ async function readPart(
 }
 
 /** Settles when the last extraction queued has ended. */
-let lastExtraction: Promise<unknown> = Promise.resolve();
+let lastExtraction = Promise.resolve();
 
 /**
  * Extract one file's text after every extraction already queued. An open document
  * keeps its pages and fonts in memory, and all extractions share one thread, so two at
- * once would hold more and finish no sooner. Throws when the caller has gone by its turn.
+ * once would hold more and finish no sooner. A cancelled waiter leaves immediately,
+ * but the next waiter must still wait for the active extraction.
  */
-function extractInTurn(bytes: Uint8Array, caller: AbortSignal) {
-  const turn = lastExtraction.then(() => {
+async function extractInTurn(bytes: Uint8Array, caller: AbortSignal) {
+  const previous = lastExtraction;
+  const slot = Promise.withResolvers<void>();
+  lastExtraction = previous.then(() => slot.promise);
+  const cancelled = Promise.withResolvers<void>();
+  const leave = () => cancelled.resolve();
+  caller.addEventListener('abort', leave, { once: true });
+  try {
+    await Promise.race([previous, cancelled.promise]);
     caller.throwIfAborted();
-    return pdfParser.extractText(bytes, { maxImageSize: 0 });
-  });
-  lastExtraction = turn.catch(() => undefined);
-  return turn;
+    return await pdfParser.extractText(bytes, { maxImageSize: 0 });
+  } finally {
+    caller.removeEventListener('abort', leave);
+    slot.resolve();
+  }
 }
 
 /**
  * Read a PDF's text, every part or none. A secondary read: any failure of it is a
  * `failed` result saying whether a later call can help, never a throw, and only the
- * caller's own cancellation ends the call. `signal` bounds the fetching of all parts
+ * caller's own cancellation ends the call. `deadlineAtMs` bounds the fetching of all parts
  * together; extraction cannot be interrupted, so the text of a part fetched in time is
  * kept however long it took. The parser input budget applies across all parts as well.
  */
 export async function readPdfText(
   items: readonly { url: string }[],
   headers: Record<string, string>,
-  signal: AbortSignal,
+  deadlineAtMs: number,
   caller: AbortSignal,
   challenge: (head: string) => boolean,
 ): Promise<PdfRead> {
   let remaining = DEFAULT_BINARY_PARSER_MAX_BYTES;
   const parts: string[] = [];
   for (const { url } of items) {
+    caller.throwIfAborted();
+    const remainingMs = deadlineAtMs - Date.now();
+    if (remainingMs <= 0) return NOT_RETURNED;
+    const signal = AbortSignal.any([caller, AbortSignal.timeout(remainingMs)]);
     let part: Awaited<ReturnType<typeof readPart>>;
     try {
       part = await readPart(url, headers, signal, remaining);
@@ -114,13 +127,15 @@ export async function readPdfText(
       return NOT_RETURNED;
     }
     caller.throwIfAborted();
-    if (!part) return UNREADABLE;
-    if (
-      signal.aborted ||
-      mayClear(part.status) ||
-      challenge(new TextDecoder().decode(part.bytes.subarray(0, 4096)))
-    )
-      return NOT_RETURNED;
+    if (signal.aborted || mayClear(part.status)) return NOT_RETURNED;
+    if (!part.bytes) {
+      if (part.status !== 200 || !part.pdf) return UNREADABLE;
+      return {
+        kind: 'failed',
+        notice: `The text of the PDF could not be read because its files exceed the ${DEFAULT_BINARY_PARSER_MAX_BYTES / 1024 ** 2} MiB extraction limit. Consult the linked PDF.`,
+      };
+    }
+    if (challenge(new TextDecoder().decode(part.bytes.subarray(0, 4096)))) return NOT_RETURNED;
     if (part.status !== 200 || !part.pdf || !part.bytes.length) return UNREADABLE;
     remaining -= part.bytes.length;
     try {

@@ -15,11 +15,16 @@ import {
   parseCaseLawTitle,
   resolveResourceTypeLabels,
 } from '@/services/cellar-sparql/cdm-labels.js';
-import { SOURCE_CELEX_MAX_LENGTH } from '@/services/cellar-sparql/cellar-read.js';
+import {
+  BEST_EFFORT_READ_TIMEOUT_MS,
+  isDegradableCellarError,
+  SOURCE_CELEX_MAX_LENGTH,
+} from '@/services/cellar-sparql/cellar-read.js';
 import {
   CellarSparqlService,
   getCellarSparqlService,
 } from '@/services/cellar-sparql/cellar-sparql-service.js';
+import { consolidationFields } from '@/services/cellar-sparql/consolidation-fields.js';
 import {
   CELEX_PATTERN,
   CONS_TEXT_RESOURCE_TYPE_URI,
@@ -70,7 +75,7 @@ function collectResolved(
 
 export const eurlex_document_resource = resource('eurlex://document/{celexNumber}', {
   name: 'EUR-Lex document metadata',
-  description: `Metadata snapshot for a CELLAR work by CELEX number — human-readable document type (each type, comma-separated, for a work filed under several), authors by English authority label (an EU institution or body, a member state, an MEP, or a national court; each usable as the author_institution filter of eurlex_search_documents), Advocates General of a case-law record (from CELLAR's link, or from the English title when CELLAR links none), date, English title, in-force flag, the CELEX numbers of the rulings that annulled an act (declared_void_by), any of those annulling rulings themselves set aside on appeal (declared_void_by_set_aside: [{ ruling, set_aside_by }]), or rulings that declared an act invalid (declared_invalid_by), in whole or in part and whatever the in-force flag says (each absent when CELLAR records none, and for case law; eurlex_get_document names the provisions), ELI (eli), Official Journal reference (oj_reference, e.g. OJ L 119, 4.5.2016, p. 1–88), every date of effect with its type and the clause that sets it (dates_of_effect: [{ date, type?, provision? }], type one of entry_into_force, application, partial_application, provisional_application, takes_effect, takes_partial_effect; provision e.g. Article 113(a), numbered as CELLAR records it), a directive's transposition deadlines (transposition_deadlines), each list leaving out the values CELLAR records for no date (${UNDATED_PLACEHOLDERS.join(', ')}) and reading CELLAR's dates, which can lag an amending act that moves one (eurlex_get_document names such an act and the current consolidated version, whose text states the dates that apply), legal basis acts (work URI plus CELEX), EuroVoc subjects (concept URI plus English label), and the legislative procedures the act belongs to, sorted (procedures: [{ reference, status?, withdrawal_date?, adopted_acts? }], reference e.g. 2021/0106(COD), status one of adopted, withdrawn, pending, not_adopted and absent when CELLAR flags none or several, withdrawal_date when CELLAR flags the procedure withdrawn, adopted_acts the CELEX numbers the procedure produced). A consolidated text keeps its own type, date, title, and ELI, and reports its base act (base_act_celex) with that act's authors, in-force flag, rulings, OJ reference, dates of effect, transposition deadlines, legal bases, subjects, and procedures. A CELEX containing "/" (a treaty text, a protocol, an OJ C publication such as C/2026/01099) is read with each "/" encoded as %2F: eurlex://document/12016E%2FTXT.`,
+  description: `Metadata snapshot for a CELLAR work by CELEX number — human-readable document type (each type, comma-separated, for a work filed under several), authors by English authority label (an EU institution or body, a member state, an MEP, or a national court; each usable as the author_institution filter of eurlex_search_documents), Advocates General of a case-law record (from CELLAR's link, or from the English title when CELLAR links none), date, English title, in-force flag, the CELEX numbers of the rulings that annulled an act (declared_void_by), any of those annulling rulings themselves set aside on appeal (declared_void_by_set_aside: [{ ruling, set_aside_by }]), or rulings that declared an act invalid (declared_invalid_by), in whole or in part and whatever the in-force flag says (each absent when CELLAR records none, and for case law; eurlex_get_document names the provisions), ELI (eli), Official Journal reference (oj_reference, e.g. OJ L 119, 4.5.2016, p. 1–88), every date of effect with its type and the clause that sets it (dates_of_effect: [{ date, type?, provision? }], type one of entry_into_force, application, partial_application, provisional_application, takes_effect, takes_partial_effect; provision e.g. Article 113(a), numbered as CELLAR records it), deadlines by provision (deadlines), a directive's transposition deadlines (transposition_deadlines), each list leaving out the values CELLAR records for no date (${UNDATED_PLACEHOLDERS.join(', ')}) and reading CELLAR's dates, which can lag an amending act that moves one (eurlex_get_document names such an act and the current consolidated version, whose text states the dates that apply), legal basis acts (work URI plus CELEX), EuroVoc subjects (concept URI plus English label), and the legislative procedures the act belongs to, sorted (procedures: [{ reference, status?, withdrawal_date?, adopted_acts? }], reference e.g. 2021/0106(COD), status one of adopted, withdrawn, pending, not_adopted and absent when CELLAR flags none or several, withdrawal_date when CELLAR flags the procedure withdrawn, adopted_acts the CELEX numbers the procedure produced). A consolidated text keeps its own type, date, title, and ELI, and reports its base act (base_act_celex) with that act's authors, in-force flag, rulings, OJ reference, dates of effect, transposition deadlines, legal bases, subjects, and procedures. When a consolidation is in effect, current_consolidated_celex and consolidated_as_of identify it. is_superseded flags a newer consolidation in effect than the requested text. This does not imply repeal or guarantee all amendments are merged. notice discloses incomplete metadata, copy or version checks. A CELEX containing "/" (a treaty text, a protocol, an OJ C publication such as C/2026/01099) is read with each "/" encoded as %2F: eurlex://document/12016E%2FTXT.`,
   mimeType: 'application/json',
   params: z.object({
     celexNumber: z
@@ -182,11 +187,8 @@ export const eurlex_document_resource = resource('eurlex://document/{celexNumber
     const baseAct = consolidation?.base;
     const actWork = baseAct?.workUri ?? workUri;
 
-    // Every type of the work rides as one space-separated `?type` (#197), as on
-    // search rows, and the English title as its greatest value, so an empty title
-    // literal CELLAR records beside the real one never wins. The rulings against an act
-    // (#256) ride it too: the resource has no notice to say a read of their own failed.
-    // The query eurlex_get_document runs reads all of them the same way.
+    /** Read all types, the greatest title (so a blank never wins) and rulings
+     * against an act in the same query as eurlex_get_document. */
     const caseLaw = isCaseLawCelex(celexNumber);
     const sparql = `
 SELECT ?date ?inForce
@@ -253,6 +255,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
       legalBasisBindings,
       eurovocBindings,
       proceduresResult,
+      versions,
     ] = await Promise.all([
       svc.query(sparql, ctx),
       svc.query(citationSparql, ctx),
@@ -262,6 +265,22 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
       caseLaw
         ? { procedures: [], partialMetadata: false }
         : fetchLegislativeProcedures(svc, actWork, ctx),
+      // Sector 0 already resolved its identity and base. Only the extra check can degrade.
+      consolidation ??
+        (caseLaw
+          ? {}
+          : findConsolidation(
+              {
+                query: (q, context) =>
+                  svc.query(q, context, { timeoutMs: BEST_EFFORT_READ_TIMEOUT_MS }),
+              },
+              celexNumber,
+              ctx,
+            ).catch((error: unknown) => {
+              if (!isDegradableCellarError(error, ctx.signal)) throw error;
+              ctx.log.warning('CELLAR did not answer the consolidation check', { celexNumber });
+              return;
+            })),
     ]);
 
     const hasMissingCelex = (rows: readonly SparqlBinding[]) =>
@@ -270,6 +289,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
     const first = bindings[0];
     const result: Record<string, unknown> = { celex_number: celexNumber, work_uri: workUri };
     if (baseAct) result.base_act_celex = baseAct.celex;
+    if (versions) Object.assign(result, consolidationFields(celexNumber, versions));
 
     // Resolve the raw CDM authority URIs to human-readable labels, matching the
     // eurlex_get_document tool (previously the resource leaked the raw URI).
@@ -328,7 +348,13 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
     if (eurovoc.length > 0) result.eurovoc_subjects = eurovoc;
     if (proceduresResult.procedures.length > 0) result.procedures = proceduresResult.procedures;
     const partialNotice = partialMetadata ? PARTIAL_METADATA_NOTICE : undefined;
-    const notice = [partialNotice, identityNotice !== partialNotice ? identityNotice : undefined]
+    const notice = [
+      partialNotice,
+      identityNotice !== partialNotice ? identityNotice : undefined,
+      versions
+        ? undefined
+        : 'CELLAR did not answer the check for a current consolidated version. Retry to check for a newer text.',
+    ]
       .filter(Boolean)
       .join(' ');
     if (notice) result.notice = notice;

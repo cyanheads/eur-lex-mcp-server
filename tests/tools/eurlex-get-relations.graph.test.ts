@@ -49,6 +49,34 @@ async function call(relation_types: string[], args: Record<string, unknown> = {}
   expect(result.isError, text).toBeFalsy();
   return { data: result.structuredContent, text };
 }
+it.each([0, 5])(
+  'keeps incomplete-work evidence outside the relation page at offset %i (#322)',
+  async (offset) => {
+    const uri = `${CELLAR}b508fa82-fe71-11f1-b38b-01aa75ed71a1`;
+    answer = (q) =>
+      q.includes('?relatedWork cdm:resource_legal_amends_resource_legal <') && q.includes('OFFSET')
+        ? [{ incompleteWork: { type: 'uri', value: uri } }, row('32026R2635')]
+        : [];
+    const { data, text } = await call(['amended_by'], { limit: 1, offset, related_sectors: ['3'] });
+    expect(data).toMatchObject({
+      total: 1,
+      has_more: false,
+      relations: [{ related_celex_number: '32026R2635' }],
+      notice: expect.stringContaining(uri),
+    });
+    expect(text).toContain(uri);
+    expect(text).toContain('amended_by');
+    const page = queries.find((q) => q.includes('?incompleteWork'));
+    expect(page).toContain('?incompleteWork a cdm:legislation_secondary');
+    expect(page).toContain('FILTER NOT EXISTS { ?incompleteWork cdm:work_date_document');
+    const summary = await eurlex_document_relations_resource.handler(
+      { celexNumber: '32016R0679' },
+      createMockContext({ errors: eurlex_document_relations_resource.errors }),
+    );
+    expect(summary).toMatchObject({ total: 1, notice: expect.stringContaining(uri) });
+  },
+);
+
 it('keeps the existing adopted_by page restricted to full adoption', async () => {
   answer = (q) =>
     q.includes('cdm:resource_legal_adopts_resource_legal') ? [row('32026R1744')] : [];
@@ -187,21 +215,54 @@ it('requires a described member before counting the last row of the sort window'
   expect(text).toContain('?work ?property ?object .');
 });
 
-it('warns about a missing reference on an otherwise empty page and resource', async () => {
-  answer = (q) => (q.includes('dossier_contains_work') ? [{ _partial: literal('1') }] : []);
-  const { data, text } = await call(['procedure_documents']);
+it.each(['1', '0'])(
+  'warns about a missing reference with marker %s on an otherwise empty page and resource',
+  async (flag) => {
+    answer = (q) => (q.includes('dossier_contains_work') ? [{ _partial: literal(flag) }] : []);
+    const { data, text } = await call(['procedure_documents']);
+    expect(data).toMatchObject({
+      total: 0,
+      empty_relation_types: ['procedure_documents'],
+      notice: expect.stringContaining('missing a dossier reference'),
+    });
+    expect(text).toContain('missing a dossier reference');
+    expect(text).not.toContain('has no CDM relations');
+    const summary = await eurlex_document_relations_resource.handler(
+      { celexNumber: '32016R0679' },
+      createMockContext({ errors: eurlex_document_relations_resource.errors }),
+    );
+    expect(summary).toMatchObject({
+      total: 0,
+      notice: expect.stringContaining('missing a dossier reference'),
+    });
+  },
+);
+
+it('keeps a full page of members and excludes the marker from continuation', async () => {
+  const member = { ...row('52021SC0085'), procedureRef: literal('2021/0106/COD') };
+  answer = (q) => (q.includes('dossier_contains_work') ? [member] : []);
+  const complete = await call(['procedure_documents'], { limit: 1 });
+  expect(complete.data).toMatchObject({ total: 1, has_more: false, empty_relation_types: [] });
+  expect(complete.text).not.toContain('missing a dossier reference');
+  expect(queries.join(' ')).toContain('FILTER(?_partial = 1)');
+
+  answer = (q) => (q.includes('dossier_contains_work') ? [member, { _partial: literal('0') }] : []);
+  const { data, text } = await call(['procedure_documents'], { limit: 1 });
   expect(data).toMatchObject({
-    total: 0,
+    total: 1,
+    has_more: false,
+    empty_relation_types: [],
     notice: expect.stringContaining('missing a dossier reference'),
+    relations: [{ procedure_references: ['2021/0106(COD)'] }],
   });
   expect(text).toContain('missing a dossier reference');
-  expect(text).not.toContain('has no CDM relations');
   const summary = await eurlex_document_relations_resource.handler(
-    { celexNumber: '32016R0679' },
+    { celexNumber: '32024R1689' },
     createMockContext({ errors: eurlex_document_relations_resource.errors }),
   );
   expect(summary).toMatchObject({
-    total: 0,
+    total: 1,
+    truncated: false,
     notice: expect.stringContaining('missing a dossier reference'),
   });
 });
@@ -305,6 +366,10 @@ it('chunks 100 notices inside the POST budget and retains multiple direct orders
 
 /** The types a call over every type reads without depending on them, each with its page query. */
 const OPTIONAL_TYPES = {
+  declares_valid: (q: string) =>
+    q.includes('> cdm:case-law_declares_valid_resource_legal ?relatedWork'),
+  declared_valid_by: (q: string) =>
+    q.includes('?relatedWork cdm:case-law_declares_valid_resource_legal <'),
   lodged_case: (q: string) => q.includes('?actionPredicate ?action') && q.includes('OFFSET'),
   proposes_to_amend: (q: string) =>
     q.includes('> cdm:resource_legal_proposes_to_amend_resource_legal ?relatedWork'),
@@ -334,6 +399,8 @@ async function callEveryType(args: Record<string, unknown> = {}) {
 
 describe('a type CELLAR does not return on a call that names none', () => {
   const faults = {
+    'a row without a related work': () =>
+      Response.json({ head: { vars: ['relatedWork'] }, results: { bindings: [{}] } }),
     'HTTP 403': () => new Response('Forbidden', { status: 403 }),
     'an empty HTTP 202': () => new Response('', { status: 202 }),
     'a rejected query': () =>
@@ -387,7 +454,7 @@ describe('a type CELLAR does not return on a call that names none', () => {
           : [];
     const { data } = await callEveryType({ offset: 10 });
     expect(data.notice).toContain(
-      'CELLAR did not return lodged_case, proposes_to_amend, amendment_proposed_by, and procedure_documents, so no rows of them are listed here, whether or not CELLAR holds any. To read them or see CELLAR\'s error, call again with relation_types ["lodged_case","proposes_to_amend","amendment_proposed_by","procedure_documents"] and offset 10.',
+      'CELLAR did not return declares_valid, declared_valid_by, lodged_case, proposes_to_amend, amendment_proposed_by, and procedure_documents, so no rows of them are listed here, whether or not CELLAR holds any. To read them or see CELLAR\'s error, call again with relation_types ["declares_valid","declared_valid_by","lodged_case","proposes_to_amend","amendment_proposed_by","procedure_documents"] and offset 10.',
     );
   });
 
@@ -425,40 +492,54 @@ describe('a type CELLAR does not return on a call that names none', () => {
     });
   });
 
-  it.each(optionalTypes)('answers at 15 s when %s hangs', async (type) => {
-    initCellarSparqlService({} as AppConfig, {} as StorageService, {
-      cellarSparqlEndpoint: 'http://test.invalid/sparql',
-      eurLexContentBaseUrl: 'http://test.invalid',
-      sparqlQueryTimeoutMs: 55_000,
-      maxSparqlResults: 100,
-    });
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
-    try {
-      const answered = globalThis.fetch;
-      vi.stubGlobal('fetch', (url: string, init: RequestInit) =>
-        OPTIONAL_TYPES[type](String(init.body))
-          ? new Promise((_resolve, reject) => {
-              init.signal?.addEventListener('abort', () => reject(init.signal?.reason));
-            })
-          : answered(url, init),
-      );
-      answer = (q) => (isAmendedBy(q) ? [row('32018R1725')] : []);
-      let settled: Awaited<ReturnType<typeof callEveryType>> | undefined;
-      const pending = callEveryType().then((value) => {
-        settled = value;
+  it.each([
+    ...optionalTypes.map((type) => ({ type, budgetMs: 55_000, waitMs: 15_000 })),
+    { type: 'declares_valid', budgetMs: 420, waitMs: 210 },
+    { type: 'declared_valid_by', budgetMs: 420, waitMs: 210 },
+  ] as const)(
+    'reserves time for provisions when $type hangs under a $budgetMs ms budget',
+    async ({ type, budgetMs, waitMs }) => {
+      initCellarSparqlService({} as AppConfig, {} as StorageService, {
+        cellarSparqlEndpoint: 'http://test.invalid/sparql',
+        eurLexContentBaseUrl: 'http://test.invalid',
+        sparqlQueryTimeoutMs: budgetMs,
+        maxSparqlResults: 100,
       });
-      await vi.advanceTimersByTimeAsync(14_999);
-      expect(settled).toBeUndefined();
-      await vi.advanceTimersByTimeAsync(1);
-      await pending;
-      expect(settled?.data).toMatchObject({
-        total: 1,
-        notice: expect.stringContaining(`CELLAR did not return ${type}`),
-      });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      try {
+        const answered = globalThis.fetch;
+        vi.stubGlobal('fetch', (url: string, init: RequestInit) =>
+          OPTIONAL_TYPES[type](String(init.body))
+            ? new Promise((_resolve, reject) => {
+                init.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+              })
+            : answered(url, init),
+        );
+        answer = (q) => {
+          if (q.includes('?location WHERE'))
+            return [{ relatedWork: row('32018R1725').relatedWork, location: literal('A82') }];
+          return isAmendedBy(q) ? [row('32018R1725')] : [];
+        };
+        let settled: Awaited<ReturnType<typeof callEveryType>> | undefined;
+        const pending = callEveryType().then((value) => {
+          settled = value;
+        });
+        await vi.advanceTimersByTimeAsync(waitMs - 1);
+        expect(settled).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(settled).toBeDefined();
+        await pending;
+        expect(settled?.data).toMatchObject({
+          total: 1,
+          relations: [{ related_celex_number: '32018R1725', provisions: ['A82'] }],
+          notice: expect.stringContaining(`CELLAR did not return ${type}`),
+        });
+        expect(settled?.text).toContain('A82');
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it('ends with the caller’s cancellation, never as a missing type', async () => {
     const controller = new AbortController();

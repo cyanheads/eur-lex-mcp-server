@@ -22,6 +22,7 @@ import {
   sparqlRequestBytes,
 } from '@/services/cellar-sparql/sparql-request-body.js';
 import { CELLAR, isResolutionQuery, requestedCelex } from '../fixtures/cellar-works.js';
+import { relationPage } from '../helpers/cellar-wire.js';
 import { readCommonMark } from '../helpers/commonmark.js';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -431,6 +432,7 @@ it('sends the same relation queries as before the treaty version set outside its
     // The copy exclusion (#209), measure-date joins (#221, #260), and consolidated alias
     // UNION (#295) are normalized out to verify the other 14 types stayed byte-identical.
     const queries = (await relationQueriesFor(input))
+      .map(relationPage)
       .map((q) => withoutConsolidatedAliasFallback(withoutMeasureDates(withoutCopyExclusion(q))))
       .toSorted();
     now[label] = { count: queries.length, sha256: digest(queries) };
@@ -445,17 +447,23 @@ it('adds the case-law outcome pairs to an omitted relation_types: the fifteen qu
   });
   const all = await relationQueriesFor({ celex_number: '32016R0679' });
 
-  // Every query of the fifteen is sent as before; the six types add twelve, and the
-  // corrigendum pair (#242) two more. Four new pages (#310–312) also read
-  // provisions on notices and procedures and adopters on proposals.
+  /**
+   * The eight outcome types add sixteen queries, the corrigendum pair (#242)
+   * two more. Four pages (#310–312) also read provisions on notices and
+   * procedures and adopters on proposals.
+   */
   expect(all.filter((q) => fifteen.includes(q)).toSorted()).toEqual(fifteen.toSorted());
   const added = all.filter((q) => !fifteen.includes(q));
-  expect(added).toHaveLength(21);
+  expect(added).toHaveLength(25);
   expect(added.filter((q) => /cdm:case-law_(declares_void|confirms)/.test(q))).toHaveLength(12);
+  expect(
+    added.filter((q) => q.includes('cdm:case-law_declares_valid_resource_legal')),
+  ).toHaveLength(4);
   const gdpr = `${CELLAR}work-32016R0679`;
   for (const predicate of [
     'cdm:case-law_declares_void_resource_legal',
     'cdm:case-law_declares_void_by_preliminary_ruling_resource_legal',
+    'cdm:case-law_declares_valid_resource_legal',
     'cdm:case-law_confirms_resource_legal',
   ]) {
     for (const [edge, axiom] of [
@@ -1223,7 +1231,7 @@ it('leaves copies out of every relation arm before paging, each exclusion bindin
       (q) => !q.includes('cdm:act_consolidated_based_on_resource_legal'),
     );
     expect(nonConsolidated).toHaveLength(RELATION_TYPES.length - 1);
-    const arms = nonConsolidated.flatMap((query) => query.split(' UNION '));
+    const arms = nonConsolidated.flatMap((query) => relationPage(query).split(' UNION '));
     // cites reads both directions.
     expect(arms).toHaveLength(RELATION_TYPES.length);
     for (const arm of arms) {

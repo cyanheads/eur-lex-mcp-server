@@ -39,6 +39,7 @@ const ORDER = '62019CO0078';
 
 /** The works CELLAR holds the corrigendum and the order under; any other CELEX gets a fixture work. */
 const WORKS: Record<string, string> = {
+  '51988PC0188': `${CELLAR}1a5877b5-2b76-11e7-9412-01aa75ed71a1`,
   [CORRIGENDUM]: `${CELLAR}c0c14e1e-b043-11e6-aab7-01aa75ed71a1`,
   [ORDER]: `${CELLAR}8ed53580-aa00-11e9-9d01-01aa75ed71a1`,
 };
@@ -147,7 +148,7 @@ describe('eurlex_get_document naming the languages a work is held in (#241)', ()
           }
           return results([]);
         }
-        if (url.startsWith(`${CONTENT_HOST}/resource/celex/`) || url.startsWith(CELLAR))
+        if (url.startsWith(`${CONTENT_HOST}/resource/`) || url.startsWith(CELLAR))
           return answerContent(init, url);
         throw new Error(`unmocked fetch: ${url}`);
       }),
@@ -172,6 +173,49 @@ describe('eurlex_get_document naming the languages a work is held in (#241)', ()
     };
   };
   const languagesQueries = () => sparql.filter(isLanguagesQuery);
+
+  it('retains the original CELEX route for native content before PDF recovery', async () => {
+    const urls: string[] = [];
+    answerContent = (_init, url) => {
+      urls.push(url);
+      return new Response(AMENDING_HTML);
+    };
+    const { structured } = await call({ celex_number: '62013CC0613' });
+    expect(structured.content_status).toBe('available');
+    expect(urls).toEqual([`${CONTENT_HOST}/resource/celex/62013CC0613`]);
+  });
+
+  it('ends a stalled read at one body deadline without restarting for English', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    try {
+      const seen: string[] = [];
+      answerContent = (init) => {
+        seen.push(new Headers(init.headers).get('Accept-Language')!);
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new Uint8Array([1]));
+              init.signal?.addEventListener('abort', () => controller.error(init.signal?.reason));
+            },
+          }),
+        );
+      };
+      let settled: Awaited<ReturnType<typeof call>> | undefined;
+      const pending = call({ language: 'fr' }).then((value) => {
+        settled = value;
+      });
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(settled?.structured).toMatchObject({
+        content_status: 'unavailable',
+        content_unavailability_reason: 'upstream_failure',
+      });
+      expect(settled?.text).toContain('upstream_failure');
+      expect(seen).toEqual(['fra']);
+      await pending;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   describe('PDF alternatives and extraction (#306, #307)', () => {
     const item = `${CELLAR}5c835afb-2ec6-4577-bdf8-756d3d694eeb.0004.02/DOC_`;
@@ -215,6 +259,26 @@ describe('eurlex_get_document naming the languages a work is held in (#241)', ()
       };
     });
     afterEach(() => vi.restoreAllMocks());
+    it('discovers PDFs at the resolved work on the configured content host', async () => {
+      const urls: string[] = [];
+      const answer = answerContent;
+      answerContent = (init, url) => {
+        if (
+          new Headers(init.headers).get('Accept')?.includes('type=pdfa1b') &&
+          !url.startsWith(item)
+        ) {
+          urls.push(url);
+          if (url.includes('/resource/celex/')) return new Response(null, { status: 404 });
+        }
+        return answer(init, url);
+      };
+      const { structured, text } = await call({ celex_number: '51988PC0188' });
+      expect(urls).toEqual([
+        `${CONTENT_HOST}/resource/cellar/1a5877b5-2b76-11e7-9412-01aa75ed71a1`,
+      ]);
+      expect(structured.content).toBe('Article 1\n\nStatement');
+      expect(text).toContain(`${item}1`);
+    });
     it('propagates cancellation during a part read without starting another part', async () => {
       const controller = new AbortController();
       part = () => {
@@ -284,6 +348,8 @@ describe('eurlex_get_document naming the languages a work is held in (#241)', ()
       const { text, structured } = await call(args);
       expect(structured.content_available).toBe(false);
       expect(text).toContain('could not be read');
+      expect(text).toContain('25 MiB');
+      expect(structured.notice).toContain('25 MiB');
       expect(text).toContain(`${item}1`);
       expect(pdfParser.extractText).not.toHaveBeenCalled();
     });
@@ -334,6 +400,8 @@ describe('eurlex_get_document naming the languages a work is held in (#241)', ()
         await settle();
         expect(pdfParser.extractText).toHaveBeenCalledTimes(1);
         controller.abort(new DOMException('Stopped', 'AbortError'));
+        const leftBeforeRelease = await Promise.race([leaving, settle().then(() => undefined)]);
+        expect(pdfParser.extractText).toHaveBeenCalledTimes(1);
         first.reject(
           new McpError(JsonRpcErrorCode.ValidationError, 'Failed to extract text from PDF', {
             reason: 'pdf_text_extract_failed',
@@ -342,6 +410,8 @@ describe('eurlex_get_document naming the languages a work is held in (#241)', ()
         expect((await failing).structured.notice).toContain('could not be read');
         expect((await leaving).structuredContent).toMatchObject({ error: { code: -32011 } });
         expect((await waiting).structured.content).toBe('Article 1\n\nStatement');
+        expect(leftBeforeRelease?.structuredContent).toMatchObject({ error: { code: -32011 } });
+        expect(leftBeforeRelease?.isError).toBe(true);
         // The failed file, then both files of the last call; none for the caller that left.
         expect(pdfParser.extractText).toHaveBeenCalledTimes(3);
       });
@@ -408,7 +478,7 @@ describe('eurlex_get_document naming the languages a work is held in (#241)', ()
     describe('under the 20 s bound on fetching the PDF', () => {
       beforeEach(() => {
         initServices(55_000);
-        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
         // The native clock behind AbortSignal.timeout is out of the fake timers' reach.
         vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
           const controller = new AbortController();
@@ -464,6 +534,20 @@ describe('eurlex_get_document naming the languages a work is held in (#241)', ()
           ]),
           notice: expect.stringContaining(RETRY),
         });
+      });
+
+      it('keeps links but no partial text if extraction leaves no budget for the next part', async () => {
+        initServices(5000);
+        vi.mocked(pdfParser.extractText).mockImplementationOnce(async () => {
+          vi.setSystemTime(Date.now() + 5000);
+          return { text: ['Article 1'], totalPages: 1 };
+        });
+        const { structured, text } = await call(args);
+        expect(reads).toEqual([`${item}1`]);
+        expect(structured.content).toBeUndefined();
+        expect(structured.notice).toContain(RETRY);
+        expect(text).toContain(`${item}2`);
+        expect(text).not.toContain('Article 1');
       });
 
       it('serves the text of a file fetched in time however long it takes to extract', async () => {

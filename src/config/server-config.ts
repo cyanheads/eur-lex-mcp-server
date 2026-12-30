@@ -27,7 +27,9 @@ const ServerConfigSchema = z.object({
     .min(1)
     .max(2_147_483_647)
     .default(55_000)
-    .describe('Client-side timeout for SPARQL and content requests in milliseconds (1–2147483647)'),
+    .describe(
+      'Time budget in milliseconds (1–2147483647) for a call’s SPARQL queries and separately for document body requests from handler entry, including retries and fallback.',
+    ),
   maxSparqlResults: z.coerce
     .number()
     .int()

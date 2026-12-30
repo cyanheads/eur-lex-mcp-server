@@ -622,6 +622,18 @@ export interface FetchContentResult {
   unavailabilityReason?: ContentUnavailabilityReason;
 }
 
+/** The handler supplies its start time. A standalone read starts its own budget. */
+interface BodyRequest {
+  signal: AbortSignal;
+  startedAtMs?: number;
+}
+
+/** Absolute deadline shared by all GETs, independent of the caller's cancellation. */
+interface BodyRead {
+  deadlineAtMs: number;
+  signal: AbortSignal;
+}
+
 export class EurLexContentService {
   private readonly baseUrl: string;
   private readonly timeoutMs: number;
@@ -630,6 +642,11 @@ export class EurLexContentService {
   constructor(_config: AppConfig, _storage: StorageService, serverConfig: ServerConfig) {
     this.baseUrl = serverConfig.eurLexContentBaseUrl.replace(/\/$/, '');
     this.timeoutMs = serverConfig.sparqlQueryTimeoutMs;
+  }
+
+  private bodyRead({ signal, startedAtMs = Date.now() }: BodyRequest): BodyRead {
+    signal.throwIfAborted();
+    return { signal, deadlineAtMs: startedAtMs + this.timeoutMs };
   }
 
   /**
@@ -736,8 +753,9 @@ export class EurLexContentService {
     celexNumber: string,
     language: EurLexLanguage,
     format: ContentFormat,
-    ctx: Context,
+    request: BodyRequest,
   ): Promise<FetchContentResult> {
+    const ctx = this.bodyRead(request);
     const key = `${celexNumber}|${language}|${format}`;
     const cached = this.cache.get(key);
     if (cached) return servedResult(cached, format);
@@ -749,7 +767,7 @@ export class EurLexContentService {
       const body = renderBody(celexNumber, text, format, served, languageFallback);
       if (body.contentOmissions) {
         const { links: alternatives } = await this.discoverPdfRepresentations(
-          celexNumber,
+          this.buildContentUrl(celexNumber),
           served,
           ctx,
         );
@@ -800,8 +818,9 @@ export class EurLexContentService {
     workUri: string,
     language: EurLexLanguage,
     format: ContentFormat,
-    ctx: Context,
+    request: BodyRequest,
   ): Promise<FetchContentResult> {
+    const ctx = this.bodyRead(request);
     const id = cellarWorkId(workUri);
     if (!id) throw new Error('Expected a bare CELLAR summary URI.');
     const unavailable: FetchContentResult = {
@@ -852,15 +871,17 @@ export class EurLexContentService {
    */
   async recoverFromHoldings(
     celex: string,
+    workUri: string,
     language: EurLexLanguage,
     format: ContentFormat,
     holdings: ReadonlyMap<EurLexLanguage, Set<string>>,
-    ctx: Context,
+    request: BodyRequest,
   ): Promise<FetchContentResult> {
-    const signal = AbortSignal.any([
-      ctx.signal,
-      AbortSignal.timeout(Math.min(PDF_READ_TIMEOUT_MS, this.timeoutMs)),
-    ]);
+    const ctx = this.bodyRead(request);
+    ctx.deadlineAtMs = Math.min(ctx.deadlineAtMs, Date.now() + PDF_READ_TIMEOUT_MS);
+    // A copy can have holdings but no CELEX alias. Negotiate on that exact work (#323).
+    const id = cellarWorkId(workUri);
+    const url = id ? `${this.baseUrl}/resource/cellar/${encodeURIComponent(id)}` : undefined;
     const alternatives: NonNullable<ServedBody['alternativeRepresentations']> = [];
     const notices: string[] = [];
     let candidate: { language: EurLexLanguage; items: typeof alternatives } | undefined;
@@ -877,7 +898,7 @@ export class EurLexContentService {
       if (format === 'xml' && html) notices.push(`Try format "html" or "markdown" in ${code}.`);
       if (format !== 'xml' && formex) notices.push(`Try format "xml" in ${code}.`);
       if (![...types].some((type) => type.startsWith('pdf'))) continue;
-      const { links, complete } = await this.discoverPdfRepresentations(celex, code, ctx, signal);
+      const { links, complete } = await this.discoverPdfRepresentations(url, code, ctx);
       alternatives.push(...links);
       if (!complete || !links.length) {
         notices.push(`The PDF listing for ${code} could not be verified in full.`);
@@ -894,7 +915,7 @@ export class EurLexContentService {
       const read = await readPdfText(
         candidate.items,
         { Accept: PDF_ACCEPT, 'Accept-Language': LANGUAGE_TO_ISO_639_2[served] },
-        signal,
+        ctx.deadlineAtMs,
         ctx.signal,
         isChallengeResponse,
       );
@@ -930,13 +951,14 @@ export class EurLexContentService {
 
   /** Read negotiated PDF locations, never PDF bytes; optional discovery has one three-second budget. */
   private async discoverPdfRepresentations(
-    celexNumber: string,
+    url: string | undefined,
     language: EurLexLanguage,
-    ctx: Context,
-    deadline = ctx.signal,
+    ctx: BodyRead,
   ): Promise<{ links: NonNullable<ServedBody['alternativeRepresentations']>; complete: boolean }> {
-    const url = this.buildContentUrl(celexNumber);
-    const signal = AbortSignal.any([deadline, AbortSignal.timeout(3_000)]);
+    ctx.signal.throwIfAborted();
+    const remainingMs = ctx.deadlineAtMs - Date.now();
+    if (!url || remainingMs <= 0) return { links: [], complete: false };
+    const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(Math.min(3_000, remainingMs))]);
     let response: Response;
     let indexBody: string | undefined;
     try {
@@ -996,7 +1018,7 @@ export class EurLexContentService {
     celexNumber: string,
     language: EurLexLanguage,
     format: WireFormat,
-    ctx: Context,
+    ctx: BodyRead,
   ): Promise<LanguageFetchOutcome> {
     const isoLanguage = LANGUAGE_TO_ISO_639_2[language];
 
@@ -1054,23 +1076,25 @@ export class EurLexContentService {
    * text, unless its head carries a WAF challenge (#108). A 404 or short body
    * resolves to `no_representation`; other non-2xx and exhausted network failures
    * resolve to `upstream_failure`, so callers can try the next variant or
-   * language. A WAF challenge body resolves to `challenge`. The inner function
-   * only throws on a `fetch` rejection, so `withRetry` retries transient network
-   * errors but never a 300, 404, or challenge. Each attempt's fetch is bound to
-   * the caller's signal, and a rejection after it aborted is rethrown rather than
-   * degraded, so cancellation surfaces as `RequestCancelled`.
+   * language. A WAF challenge body resolves to `challenge`. The retry ladder
+   * gets only the remaining body budget (#316), including response consumption
+   * and backoff. Caller cancellation still propagates as `RequestCancelled`.
    */
   private fetchUrl(
     url: string,
     accept: string,
     isoLanguage: string,
-    ctx: Context,
+    ctx: BodyRead,
   ): Promise<FetchOutcome> {
+    if (ctx.signal.aborted) return Promise.reject(ctx.signal.reason);
+    const deadlineMs = ctx.deadlineAtMs - Date.now();
+    if (deadlineMs <= 0) return Promise.resolve({ kind: 'upstream_failure' });
     return withRetry(
-      async ({ signal }): Promise<FetchOutcome> => {
+      async ({ signal, remainingMs }): Promise<FetchOutcome> => {
+        if (remainingMs <= 0) return { kind: 'upstream_failure' };
         const response = await fetch(url, {
           headers: { Accept: accept, 'Accept-Language': isoLanguage },
-          signal: AbortSignal.any([signal, AbortSignal.timeout(this.timeoutMs)]),
+          signal,
           redirect: 'follow',
         });
 
@@ -1096,6 +1120,7 @@ export class EurLexContentService {
       },
       {
         operation: 'EurLexContentService.fetchUrl',
+        deadlineMs,
         baseDelayMs: 1000,
         maxRetries: 2,
         signal: ctx.signal,
@@ -1119,7 +1144,7 @@ export class EurLexContentService {
     indexBody: string,
     accept: string,
     isoLanguage: string,
-    ctx: Context,
+    ctx: BodyRead,
   ): Promise<{ kind: 'content'; text: string } | { kind: 'throttled' } | { kind: 'incomplete' }> {
     const partUrls = extractFormexPartUrls(indexBody);
     if (partUrls.length === 0) return { kind: 'incomplete' };

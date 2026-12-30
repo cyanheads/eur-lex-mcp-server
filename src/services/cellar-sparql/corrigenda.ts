@@ -14,6 +14,7 @@ import {
 } from '@/services/eurlex-content/eurlex-content-service.js';
 import { BEST_EFFORT_READ_TIMEOUT_MS, isDegradableCellarError } from './cellar-read.js';
 import { CellarSparqlService } from './cellar-sparql-service.js';
+import { incompleteWorksNotice, withIncompleteWorks } from './incomplete-works.js';
 import { cellarDate } from './sort-window.js';
 import type { SparqlBinding } from './types.js';
 
@@ -27,7 +28,8 @@ export interface Corrigendum {
 }
 
 /** Outcome of reading a work's corrigenda: read (possibly none), or unread because CELLAR failed. */
-export type CorrigendaRead = { corrigenda: Corrigendum[]; kind: 'read' } | { kind: 'unread' };
+export type CorrigendaRead =
+  { corrigenda: Corrigendum[]; kind: 'read'; notice?: string | undefined } | { kind: 'unread' };
 
 /**
  * The query for the corrigenda of `work`: one row per corrigendum carrying a CELEX and
@@ -39,7 +41,8 @@ export type CorrigendaRead = { corrigenda: Corrigendum[]; kind: 'read' } | { kin
  * CELEX or date, 3 carry no CELEX, and no CELEX recurs on two corrigenda of one work.
  */
 export function corrigendaQuery(work: string): string {
-  return `
+  return withIncompleteWorks(
+    `
 SELECT DISTINCT ?celex ?date ?language WHERE {
   ?corrigendum cdm:resource_legal_corrects_resource_legal <${work}> .
   ?corrigendum cdm:resource_legal_id_celex ?celex .
@@ -48,7 +51,9 @@ SELECT DISTINCT ?celex ?date ?language WHERE {
     ?expression cdm:expression_belongs_to_work ?corrigendum ;
       cdm:expression_uses_language ?language .
   }
-}`;
+}`,
+    `?incompleteWork cdm:resource_legal_corrects_resource_legal <${work}> .`,
+  );
 }
 
 /** The last path segment of a language authority URI: `DEU` of `…/authority/language/DEU`. */
@@ -112,5 +117,9 @@ export async function fetchCorrigenda(
     });
     return { kind: 'unread' };
   }
-  return { kind: 'read', corrigenda: readCorrigenda(bindings) };
+  return {
+    kind: 'read',
+    corrigenda: readCorrigenda(bindings),
+    notice: incompleteWorksNotice('corrected_by', bindings),
+  };
 }

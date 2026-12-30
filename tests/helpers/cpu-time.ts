@@ -18,6 +18,9 @@ import { expect } from 'vitest';
  */
 export const CPU_TIMED_TEST_TIMEOUT_MS = 30_000;
 
+/** Vitest cannot interrupt a synchronous scan. Its CPU bound alone measures that work. */
+export const SYNC_CPU_TEST_TIMEOUT_MS = 0;
+
 /** Main-thread CPU time one call of `run` takes, in milliseconds. */
 async function cpuMs(run: () => unknown): Promise<number> {
   const start = process.threadCpuUsage();
@@ -49,8 +52,11 @@ export async function expectLinearReads(setup: (n: number) => () => unknown) {
       for (let i = 0; i < 10; i++) read();
     };
   };
-  const base = await bestCpuMs(batch(5_000));
+  const baseline = batch(5_000);
+  let base = 0;
   for (let n = 10_000; n <= 320_000; n *= 2) {
+    // A later size can run on a different core or a different JIT tier.
+    base = Math.max(base, await bestCpuMs(baseline));
     const run = batch(n);
     const limit = n === 320_000 ? Math.min(1_000, 256 * base) : 1_000;
     let best = Number.POSITIVE_INFINITY;

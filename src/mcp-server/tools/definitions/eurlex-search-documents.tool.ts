@@ -48,9 +48,9 @@ import {
   keywordMatchPattern,
   keywordTitlePhrase,
 } from '@/services/cellar-sparql/keyword-match.js';
+import { fetchLegalBases } from '@/services/cellar-sparql/legal-bases.js';
 import {
   fetchLegislativeProceduresBatch,
-  type LegislativeProcedureSummary,
   PROCEDURE_STATUS_VALUES,
 } from '@/services/cellar-sparql/legislative-procedures.js';
 import { isConsolidatedCelex } from '@/services/cellar-sparql/relation-traversal.js';
@@ -65,6 +65,10 @@ import {
   windowEndRoute,
   windowedLimit,
 } from '@/services/cellar-sparql/sort-window.js';
+import {
+  CELLAR_REQUEST_LIMIT_BYTES,
+  sparqlRequestBytes,
+} from '@/services/cellar-sparql/sparql-request-body.js';
 import {
   aliasRivalPattern,
   COPY_COLUMNS,
@@ -398,10 +402,70 @@ const PUBLICATION_PATTERN = `
         }
       }`;
 
+const DOCUMENT_SUMMARY = z
+  .object({
+    work_uri: z.string().describe('CELLAR work URI.'),
+    celex_number: z.string().describe('CELEX identifier.'),
+    is_consolidated: z.boolean().describe('True for a sector-0 consolidated version.'),
+    is_corrigendum: z
+      .boolean()
+      .describe('True for a CORRIGENDUM work (excluded unless include_corrigenda is true).'),
+    resource_type: z
+      .string()
+      .optional()
+      .describe('Document type label(s), comma-separated; absent if unrecorded.'),
+    publication_date: z
+      .string()
+      .optional()
+      .describe(
+        'First Official Journal publication (YYYY-MM-DD), returned when either publication bound is set.',
+      ),
+    date: z
+      .string()
+      .optional()
+      .describe(
+        `Document date (YYYY-MM-DD); absent if unrecorded or ${UNDATED_PLACEHOLDER} (sorts last).`,
+      ),
+    in_force: z
+      .boolean()
+      .optional()
+      .describe(
+        'Whether the act (or consolidated base act) is in force; false includes repealed, expired, or not yet in force. Absent when unrecorded; absent does not mean false. The in_force filter returns no consolidated text.',
+      ),
+    title: z.string().optional().describe('English title; absent if unrecorded.'),
+    legal_basis: z
+      .array(z.string().describe('CELEX number, or the target URI when no CELEX is recorded.'))
+      .optional()
+      .describe(
+        'Distinct legal bases in sorted order, inherited from the base act for consolidated texts. Absent if none were recorded or the lookup failed.',
+      ),
+    procedures: z
+      .array(
+        z
+          .object({
+            reference: z
+              .string()
+              .describe('Procedure reference (e.g. "2021/0106(COD)"), as CELLAR records it.'),
+            status: z
+              .enum(PROCEDURE_STATUS_VALUES)
+              .optional()
+              .describe(
+                'Procedure status ("adopted", "withdrawn", "pending", "not_adopted"); absent if unset or conflicting (not "pending").',
+              ),
+          })
+          .describe('Interinstitutional procedure.'),
+      )
+      .optional()
+      .describe(
+        "Legislative procedures (sorted; base act's for consolidated texts). Absent if none or lookup failed; use eurlex_get_document for withdrawal_date and adopted_acts.",
+      ),
+  })
+  .describe('EU document summary.');
+
 export const eurlex_search_documents = tool('eurlex_search_documents', {
   title: 'Search EU Documents',
   description:
-    'Search EU legislation, treaties, international agreements, preparatory acts, and Commission communications, reports, and staff working documents across the CELLAR corpus by document type, document or Official Journal publication date range, EuroVoc subject, author institution, and in-force status. Keyword matches English titles and CELEX strings only — there is no full-text body search. Corrigenda are excluded by default so primary acts fill the page (set include_corrigenda to include them). Returns a page of CELEX numbers, work URIs, type labels, dates, and titles, newest first, each flagged with is_consolidated and is_corrigendum, with in_force where CELLAR records it, and with legislative procedures (reference and status) where the work belongs to one. At least one filter is required.',
+    'Search EU legislation, treaties, international agreements, preparatory acts, and Commission communications, reports, and staff working documents across the CELLAR corpus by document type, document or Official Journal publication date range, EuroVoc subject, author institution, and in-force status. Keyword matches English titles and CELEX strings only — there is no full-text body search. Corrigenda are excluded by default so primary acts fill the page (set include_corrigenda to include them). Returns a page of CELEX numbers, work URIs, type labels, dates, and titles, newest first, each flagged with is_consolidated and is_corrigendum, with legal bases and in_force where CELLAR records them, and with legislative procedures (reference and status) where the work belongs to one. At least one filter is required.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     keyword: z
@@ -515,65 +579,7 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
   inputAliases: { query: 'keyword' },
   output: z.object({
     documents: z
-      .array(
-        z
-          .object({
-            work_uri: z.string().describe('CELLAR work URI.'),
-            celex_number: z.string().describe('CELEX identifier.'),
-            is_consolidated: z.boolean().describe('True for a sector-0 consolidated version.'),
-            is_corrigendum: z
-              .boolean()
-              .describe(
-                'True for a CORRIGENDUM work (excluded unless include_corrigenda is true).',
-              ),
-            resource_type: z
-              .string()
-              .optional()
-              .describe('Document type label(s), comma-separated; absent if unrecorded.'),
-            publication_date: z
-              .string()
-              .optional()
-              .describe(
-                'First Official Journal publication (YYYY-MM-DD), returned when either publication bound is set.',
-              ),
-            date: z
-              .string()
-              .optional()
-              .describe(
-                `Document date (YYYY-MM-DD); absent if unrecorded or ${UNDATED_PLACEHOLDER} (sorts last).`,
-              ),
-            in_force: z
-              .boolean()
-              .optional()
-              .describe(
-                'Whether the act (or consolidated base act) is in force; false includes repealed, expired, or not yet in force. Absent when unrecorded; absent does not mean false. The in_force filter returns no consolidated text.',
-              ),
-            title: z.string().optional().describe('English title; absent if unrecorded.'),
-            procedures: z
-              .array(
-                z
-                  .object({
-                    reference: z
-                      .string()
-                      .describe(
-                        'Procedure reference (e.g. "2021/0106(COD)"), as CELLAR records it.',
-                      ),
-                    status: z
-                      .enum(PROCEDURE_STATUS_VALUES)
-                      .optional()
-                      .describe(
-                        'Procedure status ("adopted", "withdrawn", "pending", "not_adopted"); absent if unset or conflicting (not "pending").',
-                      ),
-                  })
-                  .describe('Interinstitutional procedure.'),
-              )
-              .optional()
-              .describe(
-                "Legislative procedures (sorted; base act's for consolidated texts). Absent if none or lookup failed; use eurlex_get_document for withdrawal_date and adopted_acts.",
-              ),
-          })
-          .describe('EU document summary.'),
-      )
+      .array(DOCUMENT_SUMMARY)
       .describe(
         'Newest publication first with a publication filter, otherwise newest document date first. CELEX ascending breaks ties.',
       ),
@@ -972,6 +978,7 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
   }`;
     // One sentinel row past the page, cut to CELLAR's sort window.
     const paging = `LIMIT ${windowedLimit(input.offset, pageLimit)} OFFSET ${input.offset}`;
+    const order = `ORDER BY DESC(${byPublication ? '?publicationDate' : '?docDate'})`;
 
     /**
      * Page-first form for a search with any date bound — the form #98 gave
@@ -985,7 +992,8 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
      * ceiling rewrites, so pageLimit stays the only clamp.
      *
      * The outer query joins the page's CELEX to their works for the type and title
-     * columns alone, and repeats no part of the match: a row's work URI, types, and
+     * columns alone. STR restores lexical order after regrouping, where Virtuoso
+     * can otherwise reshuffle long CELEX values tied on date. A row's work URI, types, and
      * title come from the resolution follow-up (#204), and its date from the
      * subquery's ?pageDate, so a document sorts where it was paged. Its aggregates
      * therefore group every work of the CELEX, not only the works matching the
@@ -1004,8 +1012,7 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
         ? `
 ${projection('?pageDate')}${byPublication ? ' (MIN(?pagePublication) AS ?publicationDate)' : ''} WHERE {
   {
-    SELECT ?celexNumber (SAMPLE(?date) AS ?pageDate)${byPublication ? ' (MIN(STR(?published)) AS ?pagePublication)' : ''} WHERE {
-      ?work cdm:resource_legal_id_celex ?celexNumber .
+    SELECT ?celexNumber (SAMPLE(?date) AS ?pageDate)${byPublication ? ' (MIN(STR(?published)) AS ?pagePublication)' : ''} WHERE { ?work cdm:resource_legal_id_celex ?celexNumber .
       ${guardedTypeClause}${publicationClause}
       OPTIONAL { ?work cdm:work_date_document ?date . }
       ${eurovocClause}
@@ -1018,7 +1025,7 @@ ${projection('?pageDate')}${byPublication ? ' (MIN(?pagePublication) AS ?publica
   ?work cdm:resource_legal_id_celex ?celexNumber .
   ${TYPE_COLUMN}
   ${titleColumn}
-} GROUP BY ?celexNumber ORDER BY DESC(${byPublication ? '?publicationDate' : '?docDate'}) ?celexNumber`
+} GROUP BY ?celexNumber ${order} STR(?celexNumber)`
         : `
 ${projection('?date')} WHERE {
   ?work cdm:resource_legal_id_celex ?celexNumber .
@@ -1031,7 +1038,7 @@ ${projection('?date')} WHERE {
   ${keywordClause}
   ${inForceClause}
   ${filters.join('\n  ')}
-} GROUP BY ?celexNumber ORDER BY DESC(?docDate) ?celexNumber ${paging}`;
+} GROUP BY ?celexNumber ${order} ?celexNumber ${paging}`;
 
     /**
      * How many concepts an exact-concept search leaves out, counted beside it. The answer
@@ -1048,9 +1055,9 @@ ${projection('?date')} WHERE {
      * title arm drops the unaccented spellings when they would take this search past
      * CELLAR's request limit (#240).
      */
-    const sparql = searchSparql(
-      keywordInput ? await keywordMatchPattern(svc, keywordInput, ctx, searchSparql) : '',
-    );
+    const keywordClause = keywordInput
+      ? await keywordMatchPattern(svc, keywordInput, ctx, searchSparql)
+      : '';
 
     const queryEcho = {
       ...(keywordInput ? { keyword: keywordInput } : {}),
@@ -1069,11 +1076,47 @@ ${projection('?date')} WHERE {
       ...(input.in_force !== undefined ? { in_force: input.in_force } : {}),
     };
 
-    const bindings = await withTimeoutAlternative(
+    /**
+     * A second request can reach a different replica. Count recent unidentified acts
+     * beside the already paged search, including when the page is empty. The outer
+     * sort restores the subselect's order across the UNION. Use STR here: Virtuoso
+     * can reorder long CELEX literals tied on date, moving the sentinel into the page.
+     */
+    const since = new Date(Date.now() - 30 * 86_400_000).toISOString().slice(0, 10);
+    const recent =
+      (!input.document_type || ['REG', 'DIR', 'DEC'].includes(input.document_type)) &&
+      (!dateTo || dateTo >= since) &&
+      (!publishedTo || publishedTo >= since);
+    const sparql = searchSparql(keywordClause);
+    const checked = recent
+      ? `SELECT * WHERE {
+  {${sparql}
+  } UNION {
+    SELECT (COUNT(DISTINCT ?candidate) AS ?incompleteActs) WHERE {
+      VALUES ?class { cdm:legislation_secondary }
+      ?candidate a ?class ;
+        <http://publications.europa.eu/ontology/cdm/cmr#lastModificationDate> ?changed .
+      FILTER(?changed >= bif:dateadd('day', -30, NOW()))
+      FILTER NOT EXISTS { ?candidate cdm:resource_legal_id_celex ?id }
+    } GROUP BY ?class
+  }
+} ${order} STR(?celex)`
+      : undefined;
+    const skipCheck =
+      checked !== undefined && sparqlRequestBytes(checked) > CELLAR_REQUEST_LIMIT_BYTES;
+    const response = await withTimeoutAlternative(
       ctx,
       narrowingHint,
-      svc.queryWithContinuation(sparql, ctx),
+      svc.queryWithContinuation(checked && !skipCheck ? checked : sparql, ctx),
     );
+    const count = response.find((row) => row.incompleteActs)?.incompleteActs?.value;
+    const incomplete = count !== undefined && count !== '0';
+    const loadingNotice = skipCheck
+      ? 'Recent loading gaps could not be checked within the CELLAR request limit.'
+      : incomplete
+        ? `This CELLAR server holds ${count} recently modified secondary legislation ${count === '1' ? 'work' : 'works'} without a CELEX. These cannot appear in a search. Results may be incomplete. Repeat the search later.`
+        : undefined;
+    const bindings = response.filter((row) => !row.incompleteActs);
     ctx.log.info('Document search', {
       keyword: input.keyword,
       documentType: input.document_type,
@@ -1089,7 +1132,7 @@ ${projection('?date')} WHERE {
      * searched by subject (#176). Bound each echoed value here and keep it whole in query_echo.
      */
     let emptyPageNotice: string | undefined;
-    if (bindings.length === 0 && input.offset === 0) {
+    if (bindings.length === 0 && input.offset === 0 && !incomplete) {
       const filterSummary = Object.entries(queryEcho)
         .map(([k, v]) => `${k}=${echoValue(String(v))}`)
         .join(', ');
@@ -1131,8 +1174,10 @@ ${projection('?date')} WHERE {
         unaccented.length > 0
           ? ` An unaccented ${OR_LIST.format(unaccented)} misses names spelled with accents: retry with the accented spelling if there is one (Société, not Societe).`
           : '';
-      emptyPageNotice = `No documents matched the search criteria (${filterSummary}). ${guidance}${accents}`;
-    } else if (bindings.length === 0) {
+      emptyPageNotice = skipCheck
+        ? `No rows returned for ${filterSummary}. Retry later for recent acts.${accents}`
+        : `No documents matched the search criteria (${filterSummary}). ${guidance}${accents}`;
+    } else if (bindings.length === 0 && input.offset > 0 && !incomplete) {
       emptyPageNotice = emptyOffsetNotice(input.offset);
     }
 
@@ -1165,18 +1210,7 @@ ${projection('?date')} WHERE {
         ? (columnValues(resolved.workRows, 'title').at(-1) ??
           columnValues(resolved.celexRows, 'title').at(-1))
         : CellarSparqlService.bindingValue(b, 'docTitle');
-      const doc: {
-        work_uri: string;
-        celex_number: string;
-        is_consolidated: boolean;
-        is_corrigendum: boolean;
-        resource_type?: string;
-        date?: string;
-        publication_date?: string;
-        in_force?: boolean;
-        title?: string;
-        procedures?: LegislativeProcedureSummary[];
-      } = {
+      const doc: z.infer<typeof DOCUMENT_SUMMARY> = {
         work_uri:
           resolved?.work ??
           CellarSparqlService.bindingValue(b, 'titledWork') ??
@@ -1197,32 +1231,34 @@ ${projection('?date')} WHERE {
       const inForce = resolved && readInForce(resolved.workRows);
       if (inForce !== undefined) doc.in_force = inForce;
       if (title) doc.title = title;
-      // #282: sector-6 case law belongs to no legislative procedure; a consolidated
-      // text reports its base act's procedures via ?baseWork when CELLAR links one.
+      // Both metadata reads follow the linked base act and skip sector-6 case law.
       const baseWork = resolved ? columnValues(resolved.workRows, 'baseWork')[0] : undefined;
-      const procedureWork = isCaseLawCelex(celexNumber) ? undefined : baseWork || doc.work_uri;
-      return { doc, procedureWork };
+      const actWork = isCaseLawCelex(celexNumber) ? undefined : baseWork || doc.work_uri;
+      return { doc, actWork };
     });
 
-    const procedureWorks = rowEntries
-      .map((entry) => entry.procedureWork)
-      .filter((work): work is string => Boolean(work));
-    const proceduresRead =
-      procedureWorks.length > 0
-        ? await fetchLegislativeProceduresBatch(svc, procedureWorks, ctx)
-        : undefined;
+    const actWorks = rowEntries.map((entry) => entry.actWork).filter((work) => work !== undefined);
+    const [proceduresRead, basesRead] = await Promise.all([
+      fetchLegislativeProceduresBatch(svc, actWorks, ctx),
+      fetchLegalBases(svc, actWorks, ctx),
+    ]);
     const partialProcedures: string[] = [];
-    if (proceduresRead?.kind === 'read') {
-      for (const { doc, procedureWork } of rowEntries) {
-        if (!procedureWork) continue;
-        if (proceduresRead.partialWorks.has(procedureWork))
-          partialProcedures.push(doc.celex_number);
-        const procedures = proceduresRead.proceduresByWork.get(procedureWork);
+    const partialBases: string[] = [];
+    for (const { doc, actWork } of rowEntries) {
+      if (actWork === undefined) continue;
+      if (proceduresRead.kind === 'read') {
+        if (proceduresRead.partialWorks.has(actWork)) partialProcedures.push(doc.celex_number);
+        const procedures = proceduresRead.proceduresByWork.get(actWork);
         if (procedures && procedures.length > 0) doc.procedures = procedures;
+      }
+      if (basesRead.kind === 'read') {
+        if (basesRead.partialWorks.has(actWork)) partialBases.push(doc.celex_number);
+        const bases = basesRead.basesByWork.get(actWork);
+        if (bases) doc.legal_basis = bases;
       }
     }
     const proceduresNotice =
-      proceduresRead?.kind === 'unread'
+      proceduresRead.kind === 'unread'
         ? 'Legislative procedures could not be read from CELLAR, so procedures is left out of these rows; retry, or inspect an act with eurlex_get_document.'
         : undefined;
     const documents = rowEntries.map((entry) => entry.doc);
@@ -1250,8 +1286,15 @@ ${projection('?date')} WHERE {
         : emptyPageNotice;
     const notice = [
       pageGuidance,
+      loadingNotice,
       leftOut,
       proceduresNotice,
+      basesRead.kind === 'unread'
+        ? 'Legal bases could not be read from CELLAR. Retry or inspect an act with eurlex_get_document.'
+        : undefined,
+      partialBases.length
+        ? `CELLAR returned incomplete legal basis metadata for ${partialBases.join(', ')}. Retry later for missing bases.`
+        : undefined,
       partialProcedures.length
         ? `CELLAR returned incomplete procedure metadata for ${partialProcedures.join(', ')}. Retry later for missing references.`
         : undefined,
@@ -1296,6 +1339,10 @@ ${projection('?date')} WHERE {
         lines.push(`**Published:** ${escapeMarkdownInline(doc.publication_date)}`);
       if (doc.in_force !== undefined) lines.push(`**In Force:** ${doc.in_force}`);
       if (doc.resource_type) lines.push(`**Type:** ${escapeMarkdownInline(doc.resource_type)}`);
+      if (doc.legal_basis)
+        lines.push(
+          `**Legal basis:** ${doc.legal_basis.map((basis) => escapeMarkdownInline(basis)).join(', ')}`,
+        );
       for (const procedure of doc.procedures ?? []) {
         const status = procedure.status ? ` — status: ${procedure.status}` : '';
         lines.push(`**Procedure:** ${escapeMarkdownInline(procedure.reference)}${status}`);

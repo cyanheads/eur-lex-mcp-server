@@ -79,6 +79,30 @@ describe('#296 newly published act partial SPARQL replica fallback (full-stack s
     initEurLexContentService({} as AppConfig, {} as StorageService, serverConfig);
 
     sparqlHandler = (query) => {
+      // Relation filters mention the same CELEX and type variables as metadata queries.
+      if (query.includes('SELECT ?relatedWork ')) {
+        const act = PARTIAL_ACTS.r2870;
+        if (!query.includes(`<${act.workUri}>`)) return sparqlJson([]);
+        if (query.includes('cdm:resource_legal_amends_resource_legal ?relatedWork')) {
+          return sparqlJson([
+            {
+              relatedWork: iri(act.amendsWorkUri),
+              direction: lit('outgoing'),
+              relatedCelexSample: lit('32023R0594'),
+            },
+          ]);
+        }
+        if (query.includes('cdm:resource_legal_based_on_resource_legal ?relatedWork')) {
+          return sparqlJson([
+            {
+              relatedWork: iri(act.legalBasisWorkUri),
+              direction: lit('outgoing'),
+              relatedCelexSample: lit('32016R0429'),
+            },
+          ]);
+        }
+        return sparqlJson([]);
+      }
       // GDPR full replica hit.
       if (query.includes('"32016R0679"^^xsd:string')) {
         return sparqlJson([
@@ -153,15 +177,6 @@ describe('#296 newly published act partial SPARQL replica fallback (full-stack s
         }
         if (query.includes('cdm:work_has_resource-type')) {
           return sparqlJson([PARTIAL_CORE_ROW_32026R2870]);
-        }
-        if (query.includes('cdm:resource_legal_amends_resource_legal ?relatedWork')) {
-          return sparqlJson([
-            {
-              relatedWork: iri(PARTIAL_ACTS.r2870.amendsWorkUri),
-              direction: lit('outgoing'),
-              relatedCelexSample: lit('32023R0594'),
-            },
-          ]);
         }
         if (query.includes('cdm:resource_legal_based_on_resource_legal')) {
           return sparqlJson([
@@ -337,6 +352,7 @@ describe('#296 newly published act partial SPARQL replica fallback (full-stack s
           `<NOTICE type="identifier"><URI><VALUE>${main}</VALUE><TYPE>cellar</TYPE></URI><SAMEAS><URI><VALUE>http://publications.europa.eu/resource/celex/${id}</VALUE><TYPE>celex</TYPE><IDENTIFIER>${id}</IDENTIFIER></URI></SAMEAS></NOTICE>`,
         );
       sparqlHandler = (q) => {
+        if (q.includes('SELECT ?relatedWork ')) return sparqlJson([]);
         if (q.includes('?hasAlias')) return sparqlJson([verified]);
         if (q.includes('GROUP BY ?celexNumber')) {
           return sparqlJson([
@@ -787,6 +803,10 @@ describe('#296 newly published act partial SPARQL replica fallback (full-stack s
       expect(relJson.relations).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ relation_type: 'amends', related_celex_number: '32023R0594' }),
+          expect.objectContaining({
+            relation_type: 'legal_basis',
+            related_celex_number: '32016R0429',
+          }),
         ]),
       );
     });
@@ -1435,7 +1455,8 @@ describe('#296 newly published act partial SPARQL replica fallback (full-stack s
         expect(json.notice).toMatch(/not finished loading/i);
         assertNoInternalKeys(json);
         expect(noticeRequests).toEqual([]);
-        expect(sparqlQueries).toHaveLength(7);
+        expect(sparqlQueries).toHaveLength(8);
+        expect(sparqlQueries.filter((q) => q.includes('?currentCelex'))).toHaveLength(1);
       },
     );
 

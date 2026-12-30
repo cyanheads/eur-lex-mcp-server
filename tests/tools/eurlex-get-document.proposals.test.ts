@@ -29,6 +29,16 @@ async function check(records: unknown[] | Response) {
       return rows([{ ownCelex: literal('32024R1689'), proposalLink: literal('urn:proposal') }]);
     if (q.includes('SELECT DISTINCT ?proposal ')) {
       expect(q).not.toContain('dossier_contains_work');
+      const projection = q.split('SELECT DISTINCT ?proposal ')[1]?.split('WHERE')[0];
+      for (const field of [
+        'procedureRef',
+        '_procedureType',
+        '_procedureAlias',
+        '_dossierType',
+        '_dossierAlias',
+      ]) {
+        expect(projection).toContain(`?${field}`);
+      }
       return records instanceof Response ? records : rows(records);
     }
     return rows([]);
@@ -61,6 +71,40 @@ it('states the evidence for PC and JC proposals without inferring an outcome fro
     expect(surface).not.toMatch(/52009AP0281|52025PC0836|52007PC0752/);
   }
 });
+it('keeps complete procedures, unrelated dossiers and proposals without a dossier', async () => {
+  for (const surface of await check([
+    {
+      ...proposal('52025PC1023'),
+      procedureRef: literal('2025/0404/COD'),
+      _procedureType: literal('urn:type'),
+    },
+    {
+      ...proposal('52026PC1184'),
+      _dossierType: literal('urn:type'),
+      _dossierAlias: literal('urn:other'),
+    },
+    proposal('52026JC0001'),
+  ])) {
+    for (const id of ['52025PC1023', '52026PC1184', '52026JC0001']) expect(surface).toContain(id);
+    expect(surface).not.toContain('incomplete amendment proposal');
+  }
+});
+
+it.each(['_procedureType', '_procedureAlias', '_dossierType'])(
+  'discloses a missing reference with %s despite a zero flag',
+  async (key) => {
+    for (const surface of await check([
+      proposal('52026PC1184'),
+      { ...proposal('52026PC1184'), [key]: literal('urn:evidence'), _partial: literal('0') },
+      proposal('52025PC1023'),
+    ])) {
+      expect(surface).toContain('incomplete amendment proposal');
+      expect(surface).not.toContain('52026PC1184');
+      expect(surface).toContain('52025PC1023');
+    }
+  },
+);
+
 it('discloses missing evidence and failed reads instead of claiming an absent outcome', async () => {
   for (const records of [
     [],

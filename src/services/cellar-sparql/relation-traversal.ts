@@ -7,6 +7,7 @@
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
+import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { isCaseLawCelex } from '@/services/eurlex-content/act-structure.js';
 import { type ArticleFilter, articleLocationPattern } from './article-designator.js';
 import { type CaseLawFacts, fetchCaseLawFacts } from './case-law-facts.js';
@@ -22,6 +23,7 @@ import {
   escapeSparqlLiteral,
   isSafeSparqlIri,
 } from './eli-resolution.js';
+import { INCOMPLETE_WORK, incompleteWorksNotice, withIncompleteWorks } from './incomplete-works.js';
 import type { CelexSector } from './keyword-match.js';
 import { citedReference, partialDossierPattern } from './legislative-procedures.js';
 import { ACTION_VALUES, CASE_ACTIONS, readRulings } from './lodged-case.js';
@@ -57,6 +59,8 @@ export const RELATION_TYPES = [
   'declared_void_by',
   'declares_invalid',
   'declared_invalid_by',
+  'declares_valid',
+  'declared_valid_by',
   'confirms',
   'confirmed_by',
   'corrects',
@@ -142,8 +146,7 @@ const MEMBERSHIP =
  *    implements; `adopted_by` is its incoming side, the act that adopted this work.
  *    Like `basis_for`, both are unfiltered: callers tell targets apart by CELEX.
  *
- * Three case-law outcomes pair the same way (#237), each predicate's subject a ruling
- * and none of their inverse predicates carrying a triple:
+ * Case-law outcomes pair the same way (#237, #325), each predicate's subject a ruling:
  *  - `declares_void` is the outgoing side of `…case-law_declares_void…`: the act a
  *    ruling annuls or the ruling it sets aside; `declared_void_by` is its incoming side.
  *  - `declares_invalid` is the outgoing side of
@@ -152,6 +155,8 @@ const MEMBERSHIP =
  *    170 is also a `declares_void` edge, 2026-12-18); `declared_invalid_by` is its
  *    incoming side. Annulment and invalidity stay distinguishable, as explicit and
  *    implicit repeal do.
+ *  - `declares_valid` and its inverse `declared_valid_by` record validity on the
+ *    grounds examined. A ruling can invalidate a different provision of the same act.
  *  - `confirms` is the outgoing side of `…case-law_confirms…`: the work a ruling leaves
  *    standing by dismissing an action or appeal against it, as unfounded or
  *    inadmissible; `confirmed_by` is its incoming side.
@@ -169,7 +174,7 @@ const MEMBERSHIP =
  * ({@link locationAxiom}) naming a provision of the edge's object: amendment,
  * explicit and implicit repeal, interpretation, and adoption (2026-10-24: 203,244,
  * 978, 1,156, 19,539, and 4 axioms), and annulment, invalidity, and confirmation
- * (2026-12-18: 300, 151, and 864). Citation, legal basis, consolidation, and national
+ * (2026-12-18: 300, 151, and 864), as well as validity. Citation, legal basis, consolidation, and national
  * transposition carry none, so their rows never read provisions; a citation edge carries
  * its own annotation instead, read by {@link readCitations}. Correction is not
  * annotated either: 78 of its 29,722 axioms record a location, and that location is in
@@ -257,6 +262,16 @@ const RELATION_SPECS: Record<
     direction: 'incoming',
     annotated: true,
   },
+  declares_valid: {
+    predicate: 'cdm:case-law_declares_valid_resource_legal',
+    direction: 'outgoing',
+    annotated: true,
+  },
+  declared_valid_by: {
+    predicate: 'cdm:case-law_declares_valid_resource_legal',
+    direction: 'incoming',
+    annotated: true,
+  },
   confirms: {
     predicate: 'cdm:case-law_confirms_resource_legal',
     direction: 'outgoing',
@@ -281,6 +296,8 @@ const RELATION_SPECS: Record<
  * type outside this set, ends the call when CELLAR does not return it.
  */
 const BEST_EFFORT_TYPES: ReadonlySet<RelationType> = new Set([
+  'declares_valid',
+  'declared_valid_by',
   'lodged_case',
   'proposes_to_amend',
   'amendment_proposed_by',
@@ -288,13 +305,15 @@ const BEST_EFFORT_TYPES: ReadonlySet<RelationType> = new Set([
 ]);
 
 /**
- * How long a best-effort type's page query may take, every attempt together. On the acts
- * with the most rows each type answers in under 1.5 s (2026-12-29); the outlier is
- * `procedure_documents` on 52009DC0665, whose 292 dossiers are the most of any work in
- * CELLAR, at 7.8 and 10.5 s. A type that hangs leaves its follow-ups the rest of the
- * call's budget.
+ * Bound all attempts together, leaving time for follow-ups. The 292 dossiers of
+ * 52009DC0665 took up to 10.5 s for `procedure_documents` (2026-12-29).
  */
 const BEST_EFFORT_TYPE_TIMEOUT_MS = 15_000;
+
+/** A stalled validity lookup must leave time to read the other relations' provisions. */
+function validityTimeoutMs(remainingMs: number): number {
+  return Math.min(BEST_EFFORT_TYPE_TIMEOUT_MS, Math.ceil(remainingMs / 2));
+}
 
 /** True when `type` reads incoming edges or membership in the source's dossiers. */
 export function readsIncoming(type: RelationType): boolean {
@@ -734,6 +753,7 @@ function buildRelationQuery(
   const measureDateBlocks = includeMeasureDates
     ? `\n  ${measureDateOptional('?relatedWork', JOURNAL_DATE_PREDICATE, '?publicationDate')}\n  ${measureDateOptional('?relatedWork', NOTIFICATION_DATE_PREDICATE, '?notificationDate')}`
     : '';
+  const order = 'ORDER BY ?direction DESC(?relatedDateMax) ?relatedWork';
   const result = `SELECT ?relatedWork ?relatedCelexSample ?direction ?relatedDateMax${recorded} (MAX(STR(?relatedTitle)) AS ?relatedTitleMax)${measureDateProjection} WHERE {
   ${page}
   OPTIONAL {
@@ -741,12 +761,31 @@ function buildRelationQuery(
     ?relatedExpr cdm:expression_uses_language <${ENG_LANGUAGE_URI}> .
     ?relatedExpr cdm:expression_title ?relatedTitle .
   }${measureDateBlocks}
-} GROUP BY ?relatedWork ?relatedCelexSample ?direction ?relatedDateMax${recorded} ORDER BY ?direction DESC(?relatedDateMax) ?relatedWork`;
-  if (!members) return result;
+} GROUP BY ?relatedWork ?relatedCelexSample ?direction ?relatedDateMax${recorded} ${order}`;
+  if (!members) {
+    // These edges can only lead to case notices, consolidations, or national measures.
+    if (actions || spec.predicate === CONSOLIDATION_BASE_PREDICATE || includeMeasureDates)
+      return result;
+    // An unidentified work may also lack its provision annotations. Check the
+    // relation before article and sector filters, without inferring either match.
+    const incompleteEdge = (direction: 'incoming' | 'outgoing') => {
+      const acrossVersions = direction === 'incoming' && versions;
+      const term = acrossVersions ? VERSION_WORK : `<${workUri}>`;
+      const [from, to] = edgeEnds(term, '?incompleteWork', direction);
+      return `${acrossVersions ? versionValues(acrossVersions) : ''} ${from} ${spec.predicate} ${to} .`;
+    };
+    const edge =
+      spec.direction === 'both'
+        ? `{ ${incompleteEdge('outgoing')} } UNION { ${incompleteEdge('incoming')} }`
+        : incompleteEdge(spec.direction);
+    return `${withIncompleteWorks(result, `${edge} ?incompleteWork a cdm:legislation_secondary .`)} ${order}`;
+  }
   // Expand references only after paging by work. A shared work can have hundreds
   // of references (past Virtuoso's GROUP_CONCAT limit). The second arm warns
   // about incomplete dossiers independently of the requested page and sectors.
   const source = versions ? versionValues(versions) : `VALUES ${VERSION_WORK} { <${workUri}> }`;
+  // The four-version VALUES block recurs in each unpaged arm. Drop indentation
+  // here so even maximum-length work IRIs fit CELLAR's request limit.
   return `SELECT * WHERE {
     {
       { ${result} }
@@ -764,7 +803,18 @@ function buildRelationQuery(
         FILTER(?_partial = 1)
       }
     }
-  } ORDER BY DESC(?relatedDateMax) ?relatedWork`;
+    UNION
+    {
+      SELECT DISTINCT ?incompleteWork WHERE {
+        ${source}
+        ${VERSION_WORK} ${MEMBERSHIP} ?d .
+        ?d cdm:dossier_contains_work ?incompleteWork ; cdm:procedure_code_interinstitutional_reference_procedure ?ref .
+        ?incompleteWork a cdm:legislation_secondary .
+        FILTER(?incompleteWork != ${VERSION_WORK})
+        ${INCOMPLETE_WORK}
+      }
+    }
+  } ORDER BY DESC(?relatedDateMax) ?relatedWork`.replace(/\n +/g, '\n');
 }
 
 /**
@@ -1352,15 +1402,32 @@ export async function traverseRelations(
   const unreadTypes: RelationType[] = [];
   /** A type's page rows, or none and an entry in `unreadTypes` for a best-effort one. */
   const readPage = async (type: RelationType, query: string): Promise<SparqlBinding[]> => {
-    if (!options.bestEffort || !BEST_EFFORT_TYPES.has(type)) {
-      return svc.queryWithContinuation(query, ctx);
-    }
+    const optional = options.bestEffort && BEST_EFFORT_TYPES.has(type);
     try {
       // `query`, whose deadline ends the whole retry ladder. The page's LIMITs, sentinel
       // row included, sit in its subselects, which neither method rewrites.
-      return await svc.query(query, ctx, { timeoutMs: BEST_EFFORT_TYPE_TIMEOUT_MS });
+      const timeoutMs =
+        type === 'declares_valid' || type === 'declared_valid_by'
+          ? validityTimeoutMs
+          : BEST_EFFORT_TYPE_TIMEOUT_MS;
+      const rows = optional
+        ? await svc.query(query, ctx, { timeoutMs })
+        : await svc.queryWithContinuation(query, ctx);
+      if (
+        rows.some(
+          (row) =>
+            !row.relatedWork?.value &&
+            !row.incompleteWork?.value &&
+            !(type === 'procedure_documents' && row._partial),
+        )
+      ) {
+        throw serviceUnavailable('CELLAR returned a relation without a related work.', {
+          reason: 'sparql_unavailable',
+        });
+      }
+      return rows;
     } catch (error) {
-      if (!isDegradableCellarError(error, ctx.signal)) throw error;
+      if (!optional || !isDegradableCellarError(error, ctx.signal)) throw error;
       ctx.log.warning('Relation type not returned; page returned without it', {
         relationType: type,
         error: error.message,
@@ -1449,6 +1516,8 @@ export async function traverseRelations(
     const fetchedByDirection = new Map<'outgoing' | 'incoming', number>();
     const seenForType = new Set<string>();
     const members = new Map<string, { refs: Set<string>; types: Set<string> }>();
+    const incomplete = incompleteWorksNotice(type, bindings);
+    if (incomplete) graphNotices.push(incomplete);
     if (type === 'procedure_documents') {
       for (const b of bindings) {
         const work = CellarSparqlService.bindingValue(b, 'relatedWork');
@@ -1460,18 +1529,16 @@ export async function traverseRelations(
         if (resource) fields.types.add(resource);
         members.set(work, fields);
       }
-      if (bindings.some((b) => CellarSparqlService.bindingValue(b, '_partial') === '1'))
+      // Only the filtered UNION arm binds _partial. Virtuoso can project 0 even after filtering for 1.
+      if (bindings.some((b) => b._partial && !b.relatedWork))
         graphNotices.push(
           'CELLAR is missing a dossier reference. The procedure_documents page may be incomplete even when empty. Retry to check.',
         );
     }
     for (const b of bindings) {
-      const relatedWorkUri = CellarSparqlService.bindingValue(b, 'relatedWork') ?? '';
-      if (
-        type === 'procedure_documents' &&
-        (!relatedWorkUri || seenForType.has(`incoming|${relatedWorkUri}`))
-      )
-        continue;
+      const relatedWorkUri = CellarSparqlService.bindingValue(b, 'relatedWork');
+      if (!relatedWorkUri || b.incompleteWork) continue;
+      if (type === 'procedure_documents' && seenForType.has(`incoming|${relatedWorkUri}`)) continue;
       const direction =
         CellarSparqlService.bindingValue(b, 'direction') === 'incoming' ? 'incoming' : 'outgoing';
       fetchedByDirection.set(direction, (fetchedByDirection.get(direction) ?? 0) + 1);

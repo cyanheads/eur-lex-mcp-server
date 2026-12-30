@@ -54,9 +54,9 @@ import {
 } from '../fixtures/eurlex-legacy-act.js';
 import {
   bestCpuMs,
-  CPU_TIMED_TEST_TIMEOUT_MS,
   expectLinearReads,
   expectLinearScaling,
+  SYNC_CPU_TEST_TIMEOUT_MS,
 } from '../helpers/cpu-time.js';
 import { htmlToMarkdown } from '../helpers/markdown.js';
 
@@ -480,7 +480,7 @@ describe('parseActStructure', () => {
     it.each(Object.entries(ADVERSARIAL))(
       '%s',
       (_label, build) => expectLinearParse(build),
-      CPU_TIMED_TEST_TIMEOUT_MS,
+      SYNC_CPU_TEST_TIMEOUT_MS,
     );
   });
 
@@ -557,7 +557,7 @@ describe('parseActStructure', () => {
     it.each(Object.entries(ADVERSARIAL_ARTICLES))(
       'stays linear on %s',
       (_label, build) => expectLinearParse(build),
-      CPU_TIMED_TEST_TIMEOUT_MS,
+      SYNC_CPU_TEST_TIMEOUT_MS,
     );
   });
 });
@@ -951,7 +951,7 @@ describe('headings in every EUR-Lex language (#107)', () => {
         return () => extractSections(hu, headings, { articles }, 'HU');
       }, 40);
     },
-    CPU_TIMED_TEST_TIMEOUT_MS,
+    SYNC_CPU_TEST_TIMEOUT_MS,
   );
 
   it('reads Greek capital iota and chi as the Roman numerals they stand in for', () => {
@@ -1189,7 +1189,7 @@ describe('headings in every EUR-Lex language (#107)', () => {
         const text = build(n);
         return () => parseActStructure(text, format, language);
       }, 40),
-    CPU_TIMED_TEST_TIMEOUT_MS,
+    SYNC_CPU_TEST_TIMEOUT_MS,
   );
 });
 
@@ -1463,7 +1463,7 @@ describe('quoted amending text is not the act’s own structure (#106)', () => {
         const html = buildHtml?.(n);
         return () => parseActStructure(text, format, 'EN', html);
       }, 40),
-    CPU_TIMED_TEST_TIMEOUT_MS,
+    SYNC_CPU_TEST_TIMEOUT_MS,
   );
 
   it('applies in the served language (#107): a German amending act', () => {
@@ -1647,7 +1647,7 @@ describe('html bodies written on one line (#126)', () => {
         const text = build(n);
         return () => parseActStructure(text, 'html', 'EN');
       }, 40),
-    CPU_TIMED_TEST_TIMEOUT_MS,
+    SYNC_CPU_TEST_TIMEOUT_MS,
   );
 });
 
@@ -2083,7 +2083,7 @@ describe('where an act’s sections stop (#153)', () => {
         const [content, format, source] = body(n);
         return () => readActStructure(content, format, 'EN', source);
       }),
-    CPU_TIMED_TEST_TIMEOUT_MS,
+    SYNC_CPU_TEST_TIMEOUT_MS,
   );
 });
 
@@ -2215,7 +2215,7 @@ describe('headings inside an annex are not the act’s own (#157)', () => {
         const [content, format] = body(n);
         return () => parseActStructure(content, format, 'EN');
       }),
-    CPU_TIMED_TEST_TIMEOUT_MS,
+    SYNC_CPU_TEST_TIMEOUT_MS,
   );
 });
 
@@ -2382,7 +2382,7 @@ describe('a lone unnumbered annex is selected as "ANNEX" (#156)', () => {
         return () => extractSections(html, headings, { annexes }, 'DE');
       });
     },
-    CPU_TIMED_TEST_TIMEOUT_MS,
+    SYNC_CPU_TEST_TIMEOUT_MS,
   );
 });
 
@@ -2771,6 +2771,38 @@ describe('marked guidance (#309)', () => {
     }
   });
 
+  it('keeps Word objectives out of the marked recitals of a proposal (#320)', () => {
+    const html = [
+      '<p class="li Point1"><span class="num">(1)</span><span>improve governance</span></p>',
+      '<p>Whereas:</p>',
+      '<p class="li ManualConsidrant">',
+      '<span class="num"><span>(1)</span></span><span>The Union is founded</span></p>',
+      '<p class="li ManualConsidrant"><span class="num">(2)</span><span>A high level</span></p>',
+      '<p>Article 1</p><p>Scope</p>',
+    ].join('\n');
+    for (const { labels, select } of readBoth('52022PC0071', html)) {
+      expect(labels).toEqual(['Recital 1', 'Recital 2', 'Article 1']);
+      const first = select({ recitals: '1' });
+      expect(first.text).toContain('The Union is founded');
+      expect(first.text).not.toContain('improve governance');
+      expect(select({ recitals: '2' }).text).toContain('A high level');
+    }
+  });
+
+  it('excludes notes before and after headings without a paragraph landmark (#321)', () => {
+    const html = [
+      '<hr class="oj-note"/><p class="oj-note">(1) A footnote.</p>',
+      '<p class="oj-ti-grseq-1">Recommendation 1</p>',
+      '<p class="oj-normal">Measure.</p>',
+      '<hr class="oj-note"/><p class="oj-note">(1) Another footnote.</p>',
+    ].join('\n');
+    for (const { labels, select } of readBoth('32012B0570', html)) {
+      expect(labels).toEqual(['Recommendation 1']);
+      expect(select({ recitals: '1' }).missed).toEqual(['Recital 1']);
+      expect(select({ headings: '1' }).text).not.toContain('footnote');
+    }
+  });
+
   it('reads no recital from notes that stand before the first marked heading', () => {
     const html = [
       row('1.', 'First remark.'),
@@ -2803,7 +2835,7 @@ describe('marked guidance (#309)', () => {
           return () => readDocumentStructure('52012XC0605(01)', body, format, 'EN', html);
         }, 2_000);
     },
-    CPU_TIMED_TEST_TIMEOUT_MS,
+    SYNC_CPU_TEST_TIMEOUT_MS,
   );
 
   describe('recitals of a recommendation with marked headings', () => {
@@ -2857,6 +2889,50 @@ describe('marked guidance (#309)', () => {
 describe('selector combinations (#305)', () => {
   const body = 'Article 5\nFive\nArticle 6\nSix\nArticle 7\nSeven\nANNEX III\nForm';
   const h = parseActStructure(body, 'markdown', 'EN');
+  it.each(EURLEX_LANGUAGES)('checks both orders of field keywords in %s (#319)', (language) => {
+    const forms = AI_ACT_HEADINGS[language];
+    const html = actHtml(forms);
+    const headings = parseActStructure(html, 'html', language);
+    const read = (selectors: SectionSelectors) =>
+      extractSections(html, headings, selectors, language);
+    expect(read({ articles: forms.annex1 }).matched).toEqual([]);
+    expect(read({ articles: forms.annex1 }).fieldHints?.[0]).toContain('select.annexes');
+    expect(read({ annexes: forms.article1 }).fieldHints?.[0]).toContain('select.articles');
+    expect(read({ articles: forms.section1 }).fieldHints?.[0]).toContain('enclosing chapter');
+    expect(read({ annexes: forms.annex1 }).matched).toEqual(['ANNEX I']);
+  });
+
+  it.each(['chapters', 'recitals', 'annexes', 'headings', 'paragraphs'] as const)(
+    'directs Article 6 out of %s (#319)',
+    (field) => {
+      const result = extractSections(body, h, { [field]: 'Article 6' }, 'EN');
+      expect(result.missed).toEqual([`select.${field}: Article 6`]);
+      expect(result.fieldHints?.[0]).toContain('select.articles');
+    },
+  );
+  it.each([
+    '6(2) and Annex III',
+    '6, Annex III',
+    '6, Annex 5–7',
+    '6, 5 to Annex 7',
+    '6, 5 to Annex 7(2)',
+  ])('rejects the conflicting citation in %s without dropping its sibling (#319)', (articles) => {
+    const result = extractSections(body, h, { articles }, 'EN');
+    expect(result.matched).toEqual(['Article 6']);
+    expect(result.missed).toHaveLength(1);
+    expect(result.missed[0]).toContain('Annex');
+    expect(result.fieldHints?.[0]).toContain('select.annexes');
+  });
+  it('keeps a paragraph attached to its article and an annex in its own field (#319)', () => {
+    const selected = extractSections(
+      body,
+      h,
+      { articles: 'Article 6, Paragraph 1', annexes: 'Annex III' },
+      'EN',
+    );
+    expect(selected.matched).toEqual(['Article 6', 'ANNEX III']);
+    expect(selected.pinpoints).toEqual(['For "6 Paragraph 1", selected the whole Article 6.']);
+  });
   it('combines aliases, repeated kind words, wrapped endpoints, and nested points', () => {
     const select = readSelectorString('Art. 5 to Article 7 and 6(1)(f)');
     expect(select).toBeDefined();
@@ -2945,7 +3021,21 @@ describe('selector combinations (#305)', () => {
         const text = build(n);
         return () => readEverywhere(text);
       }, 2_000),
-    CPU_TIMED_TEST_TIMEOUT_MS,
+    SYNC_CPU_TEST_TIMEOUT_MS,
+  );
+
+  it.each<[string, (n: number) => string]>([
+    ['a conflicting prefix and a long number', (n) => `Annex ${'1'.repeat(n)}`],
+    ['a conflicting suffix after a line break', (n) => `${'§1 x'.repeat(n / 4)}\nAnnex`],
+    ['a conflicting prefix beside blank lines', (n) => `Annex${'  \r\n'.repeat(n / 4)}1`],
+  ])(
+    'checks selector field conflicts in linear CPU time (#319): %s',
+    (_label, build) =>
+      expectLinearReads((n) => {
+        const articles = build(n);
+        return () => extractSections(body, h, { articles }, 'EN');
+      }),
+    SYNC_CPU_TEST_TIMEOUT_MS,
   );
 
   describe('citation forms', () => {
@@ -3252,7 +3342,7 @@ describe('a select sent as one string (#195)', () => {
         const text = build(n);
         return () => readSelectorString(text);
       }),
-    CPU_TIMED_TEST_TIMEOUT_MS,
+    SYNC_CPU_TEST_TIMEOUT_MS,
   );
 });
 
@@ -3682,7 +3772,7 @@ describe('heading title extraction: tables, amendment markers, untitled articles
           const [content, format] = build(n);
           return () => parseActStructure(content, format, 'EN');
         }),
-      CPU_TIMED_TEST_TIMEOUT_MS,
+      SYNC_CPU_TEST_TIMEOUT_MS,
     );
   });
 });
@@ -4372,7 +4462,7 @@ describe('subdivision IDs, inserted articles, lettered divisions, and two-line h
           const [content, format, lang] = build(n);
           return () => parseActStructure(content, format, lang);
         }),
-      CPU_TIMED_TEST_TIMEOUT_MS,
+      SYNC_CPU_TEST_TIMEOUT_MS,
     );
   });
 });
@@ -4760,7 +4850,7 @@ describe('Formex DELETED spans, XML annexes, and duplicate select headings (#269
           const xml = build(n);
           return () => readActStructure(xml, 'xml', 'EN');
         }),
-      CPU_TIMED_TEST_TIMEOUT_MS,
+      SYNC_CPU_TEST_TIMEOUT_MS,
     );
   });
 });
@@ -5171,7 +5261,7 @@ describe('HTML eli-title subtitles, multi-line inline tags, annex-index containe
           const html = build(n);
           return () => parseActStructure(html, 'html', 'EN');
         }),
-      CPU_TIMED_TEST_TIMEOUT_MS,
+      SYNC_CPU_TEST_TIMEOUT_MS,
     );
   });
 });
@@ -5942,7 +6032,7 @@ describe('separated lettered divisions, Greek Milesian & Bulgarian suffixes, Dut
           const [content, format, lang] = build(n);
           return () => parseActStructure(content, format, lang);
         }),
-      CPU_TIMED_TEST_TIMEOUT_MS,
+      SYNC_CPU_TEST_TIMEOUT_MS,
     );
 
     it.each<[string, (n: number) => string]>([
@@ -5961,7 +6051,7 @@ describe('separated lettered divisions, Greek Milesian & Bulgarian suffixes, Dut
           return () => extractSections(md, headings, { annexes: token }, 'EN');
         });
       },
-      CPU_TIMED_TEST_TIMEOUT_MS,
+      SYNC_CPU_TEST_TIMEOUT_MS,
     );
   });
 });
@@ -6063,7 +6153,7 @@ describe('verify fix round: Roman ranges, Greek/Bulgarian single-letter annexes,
         const html = `<html><body><div class="eli-container" id="anx_I"><p class="oj-doc-ti">ANNEX I ${'(1) '.repeat(Math.floor(n / 4))}(${'1'.repeat(16)}</p></div></body></html>`;
         return () => parseActStructure(html, 'html', 'EN');
       }),
-    CPU_TIMED_TEST_TIMEOUT_MS,
+    SYNC_CPU_TEST_TIMEOUT_MS,
   );
 });
 
