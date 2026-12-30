@@ -126,7 +126,7 @@ const ServerConfigSchema = z.object({
     .default('http://publications.europa.eu/webapi/rdf/sparql')
     .describe('CELLAR SPARQL endpoint URL'),
   sparqlQueryTimeoutMs: z.coerce.number().int().positive().default(55_000)
-    .describe('Client-side timeout for SPARQL requests in milliseconds'),
+    .describe('Separate time budgets in milliseconds for SPARQL queries and document body requests'),
   maxSparqlResults: z.coerce.number().int().positive().max(100).default(100)
     .describe('Enforced ceiling on LIMIT in generated SPARQL queries'),
 });
@@ -241,12 +241,15 @@ src/
       case-law-facts.ts                 # The case-law facts a caller selects (countries, procedure types, subjects, procedure languages, appeals, and the rulings that declared it void or confirmed it): one UNION arm per fact from a per-fact table
       cdm-labels.ts                     # CDM authority URI → label maps, case-law procedure/outcome tables and subject matcher, case-law title parser
       citation-annotations.ts           # Places a citation is made from and to: the cites article filter and follow-up read
+      consolidation-fields.ts           # Current version and supersession for the served CELEX
       corrigenda.ts                     # Corrigenda correcting a work: CELEX, date, and expression languages, read best-effort for eurlex_get_document
       eli-resolution.ts                 # ELI → work resolution, CELEX/ELI/work-URI normalizers, case-number grammar, SPARQL-safety and input-validity primitives
       eurovoc-hierarchy.ts              # EuroVoc narrower-concept match and count, and the broader concepts and narrower counts of a page of concepts
       held-celex.ts                     # The CELEX CELLAR holds one numbering convention away from a CELEX that names no work, and the not_found naming them
       in-force.ts                       # CELLAR's in-force flag of a resolved work, a consolidated text's read from its base act
+      incomplete-works.ts               # Same-response evidence for linked works missing both CELEX and date
       keyword-match.ts                  # Keyword title phrase and its unaccented spellings, NFC reading, empty-page accent test, EuroVoc dash fold, CELEX arm by keyword shape, CELEX sectors and type codes
+      legal-bases.ts                    # Batched legal basis and incomplete-source checks for search rows
       legislation-summaries.ts          # Current summaries of an act, covered acts and obsolescence of a summary
       legislative-procedures.ts         # Interinstitutional procedures of an act: reference, status, withdrawal date, and the acts produced
       joined-case.ts                    # Case aliases and joins shared by notices and case searches

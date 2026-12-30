@@ -1,6 +1,6 @@
 # eur-lex-mcp-server - Directory Structure
 
-Generated on: 2026-12-29 15:03:08
+Generated on: 2026-12-30 03:32:40
 
 ```text
 eur-lex-mcp-server/
@@ -198,13 +198,16 @@ eur-lex-mcp-server/
 │   │   │   ├── cellar-read.ts
 │   │   │   ├── cellar-sparql-service.ts
 │   │   │   ├── citation-annotations.ts
+│   │   │   ├── consolidation-fields.ts
 │   │   │   ├── corrigenda.ts
 │   │   │   ├── eli-resolution.ts
 │   │   │   ├── eurovoc-hierarchy.ts
 │   │   │   ├── held-celex.ts
 │   │   │   ├── in-force.ts
+│   │   │   ├── incomplete-works.ts
 │   │   │   ├── joined-case.ts
 │   │   │   ├── keyword-match.ts
+│   │   │   ├── legal-bases.ts
 │   │   │   ├── legislation-summaries.ts
 │   │   │   ├── legislative-procedures.ts
 │   │   │   ├── lodged-case.ts
@@ -286,6 +289,7 @@ eur-lex-mcp-server/
 │   │   ├── image-markers.test.ts
 │   │   ├── in-force.test.ts
 │   │   ├── keyword-match.test.ts
+│   │   ├── legal-bases.test.ts
 │   │   ├── legislative-procedures.test.ts
 │   │   ├── markdown-tables.test.ts
 │   │   ├── oj-reference.test.ts

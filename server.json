@@ -37,7 +37,7 @@
         },
         {
           "name": "SPARQL_QUERY_TIMEOUT_MS",
-          "description": "Client-side timeout for SPARQL requests in milliseconds.",
+          "description": "Separate time budgets in milliseconds for SPARQL queries and document body requests, including retries and fallback.",
           "format": "string",
           "isRequired": false,
           "default": "55000"
@@ -131,7 +131,7 @@
         },
         {
           "name": "SPARQL_QUERY_TIMEOUT_MS",
-          "description": "Client-side timeout for SPARQL requests in milliseconds.",
+          "description": "Separate time budgets in milliseconds for SPARQL queries and document body requests, including retries and fallback.",
           "format": "string",
           "isRequired": false,
           "default": "55000"

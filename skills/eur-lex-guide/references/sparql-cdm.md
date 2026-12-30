@@ -49,6 +49,7 @@ CELLAR stores most relations one way only. The reverse-named predicates (`…ame
 | Consolidated texts of `?act` | `?cons cdm:act_consolidated_based_on_resource_legal ?act ; cdm:act_consolidated_date ?asOf` |
 | Corrigenda of `?act` | `?corr cdm:resource_legal_corrects_resource_legal ?act`: the corrigendum is the subject, and the inverse predicate carries no triples |
 | What a ruling set aside, annulled, invalidated, or confirmed | `?ruling cdm:case-law_declares_void_resource_legal ?target` (an act annulled or a ruling set aside) · `?ruling cdm:case-law_declares_void_by_preliminary_ruling_resource_legal ?act` (an act a preliminary ruling declares invalid) · `?ruling cdm:case-law_confirms_resource_legal ?target` (an action or appeal dismissed); forward only, the inverses carry no triples |
+| Acts upheld on the grounds examined | `?ruling cdm:case-law_declares_valid_resource_legal ?act` · check the annotated provisions and the ruling for the scope of the finding |
 | Appeals against `?ruling` | `?ruling cdm:case-law_subject_to_appeal_in_case_court ?appeal`: the object is a `cdm:case_court` dossier with an `owl:sameAs` alias under `resource/case/`, or a bare case URI; the case number is in that URI, with suffixes as recorded (`P`, `P-OST`, `P(I)`, `P-RENV-RX`, `OST`, or none) |
 | Rulings interpreting `?act` | `?ruling cdm:case-law_interpretes_resource_legal ?act`. For a treaty provision, query all four version works (`VALUES ?act { … }`), since rulings sit mostly on the 2007 and 2008 versions |
 | Legal basis of `?act` | `?act cdm:resource_legal_based_on_resource_legal ?basis` |
@@ -70,7 +71,7 @@ A consolidated text records no in-force flag, subjects, or legal basis of its ow
 
 ## Provisions an edge targets
 
-Amendment, repeal, interpretation, adoption, annulment, invalidity, and confirmation edges are reified as `owl:Axiom`s that name the provision of the edge's object:
+Amendment, repeal, interpretation, adoption, annulment, validity, invalidity, and confirmation edges are reified as `owl:Axiom`s that name the provision of the edge's object:
 
 ```sparql
 ?ax owl:annotatedSource ?ruling ;
