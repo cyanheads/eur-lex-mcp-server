@@ -7,7 +7,7 @@
       "dependencies": {
         "@cyanheads/mcp-ts-core": "^0.13.29",
         "node-html-markdown": "^2.0.0",
-        "node-html-parser": "^9.0.23",
+        "node-html-parser": "^9.0.25",
         "pino-pretty": "^13.2.0",
         "unpdf": "^3.1.0",
         "zod": "^4.6.7",
@@ -450,7 +450,7 @@
 
     "node-html-markdown": ["node-html-markdown@2.0.0", "", { "dependencies": { "node-html-parser": "^6.1.13" } }, "sha512-DqUC3GGP7pwSYxS93SwHoP+qCw78xcMP6C6H2DuC8rPD2AweJRjBzQb5SdXpKtDlqAQ7hVotJcfhgU7hU5Gthw=="],
 
-    "node-html-parser": ["node-html-parser@9.0.23", "", { "dependencies": { "css-select": "^7.0.0", "entities": "^8.0.0" } }, "sha512-5t+g1EGzbto02ToRw0L7F1dqHunnGrhO5hoYFf8lJpPbvUApD2YhWCsX2VzEWz5GikEgFBQ0PvpLBcTnfC8F/g=="],
+    "node-html-parser": ["node-html-parser@9.0.25", "", { "dependencies": { "css-select": "^7.0.0", "entities": "^8.0.0" } }, "sha512-jxlCO/70op55wFtbk3oy8DbYlBzYAlavlLVeYEVBLnAS3NHz+lwbYI7QlxmnKACvCZiUCax+1gk+Sz5ZkBRPlw=="],
 
     "normalize-path": ["normalize-path@3.0.0", "", {}, "sha512-6eZs5Ls3WtCisHWp9S2GUy8dqkpGi4BVSz3GaqiE6ezub0512ESztXUwUB6C6IKbQkY2Pnb/mD4WYojCRwcwLA=="],
 

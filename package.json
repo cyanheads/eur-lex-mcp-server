@@ -95,7 +95,7 @@
   "dependencies": {
     "@cyanheads/mcp-ts-core": "^0.13.29",
     "node-html-markdown": "^2.0.0",
-    "node-html-parser": "^9.0.23",
+    "node-html-parser": "^9.0.25",
     "pino-pretty": "^13.2.0",
     "unpdf": "^3.1.0",
     "zod": "^4.6.7"
