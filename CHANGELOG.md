@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.21.11](changelog/0.21.x/0.21.11.md) — 2026-12-29
+
+EU act searches include legal bases, and relations link rulings to the acts the Court upheld on the grounds examined.
+
 ## [0.21.10](changelog/0.21.x/0.21.10.md) — 2026-12-29
 
 Adds Official Journal date filters, relations to lodged cases, amending proposals and procedure documents, act deadlines, EUR-Lex summaries, and text from PDF-only works. Section selection reads pinpoints, ranges and guideline headings, and partial CELLAR records carry a warning.
