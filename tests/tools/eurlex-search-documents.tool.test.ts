@@ -222,6 +222,14 @@ function contentText(result: { content: unknown[] }): string {
   return result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
 }
 
+const withNotice = z.object({ notice: z.string() });
+
+function expectSharedNotice(result: Awaited<ReturnType<typeof runToolContract>>): string {
+  const { notice } = withNotice.parse(result.structuredContent);
+  expect(readCommonMark(contentText(result))).toContain(notice);
+  return notice;
+}
+
 /** The grouped search queries issued, without the page's follow-up work resolution. */
 function searchQueries(): string[] {
   return mockQuery.mock.calls
@@ -248,6 +256,34 @@ describe('eurlex_search_documents', () => {
 
   describe('recent legislation missing a CELEX (#322)', () => {
     const count = (n: number) => ({ incompleteActs: { type: 'literal', value: String(n) } });
+
+    it('keeps a measured zero distinct from an unavailable loading check', async () => {
+      mockQuery.mockResolvedValue([count(0)]);
+      const result = await runToolContract(eurlex_search_documents, { in_force: false });
+      const notice = expectSharedNotice(result);
+      expect(notice).toBe(
+        'No documents matched the search criteria (include_consolidated=false, include_corrigenda=false, include_narrower=false, in_force=false). Broaden the search by setting in_force to true.',
+      );
+    });
+
+    it('keeps negative filters and enabled flags in a first-page warning', async () => {
+      mockQuery.mockResolvedValue([count(2)]);
+      const result = await runToolContract(eurlex_search_documents, {
+        in_force: false,
+        include_consolidated: true,
+      });
+      const notice = expectSharedNotice(result);
+      expect(notice).toContain('No rows returned for include_consolidated=true, in_force=false.');
+      expect(notice).toContain('setting in_force to true');
+      expect(result.structuredContent).toMatchObject({
+        query_echo: {
+          in_force: false,
+          include_consolidated: true,
+          include_corrigenda: false,
+          include_narrower: false,
+        },
+      });
+    });
 
     it.each([
       { keyword: 'industrial emissions' },
@@ -312,7 +348,7 @@ describe('eurlex_search_documents', () => {
       expect(contentText(result)).not.toContain('32026R2870');
     });
 
-    it('replaces broadening advice with same-replica evidence even on an empty first page', async () => {
+    it('keeps filter guidance beside the loading warning on an empty first page (#329)', async () => {
       mockQuery.mockImplementation(async (q: string) =>
         q.includes('?incompleteActs') ? [count(42)] : [],
       );
@@ -326,14 +362,47 @@ describe('eurlex_search_documents', () => {
         has_more: false,
         notice: expect.stringContaining('42 recently modified'),
       });
-      const text = readCommonMark(contentText(result));
-      expect(text).toContain('42 recently modified');
-      expect(text).not.toMatch(/Broaden|No documents matched/);
+      const notice = expectSharedNotice(result);
+      expect(notice).toMatch(/^No rows returned for document_type=REG,/);
+      expect(notice).toContain('expanding the publication date range or removing document_type');
+      expect(notice).toContain('Repeat the search later.');
+      expect(notice).not.toContain('No documents matched');
       expect(mockQuery).toHaveBeenCalledTimes(1);
       expect(searchQueries()[0]).toContain('cdm:legislation_secondary');
       expect(searchQueries()[0]).toContain('SELECT\n  (SAMPLE');
       expect(searchQueries()[0]).toMatch(/ORDER BY DESC\(\?publicationDate\) STR\(\?celex\)$/);
     });
+
+    it.each([0, 500])(
+      'distinguishes an empty page at offset %i from a loading gap',
+      async (offset) => {
+        mockQuery.mockImplementation(async (q: string) =>
+          q.includes('?incompleteActs') ? [count(1)] : [],
+        );
+        const result = await runToolContract(eurlex_search_documents, {
+          keyword: 'Copernicus',
+          document_type: 'REG',
+          offset,
+        });
+        expect(result.structuredContent).toMatchObject({
+          documents: [],
+          total: 0,
+          has_more: false,
+          offset,
+        });
+        expect(result.structuredContent).not.toHaveProperty('next_offset');
+        const notice = expectSharedNotice(result);
+        expect(notice).toContain('1 recently modified secondary legislation work without a CELEX');
+        if (offset) {
+          expect(notice).toMatch(/^No rows at offset 500\..*Retry with offset 0\./);
+          expect(notice).not.toMatch(/Broaden|No documents matched/);
+        } else {
+          expect(notice).toMatch(/^No rows returned for keyword=Copernicus,/);
+          expect(notice).toContain('trying a shorter keyword or removing document_type');
+          expect(notice).toContain('retry with the accented spelling');
+        }
+      },
+    );
 
     it.each([0, 2])('never counts a diagnostic as a document at offset %i', async (offset) => {
       mockQuery.mockImplementation(async (q: string) =>
@@ -396,6 +465,10 @@ describe('eurlex_search_documents', () => {
       total: 0,
       notice: expect.stringContaining('could not be checked'),
     });
+    const notice = expectSharedNotice(result);
+    expect(notice).toMatch(/^No rows returned for keyword=.*trying a shorter keyword/);
+    expect(notice).toContain('Retry later for recent acts.');
+    expect(notice).not.toContain('No documents matched');
   });
 
   // --- Happy paths ---
@@ -3447,6 +3520,23 @@ describe('eurlex_search_documents', () => {
 
     it.each([
       [
+        { document_type: 'DIR' },
+        'removing document_type or both eurovoc_concept and include_narrower',
+      ],
+      [{}, 'trying a different eurovoc_concept'],
+    ] as const)('keeps include_narrower paired with its concept for %j', async (filters, step) => {
+      mockQuery.mockResolvedValue([]);
+      const result = await runToolContract(eurlex_search_documents, {
+        ...filters,
+        eurovoc_concept: 'http://eurovoc.europa.eu/2828',
+        include_narrower: true,
+      });
+      const notice = expectSharedNotice(result);
+      expect(notice).toContain(`Broaden the search by ${step}.`);
+    });
+
+    it.each([
+      [
         'author_institution alone',
         { author_institution: 'Supremo Tribunal de Justiça' },
         'author_institution=Supremo Tribunal de Justiça',
@@ -4750,6 +4840,24 @@ describe('eurlex_search_documents CELLAR failure contract (#145)', () => {
   beforeEach(() => {
     mockQuery.mockReset();
   });
+
+  it.each(['sparql_error', 'request_too_large'])(
+    'keeps a %s retry valid when dropping the concept',
+    async (reason) => {
+      mockQuery.mockRejectedValue(validationError('CELLAR rejected the query', { reason }));
+      const result = await runToolContract(eurlex_search_documents, {
+        keyword: 'water',
+        eurovoc_concept: 'http://eurovoc.europa.eu/2828',
+        include_narrower: true,
+      });
+      expect(result.isError).toBe(true);
+      const guidance = 'If you drop eurovoc_concept, omit include_narrower too.';
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason, recovery: { hint: expect.stringContaining(guidance) } } },
+      });
+      expect(contentText(result)).toContain(guidance);
+    },
+  );
 
   /*
    * The service throws these without a recovery hint (its own test pins that), so

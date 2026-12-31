@@ -350,6 +350,8 @@ const NARROWING_FILTERS = ['document_type', 'eurovoc_concept', 'author_instituti
 const NARROWER_CONCEPT_HINT =
   'Setting include_narrower to false, or eurovoc_concept to a narrower concept, also narrows it.';
 
+const DROP_CONCEPT_HINT = 'If you drop eurovoc_concept, omit include_narrower too.';
+
 /**
  * What a search on one exact concept says of the concepts below it (#258): how many it
  * left out, nothing when there are none, and that they went unchecked when `count` is
@@ -688,8 +690,7 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
       reason: 'sparql_error',
       code: JsonRpcErrorCode.ValidationError,
       when: 'CELLAR rejected the search query.',
-      recovery:
-        'Drop one of the combined filters (author_institution, keyword, eurovoc_concept, document_type), then search again.',
+      recovery: `Drop one of the combined filters (author_institution, keyword, eurovoc_concept, document_type), then search again. ${DROP_CONCEPT_HINT}`,
       thrownBy: 'service',
     },
     {
@@ -713,8 +714,7 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
       reason: 'request_too_large',
       code: JsonRpcErrorCode.ValidationError,
       when: "Search query exceeds CELLAR's 8,192 bytes limit (e.g. overlong filters or short type-letter CELEX fragment).",
-      recovery:
-        'Shorten keyword, author_institution, or eurovoc_concept to the words, name, or concept URI itself, or drop a filter the search can do without. Give a partial CELEX keyword that opens with type letters more of its number (R0679, not R0), or pass the whole CELEX. CELLAR refuses a request over 8,192 bytes.',
+      recovery: `Shorten keyword, author_institution, or eurovoc_concept to the words, name, or concept URI itself, or drop a filter the search can do without. ${DROP_CONCEPT_HINT} Give a partial CELEX keyword that opens with type letters more of its number (R0679, not R0), or pass the whole CELEX. CELLAR refuses a request over 8,192 bytes.`,
       thrownBy: 'service',
     },
   ],
@@ -1132,13 +1132,19 @@ ${projection('?date')} WHERE {
      * searched by subject (#176). Bound each echoed value here and keep it whole in query_echo.
      */
     let emptyPageNotice: string | undefined;
-    if (bindings.length === 0 && input.offset === 0 && !incomplete) {
+    if (bindings.length === 0 && input.offset === 0) {
+      // With a loading warning, leave disabled expansion flags in query_echo. in_force=false is a filter.
       const filterSummary = Object.entries(queryEcho)
+        .filter(([key, value]) => !loadingNotice || value !== false || key === 'in_force')
         .map(([k, v]) => `${k}=${echoValue(String(v))}`)
         .join(', ');
+      const conceptFilter =
+        input.include_narrower && effectiveFilterCount > 1
+          ? 'both eurovoc_concept and include_narrower'
+          : 'eurovoc_concept';
       const removable = [
         ...(input.document_type ? ['document_type'] : []),
-        ...(eurovocConcept ? ['eurovoc_concept'] : []),
+        ...(eurovocConcept ? [conceptFilter] : []),
         ...(authorInput ? ['author_institution'] : []),
         ...(input.in_force !== undefined ? ['in_force'] : []),
       ];
@@ -1174,10 +1180,12 @@ ${projection('?date')} WHERE {
         unaccented.length > 0
           ? ` An unaccented ${OR_LIST.format(unaccented)} misses names spelled with accents: retry with the accented spelling if there is one (Société, not Societe).`
           : '';
-      emptyPageNotice = skipCheck
-        ? `No rows returned for ${filterSummary}. Retry later for recent acts.${accents}`
-        : `No documents matched the search criteria (${filterSummary}). ${guidance}${accents}`;
-    } else if (bindings.length === 0 && input.offset > 0 && !incomplete) {
+      // A replica-wide gap cannot tell us whether any missing act matches these filters (#329).
+      const summary = loadingNotice
+        ? `No rows returned for ${filterSummary}.`
+        : `No documents matched the search criteria (${filterSummary}).`;
+      emptyPageNotice = `${summary} ${guidance}${accents}${skipCheck ? ' Retry later for recent acts.' : ''}`;
+    } else if (bindings.length === 0) {
       emptyPageNotice = emptyOffsetNotice(input.offset);
     }
 
