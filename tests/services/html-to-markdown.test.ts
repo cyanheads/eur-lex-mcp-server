@@ -39,6 +39,25 @@ describe('htmlToMarkdown', () => {
     ).toBe('(1) improve');
   });
 
+  it('unwraps only single-column Word recital layouts, preserving genuine tables (#328)', () => {
+    const cell = '<td><p class="li ManualConsidrant"><span class="num">(1)</span>Ground.</p></td>';
+    expect(htmlToMarkdown(`<table><tr>${cell}</tr></table>`)).toBe('(1) Ground.');
+    expect(htmlToMarkdown(`<table border="1"><tr>${cell}</tr></table>`)).toContain('| (1) Ground.');
+    expect(htmlToMarkdown(`<table><tr>${cell}<td>Cost</td></tr></table>`)).toContain('| Cost |');
+    expect(htmlToMarkdown('<table><tr><td><p>Total costs</p></td></tr></table>')).toContain(
+      '| Total costs |',
+    );
+  });
+
+  it('keeps mixed-style paragraphs in a single-column recital layout separate (#328)', () => {
+    const html = [
+      '<table><tr><td><p class="li ManualConsidrant"><span class="num">(1)</span>First.</p></td></tr>',
+      '<tr><td><p class="Normal">(2) Second.</p>',
+      '<p class="li ManualConsidrant"><span class="num">(3)</span>Third.</p></td></tr></table>',
+    ].join('');
+    expect(htmlToMarkdown(html)).toBe('(1) First.\n\n(2) Second.\n\n(3) Third.');
+  });
+
   it('leaks no raw HTML for layout content (no <table>/<div>/<td>/<tr>/<p>)', () => {
     expect(md).not.toMatch(/<table|<div|<td|<tr|<p[ >]|<\/p>/i);
   });

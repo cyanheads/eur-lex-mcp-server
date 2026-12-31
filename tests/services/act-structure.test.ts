@@ -2789,6 +2789,236 @@ describe('marked guidance (#309)', () => {
     }
   });
 
+  it.each(['Considrant', 'Considerant'])(
+    'keeps report points outside %s recital layouts (#328)',
+    (style) => {
+      const html = [
+        '<p class="Normal">(1) The report should present the main changes.</p>',
+        '<p>Whereas:</p>',
+        `<table><tr><td><p class="li ${style}"><span class="num">(1)</span>In the context of migration.</p>`,
+        '<p class="Normal">(2) Second ground.</p></td></tr></table>',
+        '<p>Article 1</p><p>Scope</p>',
+      ].join('\n');
+      for (const { labels, select } of readBoth('52018PC0473', html)) {
+        expect(labels).toEqual(['Recital 1', 'Recital 2', 'Article 1']);
+        expect(select({ recitals: '1' }).text).toContain('In the context of migration.');
+        expect(select({ recitals: '1' }).text).not.toContain('The report');
+        expect(select({ recitals: '2' }).text).toContain('Second ground.');
+      }
+    },
+  );
+
+  it('preserves marked recitals with a numbering gap and excludes later definitions (#328)', () => {
+    const html = [
+      '<p class="li Point1"><span class="num">(1)</span>Objective.</p>',
+      '<p>Whereas:</p>',
+      '<p class="li ManualConsidrant"><span class="num">(1)</span>First ground.</p>',
+      '<p class="li ManualConsidrant"><span class="num">(3)</span>Third ground.</p>',
+      '<p>Article 1</p><p>Definitions</p>',
+      '<p class="li Point0"><span class="num">(2)</span>Economic operator.</p>',
+    ].join('\n');
+    for (const { labels, select } of readBoth('52022PC0454', html)) {
+      expect(labels).toEqual(['Recital 1', 'Recital 3', 'Article 1']);
+      expect(select({ recitals: '2' }).missed).toEqual(['Recital 2']);
+      expect(select({ recitals: '1' }).text).toContain('First ground.');
+      expect(select({ recitals: '3' }).text).not.toContain('Economic operator.');
+    }
+  });
+
+  it('follows consecutive recital numbers across Word styles at either end and inside the run (#328)', () => {
+    const html = [
+      '<p class="li Point1"><span class="num">(1)</span>Objective.</p>',
+      '<p>Whereas:</p>',
+      '<p class="li Other"><span class="num">(1)</span>First ground.</p>',
+      '<p class="li ManualConsidrant"><span class="num">(2)</span>Second ground.</p>',
+      '<p class="Normal"><span>(3)</span><span> Third ground.</span></p>',
+      '<p class="Normal"><span>(4)</span><span> Fourth ground.</span></p>',
+      '<p class="li ManualConsidrant"><span class="num">(5)</span>Fifth ground.</p>',
+      '<p class="li ManualNumPar1"><span class="num">(6)</span>Last ground.</p>',
+      '<p>Article 1</p><p>Scope</p>',
+    ].join('\n');
+    for (const { labels, select } of readBoth('52020PC0113', html)) {
+      expect(labels).toEqual([
+        'Recital 1',
+        'Recital 2',
+        'Recital 3',
+        'Recital 4',
+        'Recital 5',
+        'Recital 6',
+        'Article 1',
+      ]);
+      const first = select({ recitals: '1' });
+      expect(first.text).toContain('First ground.');
+      expect(first.text).not.toContain('Objective.');
+      expect(select({ recitals: '3' }).text).not.toContain('Fourth ground.');
+      expect(select({ recitals: '6' }).text).toContain('Last ground.');
+    }
+  });
+
+  it('keeps deleted recast numbers out of the recital run in both formats (#328)', () => {
+    const html = [
+      '<p class="li ManualConsidrant"><span class="num">(1)</span>First ground.</p>',
+      '<p class="Normal"><span class="CRDeleted">(1)</span> Deleted ground.</p>',
+      '<p class="li ManualConsidrant"><span class="num">(2)</span>Second ground.</p>',
+      '<p>Article 1</p><p>Scope</p>',
+    ].join('\n');
+    for (const { labels, select } of readBoth('52018PC0144', html)) {
+      expect(labels).toEqual(['Recital 1', 'Recital 2', 'Article 1']);
+      expect(select({ recitals: '1' }).text).toContain('First ground.');
+    }
+  });
+
+  it('ignores inline footnote numbers on continuation lines in marked recitals (#328)', () => {
+    const html = [
+      '<p class="li ManualConsidrant"><span class="num">(1)</span>First ground.',
+      '<span class="FootnoteReference">(2)</span> Continuation.</p>',
+      '<p class="li ManualConsidrant"><span class="num">(2)</span>Second ground.</p>',
+      '<p>Article 1</p><p>Scope</p>',
+    ].join('\n');
+    for (const { labels, select } of readBoth('52026PC0198', html)) {
+      expect(labels).toEqual(['Recital 1', 'Recital 2', 'Article 1']);
+      expect(select({ recitals: '1' }).text).toContain('Continuation.');
+      expect(select({ recitals: '2' }).text).toContain('Second ground.');
+    }
+  });
+
+  it('keeps proposal recitals selectable through a single-column layout table (#328)', () => {
+    const html = [
+      '<p class="li ManualConsidrant"><span class="num">(1)</span>First ground.</p>',
+      '<table><tr><td><p class="li ManualConsidrant"><span class="num">(2)</span>Second ground.</p>',
+      '<p class="li ManualConsidrant"><span class="num">(3)</span>Third ground.</p></td></tr></table>',
+      '<p>Article 1</p><p>Scope</p>',
+    ].join('\n');
+    for (const { labels, select } of readBoth('52024PC0301', html)) {
+      expect(labels).toEqual(['Recital 1', 'Recital 2', 'Recital 3', 'Article 1']);
+      expect(select({ recitals: '2' }).text).toContain('Second ground.');
+      expect(select({ recitals: '2' }).text).not.toContain('Third ground.');
+    }
+  });
+
+  it('keeps a marked recital with a revision on its number alone (#328)', () => {
+    const html = [
+      '<p class="li ManualConsidrant"><span class="num">(18)</span>Previous.</p>',
+      '<p class="li ManualConsidrant"><span class="num"><span class="CRDeleted">(19)</span></span>Energy efficiency.</p>',
+      '<p class="li ManualConsidrant"><span class="num">(20)</span>Next.</p>',
+      '<p>Article 1</p><p>Scope</p>',
+    ].join('\n');
+    for (const { select } of readBoth('52021PC0558', html)) {
+      expect(select({ recitals: '19' }).text).toContain('Energy efficiency.');
+    }
+  });
+
+  it('does not extend a sparse run backwards across a separate preamble paragraph', () => {
+    const html = [
+      '<p class="Normal">(1) Objective.</p><p>Considérant ce qui suit:</p>',
+      '<p class="ManualConsidrant">(2) Ground.</p><p class="ManualConsidrant">(3) Further ground.</p>',
+      '<p>Article 1</p><p>Scope</p>',
+    ].join('\n');
+    for (const { labels } of readBoth('52022PC0071', html)) {
+      expect(labels).toEqual(['Recital 2', 'Recital 3', 'Article 1']);
+    }
+  });
+
+  it.each(['Normal', 'CRDeleted', 'CRRefonteDeleted', 'CRMinorChangeDeleted'])(
+    'prefers the live marked recital over a duplicate in %s',
+    (style) => {
+      const html = [
+        '<p class="ManualConsidrant">(1) One.</p>',
+        `<p class="Normal"><span class="${style}">(2)</span> Aside.</p>`,
+        '<p class="ManualConsidrant">(2) The live ground.</p>',
+        `<p class="ManualConsidrant"><span class="num"><span class="CRRefonteDeleted">(3)</span></span> Old text.</p>`,
+        '<p class="ManualConsidrant">(3) Three.</p>',
+        '<p>Article 1</p><p>Scope</p>',
+      ].join('\n');
+      for (const { labels, select } of readBoth('52021PC0803', html)) {
+        expect(labels).toEqual(['Recital 1', 'Recital 2', 'Recital 3', 'Article 1']);
+        expect(select({ recitals: '2' }).text).toContain('The live ground.');
+        expect(select({ recitals: '3' }).text).toContain('Three.');
+      }
+    },
+  );
+
+  it.each(['FootnoteReference', 'footnoteRef', 'footnotereference0', 'EndnoteReference'])(
+    'excludes a standalone %s between marked paragraphs',
+    (style) => {
+      const html = [
+        '<p class="ManualConsidrant">(1) One.</p>',
+        `<p class="Normal"><span class="${style}">(2)</span> Note.</p>`,
+        '<p class="ManualConsidrant">(3) Three.</p>',
+        '<p>Article 1</p><p>Scope</p>',
+      ].join('\n');
+      for (const { labels } of readBoth('52026PC0198', html)) {
+        expect(labels).toEqual(['Recital 1', 'Recital 3', 'Article 1']);
+      }
+    },
+  );
+
+  it('retains a differently styled recital isolated in a layout table', () => {
+    const html = [
+      '<p class="ManualConsidrant">(1) One.</p>',
+      '<table><tr><td><p class="Normal">(2) Ground.</p></td></tr></table>',
+      '<p class="ManualConsidrant">(3) Three.</p>',
+      '<p>Article 1</p><p>Scope</p>',
+    ].join('\n');
+    for (const { labels, select } of readBoth('52024PC0060', html)) {
+      expect(labels).toEqual(['Recital 1', 'Recital 2', 'Recital 3', 'Article 1']);
+      expect(select({ recitals: '2' }).text).toContain('Ground.');
+    }
+  });
+
+  it('uses the Word adoption formula to separate objectives, unstyled recitals and amendments', () => {
+    const html = [
+      '<p class="ManualHeading2">1) Explanatory text.</p><p>Whereas:</p>',
+      '<p class="li Point0number">(1) Legal ground.</p><p class="li Point0number">(2) Another ground.</p>',
+      '<p class="Formuledadoption">HAS ADOPTED THIS DIRECTIVE:</p>',
+      '<p class="Normal">(1) Article 2 is amended as follows.</p>',
+      '<p>Article 11</p><p>Entry into force</p>',
+    ].join('\n');
+    for (const { labels, select } of readBoth('52023PC0242', html)) {
+      expect(labels).toEqual(['Recital 1', 'Recital 2', 'Article 11']);
+      expect(select({ recitals: '1' }).text).toContain('Legal ground.');
+      expect(select({ recitals: '2' }).text).not.toContain('Article 2 is amended');
+    }
+  });
+
+  it('reads marked proposal recitals after chapter summaries in the memorandum', () => {
+    const html = [
+      '<p>(1) Objective.</p><p>Chapter I</p><p>Summary</p>',
+      '<p>Whereas:</p><p class="li ManualConsidrant">(1) First ground.</p>',
+      '<p class="Formuledadoption">HAVE ADOPTED THIS REGULATION:</p>',
+      '<p>Article 1</p><p>Scope</p>',
+    ].join('\n');
+    for (const { select } of readBoth('52022PC0150', html)) {
+      expect(select({ recitals: '1' }).text).toContain('First ground.');
+      expect(select({ recitals: '1' }).text).not.toContain('Objective.');
+    }
+  });
+
+  it('keeps earlier Markdown recitals when a numbered row stays inside a data table', () => {
+    const html = [
+      '<p class="ManualConsidrant">(1) First ground.</p>',
+      '<table border="1"><tr><td><p>(2) Price.</p></td><td>EUR</td></tr></table>',
+      '<p class="ManualConsidrant">(3) Third ground.</p><p>Article 1</p>',
+    ].join('\n');
+    for (const { labels } of readBoth('52024PC0060', html)) {
+      expect(labels).toEqual(['Recital 1', 'Recital 3', 'Article 1']);
+    }
+  });
+
+  it('keeps the Markdown alignment when a deleted number is split between spans', () => {
+    const html = [
+      '<p class="ManualConsidrant">(65) Fully effective separation.</p>',
+      '<p class="ManualConsidrant">(66) Next ground.</p>',
+      '<p class="ManualConsidrant"><span class="num"><span>(</span><span class="CRDeleted">65)</span></span> Previous text.</p>',
+      '<p class="ManualConsidrant">(67) Final ground.</p>',
+      '<p>Article 1</p><p>Scope</p>',
+    ].join('\n');
+    for (const { labels, select } of readBoth('52021PC0803', html)) {
+      expect(labels).toEqual(['Recital 65', 'Recital 66', 'Recital 67', 'Article 1']);
+      expect(select({ recitals: '65' }).text).toContain('Fully effective separation.');
+    }
+  });
+
   it('excludes notes before and after headings without a paragraph landmark (#321)', () => {
     const html = [
       '<hr class="oj-note"/><p class="oj-note">(1) A footnote.</p>',

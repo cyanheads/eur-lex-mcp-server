@@ -7132,6 +7132,70 @@ describe('eurlex_get_document', () => {
       },
     );
 
+    it.each(['html', 'markdown'] as const)(
+      'addresses mixed-style proposal recitals separately in %s (#328)',
+      async (format) => {
+        const celex_number = '52022PC0454';
+        const html = [
+          '<p class="li ManualConsidrant"><span class="num">(16)</span>Liability.</p>',
+          '<p class="li ManualNumPar1"><span class="num"><span>(17)</span></span>Privacy.</p>',
+          '<p class="li ManualConsidrant"><span class="num">(18)</span>Products.</p>',
+          '<p>Article 1</p><p>Definitions</p>',
+          '<p class="li Point0"><span class="num">(17)</span>Economic operator.</p>',
+        ].join('\n');
+        const content = format === 'html' ? html : htmlToMarkdown(html);
+        mockSparqlQuery.mockResolvedValue([makeMetaBinding({ celex: celex_number })]);
+        mockFetchContent.mockResolvedValue({
+          content,
+          contentAvailable: true,
+          format,
+          language: 'EN',
+          ...(format === 'markdown' &&
+            readDocumentStructure(celex_number, content, format, 'EN', html)),
+        });
+        const input = { celex_number, format };
+        const outline = await runToolContract(eurlex_get_document, {
+          ...input,
+          outline: true,
+          include_recitals: true,
+        });
+        const offset = content.indexOf(format === 'html' ? '<p class="li ManualNumPar1">' : '(17)');
+        expect(outline.structuredContent).toMatchObject({
+          outline: [
+            { label: 'Recital 16' },
+            { label: 'Recital 17', offset },
+            { label: 'Recital 18' },
+            { label: 'Article 1' },
+          ],
+        });
+        expect(contentText(outline)).toContain('[recital 17] Recital 17');
+        for (const recitals of ['17', '16-17']) {
+          const result = await runToolContract(eurlex_get_document, {
+            ...input,
+            select: { recitals },
+          });
+          const single = recitals === '17';
+          expect(result.structuredContent).toMatchObject({
+            selection: {
+              matched: single ? ['Recital 17'] : ['Recital 16', 'Recital 17'],
+              missed: [],
+            },
+            selected_sections: single
+              ? [{ label: 'Recital 17', offset }]
+              : [
+                  { label: 'Recital 16', offset: 0, chars: offset },
+                  { label: 'Recital 17', offset },
+                ],
+            content: expect.stringContaining('Privacy.'),
+          });
+          expect(contentText(result).includes('Liability.')).toBe(!single);
+          expect(contentText(result)).toContain('Privacy.');
+          expect(contentText(result)).not.toContain('Products.');
+          expect(contentText(result)).not.toContain('Economic operator.');
+        }
+      },
+    );
+
     it('returns the recitals of a recommendation beside its headings on both channels (#309)', async () => {
       mockSparqlQuery.mockResolvedValue([makeMetaBinding({ celex: '32020Y0720(01)' })]);
       mockFetchContent.mockResolvedValue({

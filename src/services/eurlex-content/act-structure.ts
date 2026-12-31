@@ -53,6 +53,7 @@
  * @module services/eurlex-content/act-structure
  */
 
+import { hasRecitalStyle } from './dom-elements.js';
 import type { ContentFormat, EurLexLanguage } from './eurlex-content-service.js';
 import { withoutImageMarkers } from './image-markers.js';
 import { flattenScriptMarks } from './script-runs.js';
@@ -1876,7 +1877,13 @@ function resolveHtmlTitles(
 function parseHtmlHeadings(
   html: string,
   vocabulary: Vocabulary,
-): { found: HeadingLine[]; lines: RawLine[]; own: HeadingLine[]; pEvents: ParagraphEvent[] } {
+): {
+  html: string;
+  found: HeadingLine[];
+  lines: RawLine[];
+  own: HeadingLine[];
+  pEvents: ParagraphEvent[];
+} {
   const lines = splitLines(html, true);
   const tableEvents = nestingEvents(html, TABLE_TAG_RE);
   const pEvents = paragraphEvents(html);
@@ -1884,7 +1891,7 @@ function parseHtmlHeadings(
   const found = htmlHeadingLines(html, lines, vocabulary, tableEvents, pEvents, subdivisions);
   const own = found.filter((h) => !h.foreign);
   resolveHtmlTitles(own, lines, vocabulary, tableEvents, pEvents, articleEliTitleEvents);
-  return { found, lines, own, pEvents };
+  return { html, found, lines, own, pEvents };
 }
 
 /**
@@ -2184,16 +2191,16 @@ function parseTextStructure(
   // detectable structure, so return nothing and let the caller degrade.
   if (structural.length === 0) return { headings: [], boundaries: [] };
 
-  // Recitals: `(N)` or `N)` markers in the preamble, before the enacting
-  // terms begin. After the first article/chapter/section, such markers are
-  // numbered sub-points, not recitals — so gate on the first enacting offset.
+  // A proposal can summarize chapters before its preamble or amend an act
+  // without an Article 1. The adoption formula is a stronger boundary in both cases.
   const firstEnacting = Math.min(
     ...structural
       .filter((h) => h.kind === 'article' || h.kind === 'chapter' || h.kind === 'section')
       .map((h) => h.offset),
   );
+  const adoption = parsedSource && adoptionBoundary(parsedSource, html ? undefined : lines);
   const recitals = Number.isFinite(firstEnacting)
-    ? actRecitals(lines, firstEnacting, parsedSource)
+    ? actRecitals(lines, firstEnacting, parsedSource, adoption)
     : [];
 
   const all: ActHeading[] = [
@@ -2217,7 +2224,28 @@ function parseTextStructure(
   else if (sourceHtml !== undefined && parsedSource) {
     boundaries = markdownBoundaries(lines, structural, sourceHtml, parsedSource.own);
   }
-  return { headings: all, boundaries };
+  return {
+    headings: all,
+    boundaries,
+    ...(adoption && recitals.length
+      ? { rankedBoundaries: [{ offset: adoption.offset, rank: RANK.recital }] }
+      : {}),
+  };
+}
+
+/** Locate the Word enacting formula in the same language and format as the body. */
+function adoptionBoundary(
+  { html, pEvents }: ReturnType<typeof parseHtmlHeadings>,
+  markdown?: readonly RawLine[],
+) {
+  const formula = pEvents.find((event) => event.classes.includes('Formuledadoption'));
+  if (!formula) return;
+  const sourceOffset = lineAnchored(html, formula.at);
+  if (!markdown) return { sourceOffset, offset: sourceOffset };
+  const words = withoutScriptChars(openingWords(html, formula.at));
+  if (!words) return;
+  const line = markdown.find((entry) => plainMarkdown(entry.visible).startsWith(words));
+  return line ? { sourceOffset, offset: line.offset } : undefined;
 }
 
 /** A class marking a section heading in guidance: Official Journal, or Word in any letter case. */
@@ -2236,49 +2264,122 @@ function ownAnnexes(headings: readonly HeadingLine[], start: number): HeadingLin
 
 /**
  * Word proposals can number objectives in the explanatory memorandum just
- * like the act's recitals (#320). Prefer explicitly marked paragraphs. In
- * Markdown match their numbers backwards from the enacting terms, past any
- * earlier run with the same numbers.
+ * like the act's recitals (#320). Word can also switch styles partway through
+ * a recital run (#328). Keep each consecutive run containing an explicit
+ * recital, even when the first or last paragraph uses another style.
  */
 function actRecitals(
   lines: readonly RawLine[],
   end: number,
   source: ReturnType<typeof parseHtmlHeadings> | undefined,
+  adoption: ReturnType<typeof adoptionBoundary>,
 ): ActHeading[] {
-  if (!source?.pEvents.some((p) => p.classes.includes('ManualConsidrant'))) {
+  if (!source || (!adoption && !source.pEvents.some((p) => hasRecitalStyle(p.classes)))) {
     return recitalsBefore(lines, end);
   }
-  const classes = paragraphClassesFrom(source.pEvents);
-  const sourceEnd = source.own.find((h) => h.kind !== 'annex')?.offset ?? 0;
-  const marked = recitalsBefore(source.lines, sourceEnd, classes);
-  if (!marked.length) return recitalsBefore(lines, end);
-  if (source.lines === lines) return marked;
-  const candidates = recitalsBefore(lines, end);
-  let next = marked.length - 1;
-  const aligned: ActHeading[] = [];
-  for (let i = candidates.length - 1; i >= 0 && next >= 0; i--) {
-    const entry = candidates[i];
-    if (entry && entry.number === marked[next]?.number) {
-      aligned.push(entry);
-      next--;
+  const paragraph = paragraphInfoFrom(source.pEvents);
+  const sourceEnd =
+    adoption?.sourceOffset ?? source.own.find((h) => h.kind !== 'annex')?.offset ?? 0;
+  const explicitNumbers = new Set<number>();
+  const keep: ('explicit' | 'inferred' | 'skip')[] = [];
+  const tableAt = outermostOpenTableTracker(source.html);
+  let lastTable: number | undefined;
+  let inDataTable = false;
+  let previousParagraph = 0;
+  let previousNumber = -1;
+  let runStart = 0;
+  const markers = recitalsBefore(source.lines, sourceEnd, (line, number) => {
+    const start = firstVisibleOffset(line.raw);
+    const { id, classes } = paragraph(line.offset + start);
+    // A footnote reference on a continuation line is still inside the same paragraph.
+    if (id && id === previousParagraph) return false;
+    const separated = id !== previousParagraph + 1;
+    previousParagraph = id;
+    const prefix = line.raw.slice(0, start);
+    const explicit = hasRecitalStyle(classes);
+    const deleted = /CR(?:MinorChange|Refonte)?Deleted/i.test(prefix);
+    const note =
+      /(?:foot|end)note/i.test(prefix) || classes.some((name) => /(?:foot|end)note/i.test(name));
+    // Do not reach backwards across a separate paragraph such as “Whereas”.
+    if (number !== previousNumber + 1 || (separated && keep[runStart] === 'skip')) {
+      runStart = keep.length;
     }
+    previousNumber = number;
+    const table = tableAt(line.offset + start);
+    if (table !== lastTable) {
+      lastTable = table;
+      inDataTable =
+        table !== undefined &&
+        isMarkedDataTable(source.html.slice(table, source.html.indexOf('>', table)));
+    }
+    if (note || (deleted && !explicit) || inDataTable) {
+      keep.push('skip');
+      runStart = keep.length;
+    } else if (explicit) {
+      if (keep[runStart] === 'skip') keep.fill('inferred', runStart);
+      // Some revisions strike only the number (52021PC0558). A live
+      // counterpart with the same number takes precedence when present.
+      if (!deleted) explicitNumbers.add(number);
+      keep.push(deleted ? 'inferred' : 'explicit');
+    } else {
+      keep.push(keep[runStart] && keep[runStart] !== 'skip' ? 'inferred' : 'skip');
+    }
+    return true;
+  });
+  const limit = adoption?.offset ?? end;
+  if (!explicitNumbers.size) {
+    // Without a named style, a complete run ending at the formula can
+    // still distinguish recitals from an earlier numbered memorandum.
+    const candidates = recitalsBefore(lines, limit);
+    const first = candidates.findLastIndex((marker) => marker.number === '1');
+    if (adoption && first > 0) {
+      const run = candidates.slice(first);
+      if (run.every((m, i) => Number(m.number) === i + 1)) return run;
+    }
+    return candidates;
+  }
+  const selected = (marker: ActHeading, index: number) =>
+    keep[index] === 'explicit' ||
+    (keep[index] === 'inferred' && !explicitNumbers.has(Number(marker.number)));
+  if (source.lines === lines) return markers.filter(selected);
+
+  /**
+   * Match backwards within each number, including discarded duplicates. A
+   * marker lost in a Markdown table must not strand earlier numbers.
+   */
+  const candidates = Map.groupBy(recitalsBefore(lines, limit), (entry) => entry.number);
+  const aligned: ActHeading[] = [];
+  let before = limit;
+  for (let index = markers.length - 1; index >= 0; index--) {
+    const marker = markers[index];
+    if (!marker) continue;
+    const matches = candidates.get(marker.number);
+    let entry = matches?.pop();
+    while (entry && entry.offset >= before) entry = matches?.pop();
+    if (!entry) continue;
+    before = entry.offset;
+    if (selected(marker, index)) aligned.push(entry);
   }
   return aligned.reverse();
+}
+
+/** Word and Official Journal data tables may contain numbered cells unrelated to the preamble. */
+function isMarkedDataTable(attrs: string): boolean {
+  return hasOjClass(parseClassList(attrs), 'table') || /\bborder=["']1["']/i.test(attrs);
 }
 
 /** The recital markers opening a line before `end`. */
 function recitalsBefore(
   lines: readonly RawLine[],
   end: number,
-  classes?: (at: number) => readonly string[],
+  accept?: (line: RawLine, number: number) => boolean,
 ): ActHeading[] {
   const recitals: ActHeading[] = [];
   for (const ln of lines) {
     if (ln.offset >= end) break;
     const number = RECITAL_RE.exec(ln.visible)?.[1];
     if (number === undefined) continue;
-    if (classes && !classes(ln.offset + firstVisibleOffset(ln.raw)).includes('ManualConsidrant'))
-      continue;
+    if (accept && !accept(ln, Number(number))) continue;
     recitals.push({ kind: 'recital', number, label: `Recital ${number}`, offset: ln.offset });
   }
   return recitals;
@@ -2352,9 +2453,7 @@ function guidanceStructure(
     if (name === 'table') {
       if (tag[1]) depth = Math.max(0, depth - 1);
       else if (!attrs.endsWith('/') && depth++ === 0) {
-        const data =
-          hasOjClass(parseClassList(attrs), 'table') || /\bborder=["']1["']/i.test(attrs);
-        tableStart = data ? -1 : tag.index;
+        tableStart = isMarkedDataTable(attrs) ? -1 : tag.index;
       }
       cell = false;
     } else if (name === 'td') {

@@ -36,7 +36,7 @@
 import type { NodeHtmlMarkdown } from 'node-html-markdown';
 import { HTMLElement, type Node, NodeType, parse, TextNode } from 'node-html-parser';
 import { BLOCK_TAGS } from './block-tags.js';
-import { directChildrenByTag, isTag } from './dom-elements.js';
+import { directChildrenByTag, hasRecitalStyle, isTag } from './dom-elements.js';
 import { markDataImages } from './image-markers.js';
 import {
   createTableConverter,
@@ -210,7 +210,33 @@ function isGenuineDataTable(table: HTMLElement): boolean {
   if (table.getAttribute('border') === '1') return true;
   const leadPct = leadColWidthPct(table);
   if (leadPct !== null) return leadPct > LAYOUT_LEAD_COL_MAX_PCT;
-  return !allRowsLeadWithMarker(table);
+  const rows = directRows(table);
+  // Word sometimes wraps whole recital paragraphs in a single column (#328).
+  return !allRowsLeadWithMarker(rows) && !isRecitalLayout(table, rows);
+}
+
+function isRecitalLayout(table: HTMLElement, rows: readonly HTMLElement[]): boolean {
+  if (!rows.length) return false;
+  let marked = false;
+  for (const row of rows) {
+    const [cell, second] = directCells(row);
+    if (!cell || second || !isTag(cell, 'td')) return false;
+    const paragraphs = cell.childNodes.filter((node) => !isBlankText(node));
+    if (!paragraphs.length) return false;
+    for (const node of paragraphs) {
+      if (!isTag(node, 'p') || !/^\s*\(?\d+\)/.test(node.text)) return false;
+      if (hasRecitalStyle(node.classList.value)) marked = true;
+    }
+  }
+  if (marked) return true;
+  const before = table.previousElementSibling;
+  const after = table.nextElementSibling;
+  return (
+    !!before &&
+    !!after &&
+    hasRecitalStyle(before.classList.value) &&
+    hasRecitalStyle(after.classList.value)
+  );
 }
 
 /** Width (percent) of the table's own first `<col>`, or null when absent/unparseable. */
@@ -221,8 +247,7 @@ function leadColWidthPct(table: HTMLElement): number | null {
 }
 
 /** True when every row's first cell is empty or a short ordinal marker (no `<col>` widths). */
-function allRowsLeadWithMarker(table: HTMLElement): boolean {
-  const rows = directRows(table);
+function allRowsLeadWithMarker(rows: readonly HTMLElement[]): boolean {
   if (rows.length === 0) return false;
   return rows.every((row) => {
     const first = directCells(row)[0];
