@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.21.12](changelog/0.21.x/0.21.12.md) — 2026-12-30
+
+Proposal recitals stay selectable across Word style changes, and empty search pages keep retry guidance alongside CELLAR loading warnings.
+
 ## [0.21.11](changelog/0.21.x/0.21.11.md) — 2026-12-29
 
 EU act searches include legal bases, and relations link rulings to the acts the Court upheld on the grounds examined.
