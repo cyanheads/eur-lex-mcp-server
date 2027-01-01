@@ -2966,6 +2966,146 @@ describe('marked guidance (#309)', () => {
     }
   });
 
+  it('keeps ordinary inline references out of both proposal outlines', () => {
+    const html =
+      '<p>Article 1 defines the scope.</p><p>Chapter V governs transfers.</p><p>Article 2</p><p>Definitions</p>';
+    for (const { labels } of readBoth('52012PC0011', html)) {
+      expect(labels).toEqual(['Article 2']);
+    }
+  });
+
+  it('bounds a legacy proposal preamble between its memorandum and adoption (#331)', () => {
+    const html = [
+      '<p>(1) Objective.</p><p>Chapter I</p><p>Whereas:</p>',
+      '<p>new</p><p>(1) First ground.</p><p>[68] [2002] ECR I-7325.</p><p>(3) Recast ground.</p>',
+      '<p>HAVE ADOPTED THIS DIRECTIVE:</p><p>Article 1</p><p>(1) Definition.</p>',
+    ].join('');
+    for (const { labels, select } of readBoth('52008PC0810', html)) {
+      expect(labels).toEqual(['Recital 1', 'Recital 3', 'Article 1']);
+      expect(select({ recitals: '1' }).text).toContain('First ground.');
+      expect(select({ recitals: '3' }).text).not.toContain('ADOPTED');
+    }
+  });
+
+  it('reads a decision ending its marked preamble with a Sole Article (#331)', () => {
+    const html = [
+      '<p class="ManualConsidrant">(1) Ground.</p>',
+      '<p class="Formuledadoption">HAS ADOPTED THIS DECISION:</p>',
+      '<p class="Titrearticle">Sole Article</p><p>(1) Doc. 14137/13</p>',
+    ].join('');
+    for (const { labels, select } of readBoth('52015PC0398', html)) {
+      expect(labels).toContain('Recital 1');
+      expect(select({ recitals: '1' }).text).toContain('Ground.');
+      expect(select({ recitals: '1' }).text).not.toContain('ADOPTED');
+    }
+  });
+
+  it('aligns joined titles with operative paragraphs, excluding wrapped references (#332)', () => {
+    const html = [
+      '<p>Article 21\nclarifies the empowerment.</p><p>Whereas:</p><p>(1) Ground.</p>',
+      '<p>HAVE ADOPTED THIS REGULATION:</p><p>Article 1: Scope</p>',
+      '<p>CHAPTER I\nGeneral provisions</p><p>Article 1 \nScope</p>',
+      '<p>1. Subject to\nArticle 21.</p><p>Article 21\nnotwithstanding, this rule applies.</p>',
+      '<p>Article 21\nRestrictions</p><p>1. Actual text.</p>',
+    ].join('');
+    for (const { labels, select } of readBoth('52012PC0011', html)) {
+      expect(labels).toEqual(['Recital 1', 'CHAPTER I', 'Article 1', 'Article 21']);
+      const article = select({ articles: '21' });
+      expect(article.text).toContain('Restrictions');
+      expect(article.text).toContain('Actual text.');
+      expect(select({ articles: '1' }).text).toContain('notwithstanding');
+    }
+  });
+
+  it('does not restart a preamble at a list after an unpunctuated formula (#331)', () => {
+    const html = [
+      '<p>Whereas:</p><p>(1) First ground.</p><p>HAVE ADOPTED THIS REGULATION</p>',
+      '<p>Article 1 Scope</p><p>The following definitions apply:</p><p>(1) Definition.</p>',
+      '<p>DG REGIO:</p>',
+    ].join('');
+    for (const { labels, select } of readBoth('52013PC0246', html)) {
+      expect(labels).toEqual(['Recital 1', 'Article 1']);
+      expect(select({ recitals: '1' }).text).toContain('First ground.');
+    }
+  });
+
+  it('keeps trailing numbered notes outside an unnumbered preamble (#331)', () => {
+    const html = [
+      '<p>Whereas this measure is necessary,</p><p>HAS ADOPTED THIS DIRECTIVE:</p>',
+      '<p>Article 1</p><p>Scope</p><p>(1) OJ L 178, 8.7.1988, p. 5.</p>',
+      '<p>ADOPT THE FOLLOWING DECISION:</p><p>Article 2</p>',
+    ].join('');
+    for (const { labels } of readBoth('51998PC0295', html)) {
+      expect(labels).toEqual(['Article 1', 'Article 2']);
+    }
+  });
+
+  it('keeps the proposal’s own annex ahead of an attached draft preamble (#331)', () => {
+    const html = [
+      '<p>HAS DECIDED AS FOLLOWS:</p><p>Sole Article</p><p>ANNEX</p>',
+      '<p>Whereas:</p><p>(1) Annex ground.</p><p>HAS DECIDED AS FOLLOWS:</p>',
+      '<p>Article 1</p>',
+    ].join('');
+    for (const { labels } of readBoth('52004PC0169', html)) {
+      expect(labels[0]).toBe('ANNEX');
+    }
+  });
+
+  it('keeps long joined article titles and excludes quoted insertions (#332)', () => {
+    const html = [
+      '<p>Whereas:</p><p>(1) Ground.</p><p>HAVE ADOPTED THIS REGULATION:</p>',
+      `<p>Article 1\nAmendment of Regulation ${'on the management of resources '.repeat(7)}</p>`,
+      '<p>"Article 301a Exercise of the delegation</p>',
+      '<p>Article 301b Revocation of the delegation</p><p>Inserted text."</p>',
+      '<p>Article 2 Entry into force</p>',
+    ].join('');
+    for (const { labels, select } of readBoth('52011PC0008', html)) {
+      expect(labels).toEqual(['Recital 1', 'Article 1', 'Article 2']);
+      expect(select({ articles: '1' }).text).toContain('Inserted text.');
+    }
+  });
+
+  it('reads period-numbered proposal recitals without taking the article’s amendments (#331)', () => {
+    const html = [
+      '<p>1. Objective.</p><p>Whereas:</p><p>1. First ground.</p><p>2. Second ground.</p>',
+      '<p>HAS ADOPTED THIS DECISION:</p><p>Article 1 Amendments</p>',
+      '<p>(1) The title is replaced.</p>',
+    ].join('');
+    for (const { labels, select } of readBoth('52011PC0036', html)) {
+      expect(labels).toEqual(['Recital 1', 'Recital 2', 'Article 1']);
+      expect(select({ recitals: '1-2' }).text).toContain('Second ground.');
+      expect(select({ recitals: '2' }).text).not.toContain('ADOPTED');
+    }
+  });
+
+  it('reads a title touching the number without swallowing an article suffix (#332)', () => {
+    const html = [
+      '<p>Article 2</p><p>Summary.</p><p>Whereas:</p><p>1. Ground.</p>',
+      '<p>HAVE ADOPTED THIS REGULATION</p><p>Article 2Tasks and activities</p>',
+      '<p>Article 2a Entry into force</p>',
+    ].join('');
+    for (const { labels, select } of readBoth('52011PC0288', html)) {
+      expect(labels).toEqual(['Recital 1', 'Article 2', 'Article 2A']);
+      expect(select({ articles: '2' }).text).toContain('Tasks and activities');
+    }
+  });
+
+  it('recognizes a French proposal with a wrapped number and title (#332)', () => {
+    const html = [
+      '<p>considérant ce qui suit:</p><p>(1) Motif.</p>',
+      '<p>ONT ADOPTÉ LE PRÉSENT RÈGLEMENT:</p>',
+      '<p>Article\n91\nEntrée en vigueur et application</p><p>Le présent règlement entre en vigueur.</p>',
+    ].join('');
+    for (const format of ['html', 'markdown'] as const) {
+      const body = format === 'html' ? html : htmlToMarkdown(html);
+      const { headings } = readDocumentStructure('52012PC0011', body, format, 'FR', html);
+      expect(headings).toEqual([
+        expect.objectContaining({ label: 'Recital 1' }),
+        expect.objectContaining({ label: 'Article 91', title: 'Entrée en vigueur et application' }),
+      ]);
+    }
+  });
+
   it('uses the Word adoption formula to separate objectives, unstyled recitals and amendments', () => {
     const html = [
       '<p class="ManualHeading2">1) Explanatory text.</p><p>Whereas:</p>',

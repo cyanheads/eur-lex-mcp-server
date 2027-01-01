@@ -247,7 +247,7 @@ export const MAX_SELECTION_RANGE = 500;
  * end of the body (#117); numbered paragraphs nest inside headings and stop at
  * the next paragraph, heading, operative part, or footnote separator (#280).
  */
-const RANK: Record<SectionKind, number> = {
+export const RANK: Readonly<Record<SectionKind, number>> = {
   chapter: 1,
   annex: 1,
   heading: 1,
@@ -463,6 +463,8 @@ interface Vocabulary {
   annexWord: RegExp;
   /** The word for one (French "premier"), read as article number 1. */
   articleOne: string | undefined;
+  /** Article number before a proposal title in the same paragraph. */
+  articlePrefix: RegExp;
   /** True when the language writes chapter numbers before the keyword (HU, FI, ET, LV, LT). */
   chapterNumberFirst: boolean;
   /** The language's chapter keyword alone ("FEJEZET", "LUKU") for two-line headings (#272). */
@@ -602,13 +604,16 @@ function keywordSource(keyword: string): string {
  * first attach to it ("34 artiklan", #131). `number` is the number's pattern
  * source, with one capture group.
  */
-function linePattern(form: string, number: string): RegExp {
+function articlePatterns(form: string, number: string) {
   const { keyword, numberFirst } = splitForm(form);
   const word = keywordSource(keyword);
-  return new RegExp(
-    numberFirst ? `^${number}\\s+${word}\\p{Ll}*\\s*$` : `^${word}\\s+${number}\\s*$`,
-    'u',
-  );
+  const prefix = numberFirst ? `^${number}\\s+${word}\\p{Ll}*` : `^${word}\\s+${number}`;
+  return {
+    line: new RegExp(`${prefix}\\s*$`, 'u'),
+    // A title can touch the number ("Article 2Tasks"). A single letter or
+    // pair still belongs to the number ("Article 2a", "Article 325az").
+    beforeTitle: new RegExp(`${prefix}(?=\\s+\\p{Lu}|\\p{Lu}\\p{Ll}{2})`, 'u'),
+  };
 }
 
 /**
@@ -718,7 +723,12 @@ function vocabularyFor(language: EurLexLanguage): Vocabulary {
   const words = (['article', 'chapter', 'section', 'annex'] as const)
     .map((kind) => keywordSource(splitForm(forms[kind]).keyword))
     .join('|');
+  const article = articlePatterns(
+    forms.article,
+    `(\\d+(?:${articleSuffix})?${one})(?:${ordinalSuffix}|\\\\?\\.)?`,
+  );
   const vocabulary: Vocabulary = {
+    articlePrefix: article.beforeTitle,
     annexWord: new RegExp(`^(?:annex|${keywordSource(splitForm(forms.annex).keyword)})$`, 'iu'),
     articleOne: forms.articleOne,
     chapterNumberFirst: chapterSplit.numberFirst,
@@ -729,10 +739,7 @@ function vocabularyFor(language: EurLexLanguage): Vocabulary {
     sectionWord: new RegExp(`^${keywordSource(sectionSplit.keyword)}$`, 'iu'),
     selectorWord: new RegExp(`^(?:${words})$`, 'iu'),
     lines: {
-      article: linePattern(
-        forms.article,
-        `(\\d+(?:${articleSuffix})?${one})(?:${ordinalSuffix}|\\\\?\\.)?`,
-      ),
+      article: article.line,
       chapter: titledPattern(forms.chapter, divisionNumberSource(chapterSplit.numberFirst)),
       section: titledPattern(forms.section, divisionNumberSource(sectionSplit.numberFirst)),
       annex: annexPattern(forms.annex),
@@ -974,7 +981,11 @@ function neutralNumber(token: string): string {
 // --- HTML / Markdown: rendered-text line matching ---
 
 interface RawLine {
+  /** Legacy proposal heading and title in one paragraph. */
+  joinedHeading?: NonNullable<ReturnType<typeof classifyStructural>>;
   offset: number;
+  /** Inside a quoted sequence of provisions inserted into another act. */
+  quoted?: boolean;
   raw: string;
   visible: string;
 }
@@ -1547,12 +1558,12 @@ function textHeadingLines(
     const ln = lines[i];
     if (!ln?.visible) continue;
 
-    const c = classifyStructural(ln.visible, vocabulary);
+    const c = ln.joinedHeading ?? classifyStructural(ln.visible, vocabulary);
     if (c) {
       const at = ln.offset + firstVisibleOffset(ln.raw);
       const classes = pClasses ? pClasses(at) : EMPTY_CLASSES;
       const inAnnex = annexStart !== -1 && ln.offset >= annexStart && c.kind !== 'annex';
-      const quoted = classes.some((cls) => QUOTED_HEADING_CLASS_RE.test(cls));
+      const quoted = ln.quoted || classes.some((cls) => QUOTED_HEADING_CLASS_RE.test(cls));
       const classed =
         c.kind === 'article' && classes.some((cls) => ARTICLE_HEADING_CLASSES.has(cls));
       found.push({
@@ -1877,21 +1888,24 @@ function resolveHtmlTitles(
 function parseHtmlHeadings(
   html: string,
   vocabulary: Vocabulary,
+  proposal: boolean,
 ): {
   html: string;
   found: HeadingLine[];
   lines: RawLine[];
   own: HeadingLine[];
   pEvents: ParagraphEvent[];
+  preamble?: ProposalPreamble;
 } {
-  const lines = splitLines(html, true);
   const tableEvents = nestingEvents(html, TABLE_TAG_RE);
   const pEvents = paragraphEvents(html);
+  const preamble = proposal ? proposalPreamble(html, pEvents, vocabulary) : undefined;
+  const lines = preamble?.lines ?? splitLines(html, true);
   const { subdivisions, articleEliTitleEvents } = htmlSubdivisions(html);
   const found = htmlHeadingLines(html, lines, vocabulary, tableEvents, pEvents, subdivisions);
   const own = found.filter((h) => !h.foreign);
   resolveHtmlTitles(own, lines, vocabulary, tableEvents, pEvents, articleEliTitleEvents);
-  return { html, found, lines, own, pEvents };
+  return { html, found, lines, own, pEvents, ...(preamble && { preamble }) };
 }
 
 /**
@@ -2114,20 +2128,27 @@ function parseTextStructure(
   vocabulary: Vocabulary,
   html: boolean,
   sourceHtml: string | undefined,
+  proposal = false,
 ): DocumentStructure {
   let lines: RawLine[];
   let structural: HeadingLine[];
   let parsedSource: ReturnType<typeof parseHtmlHeadings> | undefined;
 
   if (html) {
-    parsedSource = parseHtmlHeadings(content, vocabulary);
+    parsedSource = parseHtmlHeadings(content, vocabulary, proposal);
     lines = parsedSource.lines;
     structural = parsedSource.own;
   } else {
     lines = splitLines(content, false);
+    parsedSource =
+      sourceHtml === undefined ? undefined : parseHtmlHeadings(sourceHtml, vocabulary, proposal);
+    const intro = parsedSource?.preamble?.intro;
+    if (intro) {
+      const start = lines.findIndex((line) => line.visible === intro);
+      if (start >= 0) lines = lines.slice(start);
+    }
     const nextVisible = nextNonEmptyLines(lines);
     const textFound = textHeadingLines(lines, nextVisible, vocabulary);
-    parsedSource = sourceHtml === undefined ? undefined : parseHtmlHeadings(sourceHtml, vocabulary);
     if (parsedSource && parsedSource.found.length > 0) {
       const candidates = markdownCandidates(lines, nextVisible, textFound, parsedSource.found);
       const alignment = alignMarkdown(candidates, parsedSource.found, parsedSource.own);
@@ -2154,7 +2175,8 @@ function parseTextStructure(
   const source = html ? content : sourceHtml;
   const own = parsedSource?.own ?? structural;
   const divided = own.some((h) => h.kind === 'article' || h.kind === 'chapter');
-  if (source && !divided && GUIDANCE_MARK_RE.test(source)) {
+  const adoption = parsedSource && adoptionBoundary(parsedSource, html ? undefined : lines);
+  if (source && !divided && !adoption && GUIDANCE_MARK_RE.test(source)) {
     const annexed = ownAnnexes(own, source.search(GUIDANCE_MARK_RE));
     // An annex can repeat the main text's headings and number its points and notes from (1).
     const annexAt = annexed.length
@@ -2189,7 +2211,7 @@ function parseTextStructure(
   // No chapter/section/article/annex heading anywhere → not a structured act
   // (e.g. case law). Bare recital-looking markers alone don't constitute
   // detectable structure, so return nothing and let the caller degrade.
-  if (structural.length === 0) return { headings: [], boundaries: [] };
+  if (structural.length === 0 && !adoption) return { headings: [], boundaries: [] };
 
   // A proposal can summarize chapters before its preamble or amend an act
   // without an Article 1. The adoption formula is a stronger boundary in both cases.
@@ -2198,10 +2220,10 @@ function parseTextStructure(
       .filter((h) => h.kind === 'article' || h.kind === 'chapter' || h.kind === 'section')
       .map((h) => h.offset),
   );
-  const adoption = parsedSource && adoptionBoundary(parsedSource, html ? undefined : lines);
-  const recitals = Number.isFinite(firstEnacting)
-    ? actRecitals(lines, firstEnacting, parsedSource, adoption)
-    : [];
+  const recitals =
+    adoption || Number.isFinite(firstEnacting)
+      ? actRecitals(lines, firstEnacting, parsedSource, adoption)
+      : [];
 
   const all: ActHeading[] = [
     ...structural.map(
@@ -2233,16 +2255,113 @@ function parseTextStructure(
   };
 }
 
-/** Locate the Word enacting formula in the same language and format as the body. */
+interface ProposalPreamble {
+  formula: number;
+  intro: string;
+  lines: RawLine[];
+  marker: RegExp;
+}
+
+/** Some proposals continue a numbered list from the memorandum (52011PC0141). */
+const PERIOD_RECITAL_RE = /^(\d+)\\?\.(?:\s|$)/;
+
+/** The article number may itself wrap, or the title can follow it without a break. */
+function proposalHeading(raw: string, visible: string, vocabulary: Vocabulary) {
+  const prefix = vocabulary.articlePrefix.exec(visible)?.[0];
+  const split = raw.indexOf('\n');
+  if (!prefix && split === -1) return;
+  const heading = classifyStructural(prefix ?? visibleText(raw.slice(0, split)), vocabulary);
+  if (!heading || heading.title || (heading.kind === 'article' && !prefix)) return;
+  const title = prefix ? visible.slice(prefix.length).trim() : visibleText(raw.slice(split + 1));
+  if (
+    !title ||
+    (UNCLASSED_ARTICLE_BODY_RE.test(title) && !(prefix && split !== -1 && title.endsWith('.')))
+  )
+    return;
+  return { ...heading, title };
+}
+
+/**
+ * Before Word styles, a proposal's preamble starts with a colon introducing
+ * numbered grounds and ends with an uppercase adoption formula. Keep whole paragraphs:
+ * a wrapped reference can occupy a source line just like an article number.
+ */
+function proposalPreamble(
+  html: string,
+  events: ParagraphEvent[],
+  vocabulary: Vocabulary,
+): ProposalPreamble | undefined {
+  if (
+    events.some(({ classes }) => classes.includes('Formuledadoption') || hasRecitalStyle(classes))
+  ) {
+    return;
+  }
+  const english = vocabulary === vocabularyFor('EN');
+  const lines: RawLine[] = [];
+  let start = -1;
+  let marker: RegExp | undefined;
+  let formula: number | undefined;
+  let quotedFrom: number | undefined;
+  for (const [index, event] of events.entries()) {
+    if (!event.id) continue;
+    const raw = html.slice(event.at, events[index + 1]?.at);
+    const visible = visibleText(raw);
+    if (!visible) continue;
+    const line: RawLine = { offset: event.at, raw, visible };
+    if (formula === undefined) {
+      const adopted = english
+        ? /^(?:HAS |HAVE )?(?:ADOPTED|DECIDED|ADOPTS?) /.test(visible)
+        : marker && /^\p{Lu}/u.test(visible) && visible.includes(' ') && isCapitalized(visible);
+      if (adopted) {
+        // A second act in an annex can have a numbered preamble of its own.
+        if (!marker) return;
+        formula = event.at;
+      } else if (
+        english
+          ? visible.toLowerCase() === 'whereas:'
+          : !marker && visible.endsWith(':') && !isCapitalized(visible)
+      ) {
+        start = lines.length;
+      } else if (start >= 0 && !marker) {
+        if (RECITAL_RE.test(visible)) marker = RECITAL_RE;
+        else if (PERIOD_RECITAL_RE.test(visible)) marker = PERIOD_RECITAL_RE;
+        // Recasts put revision markers between the introduction and first recital.
+        else if (!/^(?:new$|[òðê] )/i.test(visible)) start = -1;
+      }
+    } else {
+      const heading = proposalHeading(raw, visible, vocabulary);
+      if (heading) line.joinedHeading = heading;
+      if (quotedFrom === undefined && /^["“‘]/.test(visible)) {
+        const opening = visible.slice(1).trimStart();
+        if (vocabulary.articlePrefix.test(opening) || vocabulary.lines.article.test(opening)) {
+          quotedFrom = lines.length;
+        }
+      }
+      if (quotedFrom !== undefined && /["”’][.;,]?$/.test(visible)) {
+        for (const quoted of lines.slice(quotedFrom)) quoted.quoted = true;
+        line.quoted = true;
+        quotedFrom = undefined;
+      }
+    }
+    lines.push(line);
+  }
+  const intro = lines[start]?.visible;
+  return intro && marker && formula !== undefined
+    ? { intro, formula, marker, lines: lines.slice(start) }
+    : undefined;
+}
+
+/** Locate the enacting formula in the same language and format as the body. */
 function adoptionBoundary(
-  { html, pEvents }: ReturnType<typeof parseHtmlHeadings>,
+  { html, pEvents, preamble }: ReturnType<typeof parseHtmlHeadings>,
   markdown?: readonly RawLine[],
 ) {
-  const formula = pEvents.find((event) => event.classes.includes('Formuledadoption'));
-  if (!formula) return;
-  const sourceOffset = lineAnchored(html, formula.at);
+  const formula =
+    preamble?.formula ?? pEvents.find((event) => event.classes.includes('Formuledadoption'))?.at;
+  if (formula === undefined) return;
+  const sourceOffset = lineAnchored(html, formula);
   if (!markdown) return { sourceOffset, offset: sourceOffset };
-  const words = withoutScriptChars(openingWords(html, formula.at));
+  const words = withoutScriptChars(openingWords(html, formula));
   if (!words) return;
   const line = markdown.find((entry) => plainMarkdown(entry.visible).startsWith(words));
   return line ? { sourceOffset, offset: line.offset } : undefined;
@@ -2274,6 +2393,9 @@ function actRecitals(
   source: ReturnType<typeof parseHtmlHeadings> | undefined,
   adoption: ReturnType<typeof adoptionBoundary>,
 ): ActHeading[] {
+  if (source?.preamble && adoption) {
+    return recitalsBefore(lines, adoption.offset, undefined, source.preamble.marker);
+  }
   if (!source || (!adoption && !source.pEvents.some((p) => hasRecitalStyle(p.classes)))) {
     return recitalsBefore(lines, end);
   }
@@ -2373,11 +2495,12 @@ function recitalsBefore(
   lines: readonly RawLine[],
   end: number,
   accept?: (line: RawLine, number: number) => boolean,
+  marker = RECITAL_RE,
 ): ActHeading[] {
   const recitals: ActHeading[] = [];
   for (const ln of lines) {
     if (ln.offset >= end) break;
-    const number = RECITAL_RE.exec(ln.visible)?.[1];
+    const number = marker.exec(ln.visible)?.[1];
     if (number === undefined) continue;
     if (accept && !accept(ln, Number(number))) continue;
     recitals.push({ kind: 'recital', number, label: `Recital ${number}`, offset: ln.offset });
@@ -3425,6 +3548,15 @@ export function readDocumentStructure(
   language: EurLexLanguage,
   sourceHtml?: string,
 ): DocumentStructure {
+  if (format !== 'xml' && /^5\d{4}PC/.test(celex)) {
+    return parseTextStructure(
+      content,
+      vocabularyFor(language),
+      format === 'html',
+      sourceHtml,
+      true,
+    );
+  }
   if (!isCaseLawCelex(celex)) return readActStructure(content, format, language, sourceHtml);
   const ruling = RULING_CELEX_RE.test(celex);
   let parsed: {
