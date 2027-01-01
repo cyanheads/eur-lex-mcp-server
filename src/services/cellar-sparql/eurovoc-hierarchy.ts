@@ -101,24 +101,30 @@ export async function readConceptPositions(
   uris: readonly string[],
   lang: string,
   ctx: Context,
+  deadlineMs: number,
 ): Promise<Map<string, ConceptPosition> | undefined> {
   const positions = new Map<string, ConceptPosition>();
   if (uris.length === 0) return positions;
+  // A shared vocabulary download used a different context, but still spent this caller's time.
+  const timeoutMs = Math.min(BEST_EFFORT_READ_TIMEOUT_MS, deadlineMs - Date.now());
+  if (timeoutMs <= 0) return;
   let rows: SparqlBinding[];
   try {
     rows = await svc.query(
       `
 SELECT ?concept ?broader ?broaderLabel (COUNT(DISTINCT ?narrower) AS ?narrowerCount) WHERE {
   VALUES ?concept { ${uris.map((uri) => `<${uri}>`).join(' ')} }
-  OPTIONAL { ?concept skos:broader ?broader . }
   OPTIONAL {
-    ?broader skos:prefLabel ?broaderLabel .
-    FILTER(LANG(?broaderLabel) = "${lang}")
+    ?concept skos:broader ?broader .
+    OPTIONAL {
+      ?broader skos:prefLabel ?broaderLabel .
+      FILTER(LANG(?broaderLabel) = "${lang}")
+    }
   }
   OPTIONAL { ?narrower skos:broader ?concept . }
 } GROUP BY ?concept ?broader ?broaderLabel`,
       ctx,
-      { timeoutMs: BEST_EFFORT_READ_TIMEOUT_MS },
+      { timeoutMs },
     );
   } catch (error) {
     if (!isDegradableCellarError(error, ctx.signal)) throw error;

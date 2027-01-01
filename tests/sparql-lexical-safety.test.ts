@@ -343,10 +343,9 @@ const EXEMPT: Record<string, string> = {
   ),
 };
 
-/** Free-text and URI inputs: each must reach a query, so the gate cannot pass vacuously. */
+/** Free-text and URI inputs used in SPARQL must reach a query, so the gate cannot pass vacuously. */
 const MUST_REACH = [
   'eurlex_lookup_celex.identifier',
-  'eurlex_browse_subjects.keyword',
   'eurlex_search_documents.keyword',
   'eurlex_search_documents.author_institution',
   'eurlex_search_documents.eurovoc_concept',
@@ -442,10 +441,51 @@ describe('SPARQL lexical safety of caller input', () => {
       `no benign value for ${gateCase.id} parses with its seeded siblings, so no variant reaches the handler`,
     ).toBe(true);
     expect(findings).toEqual([]);
+    if (
+      gateCase.id === 'eurlex_browse_subjects.keyword' ||
+      gateCase.id === 'eurlex_get_document.find'
+    ) {
+      expect(reached, `${gateCase.id} must stay in local matching`).toBe(false);
+    }
     if (MUST_REACH.includes(gateCase.id)) {
       expect(reached, `${gateCase.id} never reached a query`).toBe(true);
     }
   });
+
+  it('lexes exact national file numbers even when they resemble another identifier', async () => {
+    const target = targets.find((t) => t.name === 'eurlex_lookup_celex');
+    if (!target) throw new Error('Missing CELEX lookup');
+    const result = await runCase({
+      id: 'national_file_number',
+      target,
+      build: (identifier) => ({ identifier, identifier_type: 'national_file_number' }),
+    });
+    expect(result).toEqual({ benignParses: true, reached: true, findings: [] });
+    expect(captured.some((q) => q.includes('cdm:resource_legal_id_local'))).toBe(true);
+  });
+
+  it.each(['effect', 'transposition', 'deadline', 'ends'])(
+    'lexes combined effective bounds for %s',
+    async (effective_type) => {
+      const target = targets.find((t) => t.name === 'eurlex_search_documents');
+      if (!target) throw new Error('Missing document search');
+      const parsed = target.schema.parse({
+        effective_type,
+        effective_from: '2027-01-01',
+        effective_to: '2027-01-31',
+        published_from: '2020-01-01',
+      });
+      captured.length = 0;
+      await target.handler(
+        parsed as never,
+        createMockContext({ errors: target.errors } as never) as never,
+      );
+      const page = captured.find((q) => q.includes('GROUP BY ?celexNumber'));
+      expect(page).toContain('"2027-01-01"^^xsd:date');
+      expect(page).toContain('"2027-01-31"^^xsd:date');
+      expect(sparqlLexicalIssues(page ?? '')).toEqual([]);
+    },
+  );
 
   it('lexes the per-member-state count eurlex_get_relations builds from a work_uri (#182)', async () => {
     const target = targets.find((t) => t.name === 'eurlex_get_relations');

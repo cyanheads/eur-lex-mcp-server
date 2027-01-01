@@ -70,11 +70,6 @@ const TOOLS: [name: string, definition: Contract, call: () => Promise<ToolResult
     eurlex_get_cases,
     () => runToolContract(eurlex_get_cases, { keyword: WORDS }),
   ],
-  [
-    'eurlex_browse_subjects',
-    eurlex_browse_subjects,
-    () => runToolContract(eurlex_browse_subjects, { keyword: WORDS }),
-  ],
 ];
 
 const DEFINITIONS: [name: string, definition: Contract][] = [
@@ -98,7 +93,6 @@ const RECOVERY_NAMES: [name: string, definition: Contract, names: string[], exam
     'R0679',
   ],
   ['eurlex_get_cases', eurlex_get_cases, ['keyword', 'case_number'], 'C0131'],
-  ['eurlex_browse_subjects', eurlex_browse_subjects, ['keyword']],
   ['eurlex://document/{celexNumber}', eurlex_document_resource, ['CELEX number']],
 ];
 
@@ -126,7 +120,7 @@ function declaredRecovery(definition: Contract): string {
 const readOverWire = resourceReader(eurlex_document_resource);
 
 describe('request_too_large on every definition whose query grows with its input (#206)', () => {
-  /** Every body POSTed to CELLAR, each answered with no rows. */
+  /** Every body POSTed to CELLAR. Even a language without labels carries EuroVoc notation. */
   let bodies: string[];
 
   beforeEach(() => {
@@ -148,7 +142,20 @@ describe('request_too_large on every definition whose query grows with its input
         return {
           ok: true,
           status: 200,
-          text: async () => JSON.stringify({ head: { vars: [] }, results: { bindings: [] } }),
+          text: async () =>
+            JSON.stringify({
+              head: { vars: [] },
+              results: {
+                bindings: init.body.includes('skos:notation')
+                  ? [
+                      {
+                        concept: { type: 'uri', value: 'http://eurovoc.europa.eu/1' },
+                        terms: { type: 'literal', value: 'n1' },
+                      },
+                    ]
+                  : [],
+              },
+            }),
         };
       }),
     );
@@ -211,57 +218,19 @@ describe('request_too_large on every definition whose query grows with its input
     },
   );
 
-  /**
-   * The keyword length eurlex_browse_subjects' `when` states: its thesaurus queries fit
-   * up to 616 ASCII characters, whether or not the keyword holds a dash. A dash keyword
-   * whose folded query would not fit is sent as v0.21.2 sent it (#240).
-   */
-  it.each([
-    ['with no dash', 616, (n: number) => 'a'.repeat(n)],
-    ['holding a hyphen', 616, (n: number) => `a-${'a'.repeat(n - 2)}`],
-  ])(
-    'eurlex_browse_subjects searches a keyword %s of %i ASCII characters and refuses one more, unsent',
-    async (_label, longest, keywordOf) => {
-      const fits = await runToolContract(eurlex_browse_subjects, { keyword: keywordOf(longest) });
-
-      expect(fits.isError).toBeFalsy();
-
-      bodies = [];
-      const refused = await runToolContract(eurlex_browse_subjects, {
-        keyword: keywordOf(longest + 1),
-      });
-
-      expect(refused.isError).toBe(true);
-      expect(refused.structuredContent).toMatchObject({
-        error: { data: { reason: 'request_too_large', limitBytes: 8_192 } },
-      });
-      expect(bodies).toEqual([]);
+  it.each([586, 600, 616, 617, 9000])(
+    'keeps a %i-character EuroVoc keyword out of the vocabulary query',
+    async (size) => {
+      const keyword = 'anti-dumping '.padEnd(size, 'a');
+      const result = await runToolContract(eurlex_browse_subjects, { keyword });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({ total: 0 });
+      expect(bodies).toHaveLength(1);
+      expect(bodies[0]).toContain('skos:altLabel');
+      expect(bodies[0]).not.toContain('anti-dumping');
+      expect(Buffer.byteLength(bodies[0] ?? '', 'utf8')).toBeLessThanOrEqual(8_192);
     },
   );
-
-  it('eurlex_browse_subjects sends a 586-character dash keyword, whose folded query fits, with the dash fold', async () => {
-    const result = await runToolContract(eurlex_browse_subjects, {
-      keyword: `a-${'a'.repeat(584)}`,
-    });
-
-    expect(result.isError).toBeFalsy();
-    expect(bodies).toHaveLength(1);
-    expect(bodies[0]).toContain('REPLACE(STR(?label)');
-    expect(Buffer.byteLength(bodies[0] ?? '', 'utf8')).toBeLessThanOrEqual(8_192);
-  });
-
-  it('eurlex_browse_subjects answers a 600-character dash keyword v0.21.2 answered, with the dashes compared as typed', async () => {
-    const keyword = `anti-dumping ${'a'.repeat(587)}`;
-
-    const result = await runToolContract(eurlex_browse_subjects, { keyword });
-
-    expect(result.isError).toBeFalsy();
-    expect(bodies).toHaveLength(1);
-    expect(bodies[0]).toContain(
-      `FILTER(CONTAINS(LCASE(STR(?label)), "${keyword}") || BOUND(?altValue))`,
-    );
-    expect(bodies[0]).not.toContain('REPLACE(');
-  });
 
   it('eurlex://document/{celexNumber} answers an oversized CELEX with request_too_large and its own recovery', async () => {
     const recovery = declaredRecovery(eurlex_document_resource);

@@ -19,11 +19,11 @@ import {
   type CelexFragmentRoute,
   celexFragmentRoute,
   dashFolded,
+  eurovocKey,
   isUnaccentedText,
   keywordMatchPattern,
   keywordTitleExpression,
   keywordTitlePhrase,
-  labelText,
   readNfc,
 } from '@/services/cellar-sparql/keyword-match.js';
 import { bestCpuMs } from '../helpers/cpu-time.js';
@@ -1587,11 +1587,9 @@ describe('the dash fold of eurlex_browse_subjects (#240)', () => {
     expect(dashFolded(keyword)).toBeUndefined();
   });
 
-  it('reads a label with its dashes written - before lowercasing it, and plainly otherwise', () => {
-    expect(labelText('?label', true)).toBe(
-      'LCASE(REPLACE(STR(?label), "[\u2010-\u2015\u2212]", "-"))',
-    );
-    expect(labelText('?altValue', false)).toBe('LCASE(STR(?altValue))');
+  it('compares source labels and caller text alike across case, accents and dashes', () => {
+    expect(eurovocKey('VIE PRIVÉE–Santé')).toBe('vie privee-sante');
+    expect(eurovocKey('vie prive\u0301e-SANTE')).toBe('vie privee-sante');
   });
 });
 
@@ -1602,7 +1600,7 @@ describe('the dash fold of eurlex_browse_subjects (#240)', () => {
 function readCallerText(text: string): void {
   keywordTitleExpression(text);
   readNfc(text).toLowerCase();
-  dashFolded(text);
+  eurovocKey(text);
   isUnaccentedText(text);
 }
 

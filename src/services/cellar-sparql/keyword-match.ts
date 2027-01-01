@@ -283,30 +283,18 @@ function isCelexShaped(keyword: string): boolean {
  */
 const DASH = new RegExp(DASH_CLASS, 'u');
 
-/** {@link DASH} but hyphen-minus, as a JavaScript pattern and as a SPARQL regex. */
+/** A EuroVoc keyword and its labels use the same dash spelling. */
 const OTHER_DASHES = /[\u2010-\u2015\u2212]/gu;
-const OTHER_DASHES_SPARQL = '"[\u2010-\u2015\u2212]"';
 
-/**
- * `text` with every dash written `-`, or undefined when it holds none (#240). EuroVoc
- * labels hold hyphens and some en and em dashes (`Forum on China–Africa Cooperation`,
- * `Bucharest — Ilfov`), so a dash-holding keyword is compared against labels read
- * through {@link labelText} with the dash fold.
- */
+/** Return undefined on dash-free text to avoid a second copy of long search terms. */
 export function dashFolded(text: string): string | undefined {
   return DASH.test(text) ? text.replace(OTHER_DASHES, '-') : undefined;
 }
 
-/**
- * A label variable lowercased for a substring comparison, with its dashes written
- * `-` when `foldDashes` is set. The dash fold runs before the lowercasing: on a
- * stored label, CELLAR's Virtuoso leaves en and em dashes in place when the class
- * replace runs over `LCASE`'s result (live, 2026-12-18).
- */
-export function labelText(variable: `?${string}`, foldDashes: boolean): string {
-  return foldDashes
-    ? `LCASE(REPLACE(STR(${variable}), ${OTHER_DASHES_SPARQL}, "-"))`
-    : `LCASE(STR(${variable}))`;
+/** Local EuroVoc comparison key. Preserve the source spelling for display and sorting. */
+export function eurovocKey(text: string): string {
+  const nfc = readNfc(text);
+  return (dashFolded(nfc) ?? nfc).toLowerCase().normalize('NFD').replace(COMBINING_MARKS, '');
 }
 
 /**
