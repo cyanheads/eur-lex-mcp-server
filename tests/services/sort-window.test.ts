@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 import {
   cellarDate,
   dateRangeFilters,
+  effectiveWindowRoute,
   isPastSortWindow,
   readWindowedPage,
   SORT_WINDOW,
@@ -15,6 +16,16 @@ import {
   windowEndRoute,
   windowedLimit,
 } from '@/services/cellar-sparql/sort-window.js';
+
+describe('effective date continuation (#338)', () => {
+  it('moves the lower bound only and suggests narrowing a saturated day', () => {
+    expect(effectiveWindowRoute('2027-01-02', '2027-01-01')).toContain(
+      'effective_from=2027-01-02 and offset 0',
+    );
+    expect(effectiveWindowRoute('2027-01-01', '2027-01-01')).toContain('add another filter');
+    expect(effectiveWindowRoute(undefined, '2027-01-01')).not.toContain('effective_from=');
+  });
+});
 
 describe('CELLAR undated placeholder (#184)', () => {
   it('is 1001-01-01, and the date_to-only floor sits below it', () => {

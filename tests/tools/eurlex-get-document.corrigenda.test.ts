@@ -678,6 +678,8 @@ describe('a corrigenda read CELLAR does not answer (#242)', () => {
     answer = [];
     const { structured } = await getDocument(INPUT);
     expect(structured.corrigenda).toBeUndefined();
+    // The successful control must expire before attempting the failed read.
+    vi.setSystemTime(Date.now() + 5 * 60_000);
     return structured;
   }
 

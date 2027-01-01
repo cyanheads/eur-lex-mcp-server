@@ -32,7 +32,13 @@ import {
   CellarSparqlService,
   getCellarSparqlService,
 } from '@/services/cellar-sparql/cellar-sparql-service.js';
+import {
+  authorNames,
+  creatorClause,
+  resolveAuthorPage,
+} from '@/services/cellar-sparql/document-author.js';
 import { isSafeSparqlIri, isValidCalendarDate } from '@/services/cellar-sparql/eli-resolution.js';
+import { qualifyingEndPattern, realDateFilter } from '@/services/cellar-sparql/end-dates.js';
 import {
   eurovocConceptClause,
   startNarrowerCount,
@@ -40,6 +46,7 @@ import {
 import {
   IN_FORCE_PATTERNS,
   IN_FORCE_VARIABLES,
+  readFutureEnd,
   readInForce,
 } from '@/services/cellar-sparql/in-force.js';
 import {
@@ -53,11 +60,12 @@ import {
   fetchLegislativeProceduresBatch,
   PROCEDURE_STATUS_VALUES,
 } from '@/services/cellar-sparql/legislative-procedures.js';
+import { fetchNationalDecisions } from '@/services/cellar-sparql/national-decisions.js';
 import { isConsolidatedCelex } from '@/services/cellar-sparql/relation-traversal.js';
-import { AUTHOR_MATCH } from '@/services/cellar-sparql/search-phrase.js';
 import {
   cellarDate,
   dateRangeFilters,
+  effectiveWindowRoute,
   emptyOffsetNotice,
   isPastSortWindow,
   readWindowedPage,
@@ -83,6 +91,12 @@ const RESOURCE_TYPE_BASE = 'http://publications.europa.eu/resource/authority/res
 
 /** Documents served per call; a larger `limit` is clamped to it. */
 const MAX_PAGE_SIZE = 100;
+const EFFECTIVE_TYPES = ['effect', 'transposition', 'deadline', 'ends'] as const;
+const EFFECTIVE_PREDICATES = {
+  effect: 'cdm:resource_legal_date_entry-into-force',
+  transposition: 'cdm:directive_date_transposition',
+  deadline: 'cdm:resource_legal_date_deadline',
+} as const;
 
 const DOCUMENT_TYPES = [
   'REG',
@@ -367,7 +381,7 @@ function narrowerConceptsNotice(count: number | undefined): string | undefined {
 
 /** A blank form field is unset. Calendar and ordering errors carry the tool's typed reason. */
 function dateBound(
-  field: 'date_from' | 'date_to' | 'published_from' | 'published_to',
+  field: `${'date' | 'published' | 'effective'}_${'from' | 'to'}`,
   description: string,
 ) {
   return z
@@ -416,6 +430,12 @@ const DOCUMENT_SUMMARY = z
       .string()
       .optional()
       .describe('Document type label(s), comma-separated; absent if unrecorded.'),
+    effective_dates: z
+      .array(z.string().describe('Matching calendar day (YYYY-MM-DD).'))
+      .optional()
+      .describe(
+        'Distinct matching days of the requested effective_type in ascending order, only for effective date searches.',
+      ),
     publication_date: z
       .string()
       .optional()
@@ -434,7 +454,23 @@ const DOCUMENT_SUMMARY = z
       .describe(
         'Whether the act (or consolidated base act) is in force; false includes repealed, expired, or not yet in force. Absent when unrecorded; absent does not mean false. The in_force filter returns no consolidated text.',
       ),
-    title: z.string().optional().describe('English title; absent if unrecorded.'),
+    end_of_validity: z
+      .string()
+      .optional()
+      .describe(
+        "Latest future end (YYYY-MM-DD UTC) recorded for an act in force or a consolidation's base act. Excludes partial ends and terms of office. Check end_dates on eurlex_get_document for dependencies.",
+      ),
+    title: z
+      .string()
+      .optional()
+      .describe(
+        'English title, falling back to the recorded work title for national decisions. Absent if unrecorded.',
+      ),
+    countries: z
+      .array(z.string())
+      .optional()
+      .describe('Originating country codes (alpha-3) for national decisions, where recorded.'),
+    ecli: z.string().optional().describe('ECLI of a national decision, where recorded.'),
     legal_basis: z
       .array(z.string().describe('CELEX number, or the target URI when no CELEX is recorded.'))
       .optional()
@@ -467,7 +503,7 @@ const DOCUMENT_SUMMARY = z
 export const eurlex_search_documents = tool('eurlex_search_documents', {
   title: 'Search EU Documents',
   description:
-    'Search EU legislation, treaties, international agreements, preparatory acts, and Commission communications, reports, and staff working documents across the CELLAR corpus by document type, document or Official Journal publication date range, EuroVoc subject, author institution, and in-force status. Keyword matches English titles and CELEX strings only — there is no full-text body search. Corrigenda are excluded by default so primary acts fill the page (set include_corrigenda to include them). Returns a page of CELEX numbers, work URIs, type labels, dates, and titles, newest first, each flagged with is_consolidated and is_corrigendum, with legal bases and in_force where CELLAR records them, and with legislative procedures (reference and status) where the work belongs to one. At least one filter is required.',
+    'Search EU legislation, treaties, international agreements, preparatory acts, and Commission communications, reports, and staff working documents across the CELLAR corpus by document type, document, Official Journal publication or effective date range, EuroVoc subject, author institution, and in-force status. Keyword matches English titles and CELEX strings only — there is no full-text body search. Corrigenda are excluded by default so primary acts fill the page (set include_corrigenda to include them). Returns a page of CELEX numbers, work URIs, type labels, dates, and titles, soonest first for effective dates and newest first otherwise, each flagged with is_consolidated and is_corrigendum, with legal bases and in_force where CELLAR records them, and with legislative procedures (reference and status) where the work belongs to one. At least one filter is required.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     keyword: z
@@ -496,7 +532,7 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
       .boolean()
       .default(false)
       .describe(
-        'When true and document_type is set, also match consolidated texts whose basic act belongs to that document category. No effect when document_type is omitted. Consolidated rows are always tagged is_consolidated: true.',
+        'Include consolidated texts in effective date searches and document_type searches. The category matches the base act, the effective date belongs to the returned text. No effect without either filter. Consolidated rows are tagged is_consolidated: true.',
       ),
     include_corrigenda: z
       .boolean()
@@ -512,13 +548,30 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
       'date_to',
       'Document date on or before this day (YYYY-MM-DD). For Official Journal publication use published_to. Omit for no upper bound.',
     ),
+    effective_from: dateBound(
+      'effective_from',
+      'Match effective_type dates on or after this day (YYYY-MM-DD). Results run soonest first, overriding publication and document date order.',
+    ),
+    effective_to: dateBound(
+      'effective_to',
+      'Match effective_type dates on or before this day (YYYY-MM-DD). Results run soonest first, overriding publication and document date order.',
+    ),
+    effective_type: enumInput(
+      EFFECTIVE_TYPES,
+      z
+        .union([z.literal(''), z.enum(EFFECTIVE_TYPES).describe('Date category.')])
+        .optional()
+        .describe(
+          'Requires effective_from or effective_to. effect (default) includes entry into force and application, transposition selects directive transposition dates, deadline selects deadlines, ends selects validity ends excluding partial ends and terms of office. An act can have several dates. CELLAR can lag amendments that move dates.',
+        ),
+    ),
     published_from: dateBound(
       'published_from',
-      'First Official Journal publication on or after this day (YYYY-MM-DD). Excludes works without a recorded publication date and sorts by publication, newest first.',
+      'First Official Journal publication on or after this day (YYYY-MM-DD). Excludes works without a recorded publication date and sorts by publication, newest first unless an effective bound is set.',
     ),
     published_to: dateBound(
       'published_to',
-      'First Official Journal publication on or before this day (YYYY-MM-DD). Excludes works without a recorded publication date and sorts by publication, newest first.',
+      'First Official Journal publication on or before this day (YYYY-MM-DD). Excludes works without a recorded publication date and sorts by publication, newest first unless an effective bound is set.',
     ),
     eurovoc_concept: z
       .union([
@@ -565,7 +618,7 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
       .min(0)
       .default(0)
       .describe(
-        'Number of results to skip (default 0, below 10,000). CELLAR sorts at most 10,000 matches. For older publications narrow published_from/published_to, otherwise use date_from/date_to.',
+        'Number of results to skip (default 0, below 10,000). CELLAR sorts at most 10,000 matches. For later effective dates advance effective_from. For older publications narrow published_from/published_to, otherwise use date_from/date_to.',
       ),
     limit: z
       .number()
@@ -583,7 +636,7 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
     documents: z
       .array(DOCUMENT_SUMMARY)
       .describe(
-        'Newest publication first with a publication filter, otherwise newest document date first. CELEX ascending breaks ties.',
+        'Earliest matching effective date first with an effective bound, otherwise newest publication first with a publication filter or newest document date first. CELEX ascending breaks ties.',
       ),
     total: z.number().describe('Documents returned in this page.'),
     offset: z.number().describe('Applied pagination offset.'),
@@ -597,7 +650,9 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
         document_type: z.string().optional().describe('Applied document_type filter.'),
         include_consolidated: z
           .boolean()
-          .describe('Effective include_consolidated flag (applies only with document_type).'),
+          .describe(
+            'Applied include_consolidated flag for document_type and effective date searches.',
+          ),
         include_corrigenda: z.boolean().describe('Effective include_corrigenda flag.'),
         include_narrower: z
           .boolean()
@@ -606,6 +661,12 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
         date_to: z.string().optional().describe('Applied date_to filter.'),
         published_from: z.string().optional().describe('Applied published_from filter.'),
         published_to: z.string().optional().describe('Applied published_to filter.'),
+        effective_from: z.string().optional().describe('Applied effective_from filter.'),
+        effective_to: z.string().optional().describe('Applied effective_to filter.'),
+        effective_type: z
+          .enum(EFFECTIVE_TYPES)
+          .optional()
+          .describe('Applied effective date category, including the default.'),
         eurovoc_concept: z
           .string()
           .optional()
@@ -642,14 +703,14 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'offset >= 10,000 (CELLAR sort ceiling).',
       recovery:
-        'Narrow the search below 10,000 matches using published_from/published_to through the last publication date for publication searches, or date_from/date_to through the last document date otherwise. A more specific keyword also narrows the search. Page from offset 0.',
+        'Narrow the search below 10,000 matches by advancing effective_from for effective searches, using published_from/published_to through the last publication date for publication searches, or date_from/date_to through the last document date otherwise. A more specific keyword also narrows the search. Page from offset 0.',
     },
     {
       reason: 'no_filters',
       code: JsonRpcErrorCode.ValidationError,
       when: 'No narrowing filter was provided.',
       recovery:
-        'Supply at least one filter: keyword, document_type, date_from/date_to, published_from/published_to, eurovoc_concept, author_institution, or in_force.',
+        'Supply at least one filter: keyword, document_type, date_from/date_to, published_from/published_to, effective_from/effective_to, eurovoc_concept, author_institution, or in_force.',
     },
     {
       reason: 'narrower_without_concept',
@@ -659,11 +720,17 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
         'Set eurovoc_concept to the EuroVoc concept URI to widen (eurlex_browse_subjects finds one by keyword), or omit include_narrower.',
     },
     {
+      reason: 'effective_type_without_range',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'effective_type was supplied without an effective date bound.',
+      recovery: 'Add effective_from or effective_to, or omit effective_type.',
+    },
+    {
       reason: 'invalid_date_range',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Invalid calendar date, date_from > date_to or published_from > published_to.',
+      when: 'Invalid calendar date, date_from > date_to, published_from > published_to or effective_from > effective_to.',
       recovery:
-        'Supply real calendar days in YYYY-MM-DD form, with date_from on or before date_to and published_from on or before published_to.',
+        'Supply real calendar days in YYYY-MM-DD form, with date_from on or before date_to, published_from on or before published_to and effective_from on or before effective_to.',
     },
     {
       reason: 'invalid_author_institution',
@@ -698,7 +765,7 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'Search exceeded time budget (retryable) or CELLAR cost limit (not retryable).',
       recovery:
-        'Narrow the search with a closer date_from/date_to or published_from/published_to range or a more specific keyword, then search again. A partial CELEX keyword that opens with type letters needs more of its number (R0679, not R0): its lookups take as long whatever else the search sets.',
+        'Narrow the search with a closer date_from/date_to, published_from/published_to or effective_from/effective_to range or a more specific keyword, then search again. A partial CELEX keyword that opens with type letters needs more of its number (R0679, not R0): its lookups take as long whatever else the search sets.',
       thrownBy: 'service',
     },
     {
@@ -758,7 +825,9 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
     const dateTo = input.date_to;
     const publishedFrom = input.published_from;
     const publishedTo = input.published_to;
-    for (const prefix of ['date', 'published'] as const) {
+    const effectiveFrom = input.effective_from;
+    const effectiveTo = input.effective_to;
+    for (const prefix of ['date', 'published', 'effective'] as const) {
       const from = input[`${prefix}_from`];
       const to = input[`${prefix}_to`];
       if (from && !isValidCalendarDate(from)) {
@@ -779,6 +848,19 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
     }
     const byPublication = Boolean(publishedFrom || publishedTo);
     const publicationClause = byPublication ? PUBLICATION_PATTERN : '';
+    const byEffective = Boolean(effectiveFrom || effectiveTo);
+    if (input.effective_type && !byEffective) {
+      throw ctx.fail(
+        'effective_type_without_range',
+        'effective_type requires effective_from or effective_to.',
+      );
+    }
+    const effectiveType = input.effective_type || 'effect';
+    const effectiveClause = !byEffective
+      ? ''
+      : effectiveType === 'ends'
+        ? qualifyingEndPattern('?work', '?effective')
+        : `?work ${EFFECTIVE_PREDICATES[effectiveType]} ?effective . ${realDateFilter('?effective')}`;
 
     const filters: string[] = [];
     const familyClause = input.document_type
@@ -796,7 +878,10 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
     filters.push(
       ...dateRangeFilters(dateFrom, dateTo),
       ...dateRangeFilters(publishedFrom, publishedTo, '?published'),
+      ...dateRangeFilters(effectiveFrom, effectiveTo, '?effective'),
     );
+    if (byEffective && !input.include_consolidated)
+      filters.push('FILTER(!STRSTARTS(STR(?celexNumber), "0"))');
     /**
      * In-force filter, applied for either polarity. CELLAR expresses the negative:
      * Virtuoso serialises `cdm:resource_legal_in-force` as an xsd:boolean with
@@ -837,43 +922,15 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
       );
     }
 
-    /**
-     * Author institution filter — a REQUIRED graph pattern (not OPTIONAL) so the
-     * author participates in result selection. An OPTIONAL author only binds
-     * optional values and never excludes non-matching works, so an impossible
-     * author still returned normal rows (issue #6).
-     *
-     * Two CELLAR realities shape this:
-     *   1. Corporate-body names live on `skos:prefLabel` (language-tagged), not
-     *      `cdm:corporate-body_label`, which CELLAR does not expose — so the old
-     *      label match never bound even for real authors.
-     *   2. A `CONTAINS` scan over every `prefLabel` cannot prove a non-match
-     *      within the query timeout, so an unknown author would hang. Virtuoso's
-     *      `bif:contains` full-text index resolves both hits and misses in well
-     *      under a second and scales to every corporate body, not a fixed list.
-     */
-    let authorClause = '';
     const authorInput = input.author_institution?.trim();
-    if (authorInput) {
-      // Letters, digits, and single spaces only, so the value cannot break out of
-      // the bif:contains phrase or inject full-text operators.
-      const authorPhrase = keywordTitlePhrase(authorInput);
-      if (!authorPhrase) {
-        throw ctx.fail(
-          'invalid_author_institution',
-          `author_institution "${echoValue(authorInput)}" holds no letters or digits.`,
-        );
-      }
-      authorClause = `?work cdm:work_created_by_agent ?agent .
-  {
-    ?agent skos:prefLabel ?agentLabel .
-    ${AUTHOR_MATCH} "'${authorPhrase}'" .
-    FILTER(LANG(?agentLabel) = "en")
-  } UNION {
-    ?agent cdm:court_national_name ?courtName .
-    ?courtName bif:contains "'${authorPhrase}'" .
-  }`;
-    }
+    const authorPhrase = authorInput && keywordTitlePhrase(authorInput);
+    if (authorInput && !authorPhrase)
+      throw ctx.fail(
+        'invalid_author_institution',
+        `author_institution "${echoValue(authorInput)}" holds no letters or digits.`,
+      );
+    const names = authorPhrase ? authorNames(authorPhrase) : '';
+    const inlineAuthor = creatorClause(names);
 
     /**
      * A keyword with no letter or digit can match no title and no CELEX, so answering
@@ -917,6 +974,7 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
       dateTo,
       publishedFrom,
       publishedTo,
+      byEffective,
       eurovocConcept,
       authorInput,
       input.in_force !== undefined,
@@ -978,7 +1036,19 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
   }`;
     // One sentinel row past the page, cut to CELLAR's sort window.
     const paging = `LIMIT ${windowedLimit(input.offset, pageLimit)} OFFSET ${input.offset}`;
-    const order = `ORDER BY DESC(${byPublication ? '?publicationDate' : '?docDate'})`;
+    const order = byEffective
+      ? 'ORDER BY ?firstEffective'
+      : `ORDER BY DESC(${byPublication ? '?publicationDate' : '?docDate'})`;
+    const pageOrder = byEffective
+      ? '?pageFirst STR(?celexNumber)'
+      : `DESC(${byPublication ? '?pagePublication' : '?pageDate'}) ?celexNumber`;
+    // The earliest date selects the page. Keep the full matching set on that same CELEX.
+    const pageDates = byEffective
+      ? ' (MIN(STR(?effective)) AS ?pageFirst) (GROUP_CONCAT(DISTINCT STR(?effective); separator=" ") AS ?pageEffective)'
+      : '';
+    const resultDates = byEffective
+      ? ' (MIN(?pageFirst) AS ?firstEffective) (SAMPLE(?pageEffective) AS ?effectiveDates)'
+      : '';
 
     /**
      * Page-first form for a search with any date bound — the form #98 gave
@@ -1007,20 +1077,20 @@ export const eurlex_search_documents = tool('eurlex_search_documents', {
      * costs about as much as the whole query, and a keyword-only search ran faster
      * flat than paged first.
      */
-    const searchSparql = (keywordClause: string) =>
-      dateFrom || dateTo || byPublication || input.include_narrower
+    const searchSparql = (keywordClause: string, authorClause = inlineAuthor) =>
+      dateFrom || dateTo || byPublication || byEffective || input.include_narrower
         ? `
-${projection('?pageDate')}${byPublication ? ' (MIN(?pagePublication) AS ?publicationDate)' : ''} WHERE {
+${projection('?pageDate')}${byPublication ? ' (MIN(?pagePublication) AS ?publicationDate)' : ''}${resultDates} WHERE {
   {
-    SELECT ?celexNumber (SAMPLE(?date) AS ?pageDate)${byPublication ? ' (MIN(STR(?published)) AS ?pagePublication)' : ''} WHERE { ?work cdm:resource_legal_id_celex ?celexNumber .
-      ${guardedTypeClause}${publicationClause}
+    SELECT ?celexNumber (SAMPLE(?date) AS ?pageDate)${byPublication ? ' (MIN(STR(?published)) AS ?pagePublication)' : ''}${pageDates} WHERE { ?work cdm:resource_legal_id_celex ?celexNumber .
+      ${guardedTypeClause}${publicationClause}${effectiveClause}
       OPTIONAL { ?work cdm:work_date_document ?date . }
       ${eurovocClause}
       ${authorClause}
       ${keywordClause}
       ${inForceClause}
       ${filters.join('\n      ')}
-    } GROUP BY ?celexNumber ORDER BY DESC(${byPublication ? '?pagePublication' : '?pageDate'}) ?celexNumber ${paging}
+    } GROUP BY ?celexNumber ORDER BY ${pageOrder} ${paging}
   }
   ?work cdm:resource_legal_id_celex ?celexNumber .
   ${TYPE_COLUMN}
@@ -1071,6 +1141,9 @@ ${projection('?date')} WHERE {
       ...(input.date_to ? { date_to: input.date_to } : {}),
       ...(publishedFrom ? { published_from: publishedFrom } : {}),
       ...(publishedTo ? { published_to: publishedTo } : {}),
+      ...(effectiveFrom ? { effective_from: effectiveFrom } : {}),
+      ...(effectiveTo ? { effective_to: effectiveTo } : {}),
+      ...(byEffective ? { effective_type: effectiveType } : {}),
       ...(eurovocConcept ? { eurovoc_concept: eurovocConcept } : {}),
       ...(authorInput ? { author_institution: authorInput } : {}),
       ...(input.in_force !== undefined ? { in_force: input.in_force } : {}),
@@ -1087,9 +1160,9 @@ ${projection('?date')} WHERE {
       (!input.document_type || ['REG', 'DIR', 'DEC'].includes(input.document_type)) &&
       (!dateTo || dateTo >= since) &&
       (!publishedTo || publishedTo >= since);
-    const sparql = searchSparql(keywordClause);
-    const checked = recent
-      ? `SELECT * WHERE {
+    const withLoading = (sparql: string, sort: string) =>
+      recent
+        ? `SELECT * WHERE {
   {${sparql}
   } UNION {
     SELECT (COUNT(DISTINCT ?candidate) AS ?incompleteActs) WHERE {
@@ -1100,15 +1173,32 @@ ${projection('?date')} WHERE {
       FILTER NOT EXISTS { ?candidate cdm:resource_legal_id_celex ?id }
     } GROUP BY ?class
   }
-} ${order} STR(?celex)`
-      : undefined;
-    const skipCheck =
-      checked !== undefined && sparqlRequestBytes(checked) > CELLAR_REQUEST_LIMIT_BYTES;
-    const response = await withTimeoutAlternative(
-      ctx,
-      narrowingHint,
-      svc.queryWithContinuation(checked && !skipCheck ? checked : sparql, ctx),
-    );
+} ${sort}`
+        : sparql;
+    const checked = (query: string) => withLoading(query, `${order} STR(?celex)`);
+    const sparql = searchSparql(keywordClause);
+    const checkedPage = checked(sparql);
+    const skipCheck = recent && sparqlRequestBytes(checkedPage) > CELLAR_REQUEST_LIMIT_BYTES;
+    const inline = skipCheck ? sparql : checkedPage;
+    const pageQuery =
+      names && !skipCheck && sparqlRequestBytes(inline) <= CELLAR_REQUEST_LIMIT_BYTES
+        ? await resolveAuthorPage(
+            svc,
+            ctx,
+            names,
+            withLoading,
+            (clause) => checked(searchSparql(keywordClause, clause)),
+            inline,
+          )
+        : { query: inline };
+    const response =
+      'miss' in pageQuery
+        ? pageQuery.miss
+        : await withTimeoutAlternative(
+            ctx,
+            narrowingHint,
+            svc.queryWithContinuation(pageQuery.query, ctx),
+          );
     const count = response.find((row) => row.incompleteActs)?.incompleteActs?.value;
     const incomplete = count !== undefined && count !== '0';
     const loadingNotice = skipCheck
@@ -1165,6 +1255,7 @@ ${projection('?date')} WHERE {
         ...(keywordInput ? ['trying a shorter keyword'] : []),
         ...(dateFrom || dateTo ? ['expanding the date range'] : []),
         ...(byPublication ? ['expanding the publication date range'] : []),
+        ...(byEffective ? ['expanding the effective date range'] : []),
         ...filterSteps,
       ];
       const guidance =
@@ -1200,6 +1291,7 @@ ${projection('?date')} WHERE {
       ctx,
       SEARCH_WORK_COLUMNS,
     );
+    const today = new Date().toISOString().slice(0, 10);
     const rowEntries = page.map((b) => {
       const celexNumber = CellarSparqlService.bindingValue(b, 'celex') ?? '';
       const resolved = resolvedWorks.get(celexNumber);
@@ -1236,8 +1328,13 @@ ${projection('?date')} WHERE {
       if (date) doc.date = date;
       const published = CellarSparqlService.bindingValue(b, 'publicationDate');
       if (published) doc.publication_date = published.slice(0, 10);
+      const effectiveDates = CellarSparqlService.bindingValue(b, 'effectiveDates');
+      if (effectiveDates)
+        doc.effective_dates = [...new Set(effectiveDates.split(' ').filter(Boolean))].sort();
       const inForce = resolved && readInForce(resolved.workRows);
       if (inForce !== undefined) doc.in_force = inForce;
+      const end = resolved && readFutureEnd(resolved.workRows, inForce, today);
+      if (end) doc.end_of_validity = end;
       if (title) doc.title = title;
       // Both metadata reads follow the linked base act and skip sector-6 case law.
       const baseWork = resolved ? columnValues(resolved.workRows, 'baseWork')[0] : undefined;
@@ -1246,13 +1343,21 @@ ${projection('?date')} WHERE {
     });
 
     const actWorks = rowEntries.map((entry) => entry.actWork).filter((work) => work !== undefined);
-    const [proceduresRead, basesRead] = await Promise.all([
+    const documents = rowEntries.map((entry) => entry.doc);
+    const [proceduresRead, basesRead, national] = await Promise.all([
       fetchLegislativeProceduresBatch(svc, actWorks, ctx),
       fetchLegalBases(svc, actWorks, ctx),
+      fetchNationalDecisions(svc, documents, ctx),
     ]);
     const partialProcedures: string[] = [];
     const partialBases: string[] = [];
     for (const { doc, actWork } of rowEntries) {
+      const decision = national.byWork.get(doc.work_uri);
+      if (decision) {
+        if (!doc.title?.trim() && decision.title) doc.title = decision.title;
+        if (decision.countries) doc.countries = decision.countries;
+        if (decision.ecli) doc.ecli = decision.ecli;
+      }
       if (actWork === undefined) continue;
       if (proceduresRead.kind === 'read') {
         if (proceduresRead.partialWorks.has(actWork)) partialProcedures.push(doc.celex_number);
@@ -1269,7 +1374,6 @@ ${projection('?date')} WHERE {
       proceduresRead.kind === 'unread'
         ? 'Legislative procedures could not be read from CELLAR, so procedures is left out of these rows; retry, or inspect an act with eurlex_get_document.'
         : undefined;
-    const documents = rowEntries.map((entry) => entry.doc);
 
     /**
      * What an exact-concept search left out (#258), after the page's own guidance: the
@@ -1284,19 +1388,19 @@ ${projection('?date')} WHERE {
       (documents.length > 0 || input.offset === 0)
         ? narrowerConceptsNotice(narrowerCount.value)
         : undefined;
-    // Rows run newest first, so the last row's date continues a search past the window;
-    // documents of that date are read again.
+    // Continue inclusively on the axis used to select the page.
     const last = documents.at(-1);
     const pageGuidance = hasMore
       ? `More documents match beyond this page; call again with offset=${input.offset + pageLimit}.`
       : atWindowEnd
-        ? `This page ends at row 10,000, the last row CELLAR sorts for one search, so no later page can be read and more documents may match. ${byPublication ? windowEndRoute('documents', last?.publication_date, publishedFrom, 'published') : windowEndRoute('documents', last?.date, dateFrom)}`
+        ? `This page ends at row 10,000, the last row CELLAR sorts for one search, so no later page can be read and more documents may match. ${byEffective ? effectiveWindowRoute(last?.effective_dates?.[0], effectiveFrom, effectiveTo) : byPublication ? windowEndRoute('documents', last?.publication_date, publishedFrom, 'published') : windowEndRoute('documents', last?.date, dateFrom)}`
         : emptyPageNotice;
     const notice = [
       pageGuidance,
       loadingNotice,
       leftOut,
       proceduresNotice,
+      national.notice,
       basesRead.kind === 'unread'
         ? 'Legal bases could not be read from CELLAR. Retry or inspect an act with eurlex_get_document.'
         : undefined,
@@ -1343,9 +1447,17 @@ ${projection('?date')} WHERE {
         `### ${escapeMarkdownHeading(doc.celex_number)}${doc.title ? ` — ${escapeMarkdownHeading(doc.title)}` : ''}`,
       );
       if (doc.date) lines.push(`**Date:** ${escapeMarkdownInline(doc.date)}`);
+      if (doc.ecli) lines.push(`**ECLI:** ${escapeMarkdownInline(doc.ecli)}`);
+      if (doc.countries) lines.push(`**Countries:** ${doc.countries.join(', ')}`);
       if (doc.publication_date)
         lines.push(`**Published:** ${escapeMarkdownInline(doc.publication_date)}`);
       if (doc.in_force !== undefined) lines.push(`**In Force:** ${doc.in_force}`);
+      if (doc.effective_dates)
+        lines.push(
+          `**Effective dates:** ${doc.effective_dates.map((day) => escapeMarkdownInline(day)).join(', ')}`,
+        );
+      if (doc.end_of_validity)
+        lines.push(`**End of validity:** ${escapeMarkdownInline(doc.end_of_validity)}`);
       if (doc.resource_type) lines.push(`**Type:** ${escapeMarkdownInline(doc.resource_type)}`);
       if (doc.legal_basis)
         lines.push(

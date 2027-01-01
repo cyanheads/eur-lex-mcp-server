@@ -143,18 +143,22 @@ it('keeps confirmed CELEX on a metadata-only act and skips content', async () =>
   expect(text).toContain('32016R0679');
   expect(requests).toEqual([]);
 });
-it('lists a summary once with sparse sibling metadata and preserves the act on failure', async () => {
+it('lists a summary once with sparse sibling metadata', async () => {
   const { result, text } = await call(act);
   expect(result?.legislation_summaries).toEqual([
     { work_uri: summary, title: 'GDPR summary', date: '2026-03-24' },
     { work_uri: `${CELLAR}other` },
   ]);
   expect(text).toContain(summary);
+});
+it('preserves the act on failure and retries the summary lookup', async () => {
   failed = true;
   const miss = await call(act);
   expect(miss.result?.celex_number).toBe('32016R0679');
   expect(miss.result?.notice).toContain('summaries');
   expect(miss.text).toContain('summaries');
+  failed = false;
+  expect((await call(act)).text).toContain(summary);
 });
 it('pages obsolete summaries by URI with attribution, covered acts and language fallback', async () => {
   const args = { work_uri: summary, language: 'fr', format: 'markdown', limit: 6 };
@@ -180,6 +184,32 @@ it('pages obsolete summaries by URI with attribution, covered acts and language 
     ),
   );
 });
+it.each(['markdown', 'html'])(
+  'searches a %s summary without losing attribution or fallback',
+  async (format) => {
+    const args = { work_uri: summary, language: 'fr', format, find: 'privacy', max_matches: 1 };
+    const { result, text } = await call(args);
+    const offset = format === 'html' ? body.indexOf('privacy') : '# GDPR summary\n\nAbout '.length;
+    expect(result).toMatchObject({
+      matches_total: 20,
+      matches: [{ offset, excerpt: expect.stringContaining('About privacy.') }],
+      has_more: true,
+      language: 'EN',
+      requested_language: 'FR',
+    });
+    expect(result).not.toHaveProperty('content');
+    expect(text).toContain('CC BY 4.0');
+    expect(text).toContain(`offset=${offset + 1}`);
+    expect(text).toContain('About privacy');
+    expect((await call({ ...args, offset: offset + 1 })).result).toMatchObject({
+      matches: [{ offset: offset + 'About privacy. '.length }],
+    });
+    const unavailable = await call({ ...args, format: 'xml' });
+    expect(unavailable.result).toMatchObject({ content_available: false, has_more: false });
+    expect(unavailable.result).not.toHaveProperty('matches_total');
+    expect(unavailable.text).not.toContain('0 matches');
+  },
+);
 it('never substitutes the act for a summary or fetches XML, metadata-only or arbitrary URLs', async () => {
   expect(
     (await call({ work_uri: summary, content_mode: 'metadata_only' })).result?.content_status,

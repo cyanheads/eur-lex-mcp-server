@@ -654,7 +654,7 @@ describe('resolveEliToWork (#197, #202)', () => {
     const sparql = query.mock.calls[0]?.[0] as string;
     expect(sparql).toContain(`?work cdm:resource_legal_eli "${CORRIGENDUM_ELI}"^^xsd:anyURI .`);
     expect(sparql).toMatch(
-      /^\nSELECT \?work \?celexNumber \?type \?date \?consDate \?title \?inForce \?baseInForce WHERE \{/,
+      /^\nSELECT \?work \?celexNumber \?type \?date \?consDate \?title \?inForce \?baseInForce \?endDate \?baseEnd WHERE \{/,
     );
     expect(sparql).toContain('OPTIONAL { ?work cdm:resource_legal_in-force ?inForce . }');
     expect(sparql).toContain('?expr cdm:expression_belongs_to_work ?work .');

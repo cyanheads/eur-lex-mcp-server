@@ -356,7 +356,7 @@ describe('eurlex_lookup_celex', () => {
     expect(eurlex_lookup_celex.input.parse({ identifier: 'x' }).identifier_type).toBe('auto');
     const result = eurlex_lookup_celex.input.safeParse({ identifier: 'x', identifier_type: 'url' });
     expect(result.error?.issues[0]?.message).toBe(
-      'Invalid option: expected one of "celex"|"eli"|"ecli"|"auto"',
+      'Invalid option: expected one of "celex"|"eli"|"ecli"|"national_file_number"|"auto"',
     );
   });
 
@@ -576,6 +576,82 @@ describe('eurlex_lookup_celex', () => {
     const blocks = eurlex_lookup_celex.format!({ found: false });
     const text = (blocks[0] as { text: string }).text;
     expect(text).toContain('**Found:** false');
+  });
+
+  describe('national decisions (#335)', () => {
+    it('reports the national work title, countries and ECLI on both surfaces', async () => {
+      const celex = '82025DE0327(51)';
+      const ecli = 'ECLI:DE:BGH:2025:270325UIZR186.17.0';
+      const title = 'BGH; 2025-03-27; I ZR 186/17';
+      const work = makeBinding(celex, { ecli });
+      mockQuery.mockResolvedValueOnce([work]).mockResolvedValueOnce([
+        {
+          nationalWork: work.work,
+          nationalTitle: { value: title },
+          nationalCountry: {
+            value: 'http://publications.europa.eu/resource/authority/country/DEU',
+          },
+        },
+      ]);
+      const result = await callTool({ identifier: celex });
+      expect(result.structuredContent).toMatchObject({
+        found: true,
+        celex_number: celex,
+        title,
+        countries: ['DEU'],
+        ecli,
+      });
+      for (const value of [title, 'DEU', ecli])
+        expect(readCommonMark(contentText(result))).toContain(value);
+    });
+    it.each([
+      ['I ZR 186/17', 'auto', '82025DE0327(51)'],
+      ['Αίτηση 14/2016', 'auto', '82017CY0704(51)'],
+      ['1209', 'national_file_number', '82000IT1127(51)'],
+      ['SJ200311110031376', 'national_file_number', '82003PT1111(51)'],
+      ['C-131/12', 'national_file_number', '82003PT1111(51)'],
+    ])('resolves %s via an exact local ID under %s', async (identifier, identifier_type, celex) => {
+      const work = makeBinding(celex);
+      mockQuery.mockImplementation(async (q: string) => {
+        if (q.includes('cdm:resource_legal_id_local'))
+          return q.includes('a cdm:case-law_national') && q.includes(`"${identifier}"^^xsd:string`)
+            ? [work, work]
+            : [];
+        if (q.includes('cdm:work_title')) return [];
+        return q.includes(`"${celex}"^^xsd:string`) ? [work] : [];
+      });
+      const result = await callTool({ identifier, identifier_type });
+      expect(result.structuredContent).toMatchObject({ found: true, celex_number: celex });
+      expect(contentText(result)).toContain(celex);
+      expect(sentQueries()[0]).toContain('cdm:resource_legal_id_local');
+    });
+    it('names all distinct matches and never chooses between decisions', async () => {
+      mockQuery.mockResolvedValue([
+        makeBinding('82021DE0210(51)'),
+        makeBinding('82018DE1211(51)'),
+        makeBinding('82018DE1211(51)'),
+      ]);
+      const result = await callTool({ identifier: 'KZR 66/17' });
+      expect(result.structuredContent).toMatchObject({
+        found: false,
+        notice: expect.stringContaining('82018DE1211(51), 82021DE0210(51)'),
+      });
+      expect(contentText(result)).toContain('82018DE1211(51), 82021DE0210(51)');
+      expect(mockQuery).toHaveBeenCalledTimes(1);
+    });
+    it('keeps unknown and forced misses distinct and quotes local identifiers', async () => {
+      mockQuery.mockResolvedValue([]);
+      expect((await callTool({ identifier: 'AT.40099' })).structuredContent).toMatchObject({
+        error: { data: { reason: 'ambiguous_identifier' } },
+      });
+      const identifier = 'A"\\12/24';
+      const miss = await callTool({ identifier, identifier_type: 'national_file_number' });
+      expect(miss.structuredContent).toMatchObject({
+        found: false,
+        notice: expect.stringContaining(identifier),
+      });
+      expect(sentQueries().at(-1)).toContain(`"${escapeSparqlLiteral(identifier)}"^^xsd:string`);
+    });
   });
 
   // --- #93: case-law and national-decision types carry labels ---
@@ -4631,6 +4707,34 @@ describe('eurlex_lookup_celex reads every row of the resolved work (#197, #202)'
       inForce: '0',
     };
     const GDPR_IN_FORCE: LookupWork = { ...GDPR, titles: [GDPR_TITLE], inForce: '1' };
+    it('#333 collapses multiple linked dates into one future end on both surfaces', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(new Date('2026-12-31T12:00:00Z'));
+        mockQuery.mockImplementation(async (q: string) => {
+          expect(q).toContain('?work cdm:resource_legal_date_end-of-validity ?endDate');
+          return ['2029-09-22', '2027-01-31', '2027-01-31'].map((date) => ({
+            work: iri(`${CELLAR}32023D2686`),
+            celexNumber: literal('32023D2686'),
+            inForce: literal('1'),
+            endDate: literal(date),
+          }));
+        });
+        const result = await runToolContract(eurlex_lookup_celex, { identifier: '32023D2686' });
+        expect(result.structuredContent).toMatchObject({
+          found: true,
+          celex_number: '32023D2686',
+          end_of_validity: '2029-09-22',
+        });
+        expect(result.content).toContainEqual(
+          expect.objectContaining({
+            text: expect.stringContaining('**End of validity:** 2029-09-22'),
+          }),
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    });
     const GDPR_CONSOLIDATED: LookupWork = {
       celex: '02016R0679-20160504',
       uri: `${CELLAR}02016R0679-20160504`,

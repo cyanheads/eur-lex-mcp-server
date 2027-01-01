@@ -56,7 +56,7 @@ const DATE_FLOOR = '1000-01-01';
 export function dateRangeFilters(
   dateFrom?: string,
   dateTo?: string,
-  variable: '?date' | '?published' = '?date',
+  variable: '?date' | '?published' | '?effective' = '?date',
 ): string[] {
   const lowerBound = dateFrom || (dateTo ? DATE_FLOOR : undefined);
   return [
@@ -72,6 +72,14 @@ export function emptyOffsetNotice(offset: number): string {
 
 /** Rows a sorted CELLAR query can reach: `OFFSET + LIMIT` may not exceed it. */
 export const SORT_WINDOW = 10_000;
+
+/** Earliest matching date first. An act may recur even beyond a tie if it has a later date. */
+export function effectiveWindowRoute(lastDate?: string, from?: string, to?: string): string {
+  if (!lastDate || from === lastDate) {
+    return 'Narrow the effective date range or add another filter and page from offset 0. CELEX numbers can repeat across ranges.';
+  }
+  return `Continue with effective_from=${lastDate}${to ? `, effective_to=${to}` : ''} and offset 0. CELEX numbers can repeat on the boundary or on later dates. If the date does not advance, narrow with another filter.`;
+}
 
 /** True when `offset` starts at or past the window, where no sorted page can be read. */
 export function isPastSortWindow(offset: number): boolean {

@@ -24,8 +24,14 @@ import {
   readUnmergedAmendments,
 } from '@/services/cellar-sparql/act-citation.js';
 import { CellarSparqlService } from '@/services/cellar-sparql/cellar-sparql-service.js';
+import { endNotice, futureEnd } from '@/services/cellar-sparql/end-dates.js';
 import { encodedComment } from '../fixtures/cellar-consolidations.js';
-import { bestCpuMs, CPU_TIMED_TEST_TIMEOUT_MS } from '../helpers/cpu-time.js';
+import {
+  bestCpuMs,
+  CPU_TIMED_TEST_TIMEOUT_MS,
+  expectLinearReads,
+  SYNC_CPU_TEST_TIMEOUT_MS,
+} from '../helpers/cpu-time.js';
 
 const COLLECTION = 'http://publications.europa.eu/resource/authority/document-collection/';
 const FD_335 = 'http://publications.europa.eu/resource/authority/fd_335/';
@@ -136,6 +142,97 @@ describe('formatOjReference', () => {
 });
 
 describe('readActCitation', () => {
+  describe('annotated ends (#333)', () => {
+    const read = (...entries: string[]) =>
+      readActCitation({ endDates: literal(entries.join(' ')) }).end_dates;
+    const at = (day: string, comment: string) => `${day}||${encodedComment(comment)}`;
+    it('preserves the mixed repeal and partial end of 32006R1901 and each affected clause of 32017R0587', () => {
+      const ends = read(
+        at('2028-12-23', '{A/PAR} 32026R2648'),
+        at('2028-12-23', '{FIN/VAL/PART} {ART} 54 {AI/PAR} 32026L2649'),
+        at('2027-01-01', '{FIN/VAL/PART} {ANN} III {V} {ART} 19 {ET} 32025R1246'),
+        at('2027-01-01', '{FIN/VAL/PART} {ART} 17.5 {V} {ART} 19 {ET} 32025R1246'),
+        at('2027-01-01', '{FIN/VAL/PART} {ART} 17.5 {V} {ART} 19 {ET} 32025R1246'),
+        '1001-01-01||',
+        '1002-02-02||',
+        '9999-12-31||',
+      );
+      expect(ends).toEqual([
+        { date: '2027-01-01', type: 'partial_end', act: '32025R1246', provision: 'Annex III' },
+        { date: '2027-01-01', type: 'partial_end', act: '32025R1246', provision: 'Article 17.5' },
+        { date: '2028-12-23', type: 'partial_end', act: '32026L2649', provision: 'Article 54' },
+        { date: '2028-12-23', type: 'repealed', act: '32026R2648' },
+      ]);
+      expect(futureEnd(ends, true, '2026-12-31')).toEqual({
+        date: '2028-12-23',
+        type: 'repealed',
+        act: '32026R2648',
+      });
+      expect(futureEnd(ends, true, '2028-12-23')).toBeUndefined();
+      expect(futureEnd(ends, false, '2026-12-31')).toBeUndefined();
+      expect(futureEnd(ends, undefined, '2026-12-31')).toBeUndefined();
+    });
+    it('distinguishes links sharing a day and multiple acts in one comment', () => {
+      const day = '2027-01-31';
+      const ends = read(
+        at(day, '{L} 32017D2074'),
+        at(day, '{L} 32011D0072'),
+        at(day, '{L} 32021D0060 {ET} 32021D0061 {ET} 32021D0065'),
+      );
+      expect(ends?.map((e) => e.act)).toEqual([
+        '32011D0072',
+        '32017D2074',
+        '32021D0060',
+        '32021D0061',
+        '32021D0065',
+      ]);
+      expect(endNotice({ date: day, type: 'linked', act: '32017D2074' })).toContain(
+        'links the recorded end of validity (2027-01-31) to 32017D2074',
+      );
+    });
+    it('leaves out a reference clause and a term of office from the summary', () => {
+      const ends = read(
+        at('2027-01-31', '{FIN/MANDAT} {V} {ART} 1'),
+        at('2027-01-10', '{FIN/VAL/PART} {V} 32025R2196 {ART} 79.2(a)'),
+      );
+      expect(ends).toEqual([
+        { date: '2027-01-10', type: 'partial_end', act: '32025R2196' },
+        { date: '2027-01-31', type: 'end_of_term' },
+      ]);
+      expect(futureEnd(ends, true, '2026-12-31')).toBeUndefined();
+      expect(read('1001-01-01||', '1002-02-02||', '9999-12-31||')).toBeUndefined();
+    });
+    it.each([
+      ['{A/PAR} {32014R0540}', { type: 'repealed', act: '32014R0540' }],
+      ['{AI/PAR} 32024R1157', { type: 'implicitly_repealed', act: '32024R1157' }],
+      ['{R/PAR} 32026H1801', { type: 'replaced', act: '32026H1801' }],
+      ['{P/PAR} 32026D04900', { type: 'extended', act: '32026D04900' }],
+      ['{L} 22022A0707(01)', { type: 'linked', act: '22022A0707(01)' }],
+      [
+        '{FIN/VAL/PART} {ANN} III {PT} 8 {AI/PAR} 32023R1230',
+        { type: 'partial_end', act: '32023R1230', provision: 'Annex III Point 8' },
+      ],
+      ['{FIN/CAMP} {V} {ART} 7', { type: 'end_of_validity' }],
+      ['', { type: 'end_of_validity' }],
+    ])('reads %j', (comment, expected) => {
+      expect(read(at('2027-01-01', comment))).toEqual([{ date: '2027-01-01', ...expected }]);
+    });
+    it.each([
+      ['long digits', (n: number) => `{L} 32024R${'1'.repeat(n)}(0`],
+      ['unclosed tokens', (n: number) => '{A|'.repeat(n / 3)],
+      ['one terminal break', (n: number) => `{FIN/VAL/PART} {ART} ${'§1 x'.repeat(n / 4)}\ny`],
+      ['breaks throughout', (n: number) => `{FIN/VAL/PART} {ART} ${'  \r\n'.repeat(n / 4)}1`],
+    ] as const)(
+      'reads %s linearly',
+      async (_label, make) => {
+        await expectLinearReads((n) => {
+          const item = `2027-01-01||${encodeURIComponent(make(n))}`;
+          return () => read(item);
+        });
+      },
+      SYNC_CPU_TEST_TIMEOUT_MS,
+    );
+  });
   it('reads every fact from the aggregates CELLAR returns', () => {
     expect(
       readActCitation({

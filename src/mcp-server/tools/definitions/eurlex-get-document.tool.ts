@@ -11,34 +11,24 @@ import {
   clampLimit,
   limitClampEnrichment,
   limitClampTrailer,
+  ROW_LIMIT_CEILING,
 } from '@/mcp-server/tools/limit-clamp.js';
 import { renderNoticeBlockquote } from '@/mcp-server/tools/markdown-render.js';
 import { withTimeoutAlternative } from '@/mcp-server/tools/timeout-alternative.js';
 import {
-  actCitationQuery,
   type DateAmendment,
   type DateOfEffect,
   type Deadline,
-  dateAmendmentsQuery,
   EFFECT_TYPE_VALUES,
-  fetchUnmergedAmendments,
-  isActCitationPartial,
-  readActCitation,
-  readDateAmendments,
   type UnmergedAmendmentsResult,
 } from '@/services/cellar-sparql/act-citation.js';
-import {
-  CASE_LAW_FACTS,
-  type CaseLawFacts,
-  fetchCaseLawFacts,
-} from '@/services/cellar-sparql/case-law-facts.js';
+import type { CaseLawFacts } from '@/services/cellar-sparql/case-law-facts.js';
 import {
   canonicalEurovocConceptUri,
   ENG_LANGUAGE_URI,
   EUROVOC_CONCEPT_NAMESPACE,
   LANGUAGE_AUTHORITY_URI,
   parseCaseLawTitle,
-  resolveResourceTypeLabels,
 } from '@/services/cellar-sparql/cdm-labels.js';
 import {
   BEST_EFFORT_READ_TIMEOUT_MS,
@@ -51,16 +41,15 @@ import {
   getCellarSparqlService,
 } from '@/services/cellar-sparql/cellar-sparql-service.js';
 import { consolidationFields } from '@/services/cellar-sparql/consolidation-fields.js';
+import type { CorrigendaRead, Corrigendum } from '@/services/cellar-sparql/corrigenda.js';
 import {
-  type CorrigendaRead,
-  type Corrigendum,
-  fetchCorrigenda,
-} from '@/services/cellar-sparql/corrigenda.js';
+  documentSnapshots,
+  NationalMeasureSchema,
+  readDocumentMetadata,
+} from '@/services/cellar-sparql/document-metadata.js';
 import {
   CELEX_ALIAS_NAMESPACE,
   CELEX_PATTERN,
-  CONS_TEXT_RESOURCE_TYPE_URI,
-  celexLiteral,
   celexOfAliasUri,
   decodeCelexAlias,
   deriveCelexFromEli,
@@ -72,47 +61,39 @@ import {
   resolveEliToWork,
 } from '@/services/cellar-sparql/eli-resolution.js';
 import {
+  END_TYPES,
+  type EndDate,
+  endNotice,
+  futureEnd,
+} from '@/services/cellar-sparql/end-dates.js';
+import {
   celexMissError,
   findHeldCelex,
   type HeldCelex,
 } from '@/services/cellar-sparql/held-celex.js';
-import { INCOMPLETE_WORK } from '@/services/cellar-sparql/incomplete-works.js';
 import {
-  fetchLegislationSummaries,
   type LegislationSummary,
   readSummaryMetadata,
   SUMMARY_TYPE,
 } from '@/services/cellar-sparql/legislation-summaries.js';
 import {
-  fetchLegislativeProcedures,
   type LegislativeProcedure,
   PROCEDURE_STATUS_VALUES,
 } from '@/services/cellar-sparql/legislative-procedures.js';
-import {
-  PROPOSES_AMENDMENT,
-  proposalNotice,
-} from '@/services/cellar-sparql/proposed-amendments.js';
+import { procedureEventNotice } from '@/services/cellar-sparql/procedure-events.js';
 import {
   type ConsolidationContext,
   findConsolidation,
   isConsolidatedCelex,
 } from '@/services/cellar-sparql/relation-traversal.js';
-import {
-  cellarDate,
-  UNDATED_PLACEHOLDER,
-  UNDATED_PLACEHOLDERS,
-} from '@/services/cellar-sparql/sort-window.js';
+import { UNDATED_PLACEHOLDER, UNDATED_PLACEHOLDERS } from '@/services/cellar-sparql/sort-window.js';
 import type { SparqlBinding } from '@/services/cellar-sparql/types.js';
 import {
-  readVoidingRulings,
   type SetAsideVoidingRuling,
-  VOIDING_RULINGS_SELECT,
   type VoidingRuling,
   type VoidingRulings,
   voidingRulingFields,
-  voidingRulingsPattern,
 } from '@/services/cellar-sparql/voiding-rulings.js';
-import { fetchWorkAgents } from '@/services/cellar-sparql/work-agents.js';
 import {
   describeOwner,
   isCellarWorkUri,
@@ -130,6 +111,7 @@ import {
 import {
   type ActHeading,
   collapseRecitals,
+  type DocumentStructure,
   type DuplicateSelectionMatch,
   extractSections,
   isCaseLawCelex,
@@ -153,6 +135,7 @@ import {
   LANGUAGE_TO_ISO_639_2,
   normalizeLanguageCode,
 } from '@/services/eurlex-content/eurlex-content-service.js';
+import { findInBody, type MatchPage } from '@/services/eurlex-content/find-in-body.js';
 import { codePointBoundary } from '@/utils/code-point-boundary.js';
 
 /**
@@ -164,6 +147,7 @@ const DEFAULT_CONTENT_LIMIT = 25_000;
 
 /** Hard ceiling on any one body window, including an oversized "full" request. */
 const MAX_CONTENT_LIMIT = 100_000;
+const MAX_MATCHES = 100;
 
 /** Contiguous windows for both acts and editorial summaries. Even a one-unit page must advance. */
 function contentWindow(full: string, requestedOffset: number, limit: number) {
@@ -472,18 +456,6 @@ function formatLiteralSource(content: string, format: 'html' | 'xml' | 'text'): 
   return `${fence}${format}\n${content}${closingSeparator}${fence}`;
 }
 
-/**
- * Per-dimension row cap for the multi-valued metadata queries (authors, legal
- * bases, EuroVoc subjects). Each dimension is fetched in its own query — never a
- * cross-product — so this bounds a single dimension in isolation, comfortably
- * above any real act (a handful of authors, a dozen legal bases, ~20 subjects).
- * The service caps further if MAX_SPARQL_RESULTS is lower.
- */
-const META_DIMENSION_LIMIT = 100;
-
-/** CELLAR's end-of-validity value for an act with no end date. */
-const OPEN_ENDED_VALIDITY = '9999-12-31';
-
 /** CELLAR's values for no date, as describes name them: `1001-01-01, 1002-02-02`. */
 const NO_DATE_VALUES = UNDATED_PLACEHOLDERS.join(', ');
 
@@ -626,31 +598,6 @@ function voidingNotice(rulings: VoidingRulings, act: string): string | undefined
   return `CELLAR records ${act} as ${outcomes.join(', and ')}. Read ${those} before relying on the act, whatever in_force says: ${their} text settles what is void and whether the effects are limited in time.`;
 }
 
-/** Sparse national-measure citation facts retain CELLAR's lexical strings. */
-const NationalMeasureSchema = z.object({
-  journal: z.string().optional().describe('National official journal name; absent if unrecorded.'),
-  number: z
-    .string()
-    .optional()
-    .describe('Official journal issue number, verbatim; absent if unrecorded.'),
-  pages: z
-    .string()
-    .optional()
-    .describe('Official journal pages (leading zeroes kept); absent if unrecorded.'),
-  publication_date: z
-    .string()
-    .optional()
-    .describe(
-      `National journal publication date (distinct from document date); absent if unrecorded or ${UNDATED_PLACEHOLDER}.`,
-    ),
-  notification_date: z
-    .string()
-    .optional()
-    .describe(
-      `Notification date (not proof of complete transposition); absent if unrecorded or ${UNDATED_PLACEHOLDER}.`,
-    ),
-});
-
 /**
  * How many of `sections` (document order, nested entries included) have text in
  * the first `chars` characters of their selection join. It places each section
@@ -710,11 +657,9 @@ function returnedSectionRanges(
 }
 
 /** Notice disclosing Formex `DELETED` modification spans overlapping returned XML (#269). */
-function formexDeletedNotice(deletingActs: readonly string[]): string {
-  if (deletingActs.length === 0) {
-    return 'The returned XML contains text marked deleted in this consolidated version (CLG.MDFO ACTION="DELETED"); it is no longer in force.';
-  }
-  return `The returned XML contains text marked deleted in this consolidated version (by ${deletingActs.join(', ')}; CLG.MDFO ACTION="DELETED"); it is no longer in force.`;
+function formexDeletedNotice(deletingActs: readonly string[], view = 'XML'): string {
+  const by = deletingActs.length ? `by ${deletingActs.join(', ')}; ` : '';
+  return `The returned ${view} contains text marked deleted in this consolidated version (${by}CLG.MDFO ACTION="DELETED"); it is no longer in force.`;
 }
 
 /** Notice disclosing duplicate heading matches for a `select` request (#276). */
@@ -879,10 +824,27 @@ const EUROVOC_CONCEPT_RECOVERY =
 const NON_WORK_RECOVERY =
   'This URI names a CELLAR resource that is not a work. Pass a work, expression, manifestation, or item URI as work_uri, or a celex_number.';
 
+const PROCEDURE_EVENT = z
+  .object({
+    date: z.string().describe('Recorded event date (YYYY-MM-DD).'),
+    event: z.string().optional().describe('English event label when available.'),
+    institutions: z
+      .array(z.string())
+      .optional()
+      .describe('Initiating institutions by English label, sorted.'),
+    documents: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'Distinct CELEX numbers or work URIs without a CELEX, sorted. Only on full timeline entries.',
+      ),
+  })
+  .describe('One step in a legislative procedure.');
+
 export const eurlex_get_document = tool('eurlex_get_document', {
   title: 'Get EU Document',
   description:
-    'Fetch EU legislation or case law by CELEX, ELI or work URI. Follow legislation_summaries by work_uri for plain-language explanations. Returns structured metadata (title, date, type, ELI, Official Journal reference, typed dates of effect, transposition deadlines, author institution, Advocates General, legal basis, EuroVoc subjects, in-force status and, for an act not in force, its repealing acts, end of validity, or pending entry into force; the rulings that annulled an act or declared it invalid; the legislative procedures the act belongs to, each with its status — adopted, withdrawn, pending, or not adopted — and the acts it produced; the corrigenda correcting it, each with its date and the language versions it corrects; for case law, the ECLI, the formation, referring court, subject matter, and case reference parsed from the title, and what CELLAR records on it: countries, procedure types with their outcome, subjects, procedure languages, appeals, and the rulings that set it aside or confirmed it) plus the body as HTML, Markdown, or Formex4 XML, defaulting to English with automatic fallback, and naming the languages the work is held in when no language tried has a body. Every body returned in one call is capped at 100,000 characters — paged and full windows page onward with offset/limit; use outline: true for a heading map and select to pull specific articles, chapters, recitals, or annexes of an act, headed sections and numbered paragraphs of guidelines and case law, or the operative part of a judgment or order, reading a selected section on its own from the offset and chars in selected_sections.',
+    'Fetch EU legislation or case law by CELEX, ELI or work URI. Follow legislation_summaries by work_uri for plain-language explanations. Returns structured metadata (title, date, type, ELI, Official Journal reference, typed dates of effect, transposition deadlines, author institution, Advocates General, legal basis, EuroVoc subjects, in-force status, recorded end dates and, for an act not in force, its repealing acts or pending entry into force; the rulings that annulled an act or declared it invalid; the legislative procedures the act belongs to, each with its status — adopted, withdrawn, pending, or not adopted — the acts it produced and its latest recorded steps (include_procedure_events for the full timeline); the corrigenda correcting it, each with its date and the language versions it corrects; for case law, the ECLI, the formation, referring court, subject matter, and case reference parsed from the title, and what CELLAR records on it: countries, procedure types with their outcome, subjects, procedure languages, appeals, and the rulings that set it aside or confirmed it) plus the body as HTML, Markdown, or Formex4 XML, defaulting to English with automatic fallback, and naming the languages the work is held in when no language tried has a body. Use find for literal matches across the entire served body, with excerpts and offsets. Each body window is capped at 100,000 characters — paged and full windows page onward with offset/limit; use outline: true for a heading map and select to pull specific articles, chapters, recitals, or annexes of an act, headed sections and numbered paragraphs of guidelines and case law, or the operative part of a judgment or order, reading a selected section on its own from the offset and chars in selected_sections.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     celex_number: z
@@ -960,7 +922,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
         .enum(CONTENT_MODES)
         .default('paged')
         .describe(
-          `How much of the body to return. "paged" (default) returns an offset/limit window; "full" requests from the start and returns at most ${MAX_CONTENT_LIMIT} characters with continuation metadata when more exists; "metadata_only" skips the content fetch. offset and limit apply only to "paged".`,
+          `How much of the body to return. "paged" (default) returns an offset/limit window. "full" requests from the start and returns at most ${MAX_CONTENT_LIMIT} characters with continuation metadata when more exists. Both support find across the whole body. "metadata_only" skips the content fetch.`,
         ),
       { metadata: 'metadata_only' },
     ),
@@ -970,7 +932,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       .min(0)
       .default(0)
       .describe(
-        'UTF-16 offset into the body ("paged" mode only). An offset inside a surrogate pair moves back one unit. Page forward by setting offset = content_offset + content_chars_returned from the previous call. Offsets are format-specific: an offset is only valid against the same format it was measured in — keep format constant when paging.',
+        'UTF-16 offset into the served body. For find, include hits starting here or later. For a paged window, an offset inside a surrogate pair moves back one unit. Page forward with content_offset + content_chars_returned. Keep format and language constant when paging.',
       ),
     limit: z
       .number()
@@ -981,13 +943,35 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       .meta({ maximum: undefined })
       .default(DEFAULT_CONTENT_LIMIT)
       .describe(
-        `Window size in UTF-16 units ("paged" mode only; select ignores it). Default ${DEFAULT_CONTENT_LIMIT}. A window holds at most ${MAX_CONTENT_LIMIT} characters. Larger values are clamped and reported in limit_clamp. Windows end before a split character, except limit=1 returns both units of a leading pair. Follow has_more and the returned offsets until false to reconstruct the complete body.`,
+        `Window size in UTF-16 units ("paged" mode only, select ignores it). With find, use max_matches instead. Default ${DEFAULT_CONTENT_LIMIT}. A window holds at most ${MAX_CONTENT_LIMIT} characters. Larger values are clamped and reported in limit_clamp. Windows end before a split character, except limit=1 returns both units of a leading pair. Follow has_more and the returned offsets until false to reconstruct the complete body.`,
+      ),
+    find: z
+      .string()
+      .trim()
+      .optional()
+      .describe(
+        'Find a literal phrase in the whole visible body instead of returning a window. Ignores case, accents, dash and quote variants, and whitespace differences. Include a letter or digit. Blank means absent. Incompatible with outline, select and metadata_only. Continue with the last match offset plus one in the same format. Ignores limit.',
+      ),
+    max_matches: z
+      .number()
+      .int()
+      .min(1)
+      .max(ROW_LIMIT_CEILING)
+      .default(20)
+      .describe(
+        `Matches per find page, default 20. Larger pages than ${MAX_MATCHES} are clamped to ${MAX_MATCHES} and reported in limit_clamp.`,
       ),
     outline: z
       .boolean()
       .default(false)
       .describe(
         'Return a structural outline of the act — chapters, sections, articles, annexes, and the preamble\'s recitals as a heading list, each with its character offset — instead of body text. The recitals appear as one entry spanning the run (e.g. "Recitals 1–173") at the first recital\'s offset unless include_recitals is true. Headings of text an amending act inserts into another act, and provisions marked deleted in consolidated xml, are not listed. For HTML and Markdown works without articles or chapters, marked headings in guidelines, recommendations, communications and opinions are numbered by position, after any recitals. For case law, the outline lists each top-level section heading ("Legal context", "Costs") and, for a judgment or order, the operative part (the ruling). Read a section by paging with its offset, keeping the same format: outline offsets are measured in the requested format\'s body and land in the wrong place under any other format. Ignores offset/limit and select; no detectable structure returns an empty outline. Not applied in content_mode "metadata_only".',
+      ),
+    include_procedure_events: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Include the full legislative timeline with each step’s documents, oldest first, including in metadata_only mode. The latest recorded steps are returned by default.',
       ),
     include_recitals: z
       .boolean()
@@ -1037,7 +1021,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       .string()
       .optional()
       .describe(
-        'Document title in served language (English fallback). For case law, parsed English title (parties or court/AG) when complete, else raw "#"-delimited title. Absent if unrecorded.',
+        'Title in served language, then English, then national decision work title. Sector 6 uses parsed English parties or court/AG when complete, else raw title. Absent if unrecorded.',
       ),
     ecli: z
       .string()
@@ -1243,11 +1227,32 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       .describe(
         `Recorded dates of effect, sorted (${NO_DATE_VALUES} omitted; base act's for consolidated texts). May lag amendments—check current_consolidated_celex and notice. Absent if none.`,
       ),
+    end_dates: z
+      .array(
+        z
+          .object({
+            date: z.string().describe('Recorded end (YYYY-MM-DD).'),
+            type: z
+              .enum(END_TYPES)
+              .describe('Reason recorded by CELLAR. A linked date depends on another act.'),
+            act: z.string().optional().describe('CELEX of the related act, when identified.'),
+            provision: z
+              .string()
+              .optional()
+              .describe('Affected provision for a partial end, when identified.'),
+          })
+          .strict()
+          .describe('One recorded end of validity.'),
+      )
+      .optional()
+      .describe(
+        "Recorded ends, sorted by date, type, act and provision (base act's for consolidated texts). Absent if none.",
+      ),
     end_of_validity: z
       .string()
       .optional()
       .describe(
-        `Validity end date (YYYY-MM-DD); present only when in_force is false and a real date is recorded (excludes 9999-12-31, ${NO_DATE_VALUES}; can be future or equal entry_into_force if voided; base act's for consolidated texts).`,
+        `Validity end (YYYY-MM-DD) for the act or a consolidation’s base act, excluding 9999-12-31 and ${NO_DATE_VALUES}. When in_force is false, the latest recorded end can be in the future or equal entry_into_force if the act was voided. When true, this is the latest future end excluding partial ends and terms of office. See end_dates for dependencies.`,
       ),
     deadlines: z
       .array(
@@ -1289,6 +1294,18 @@ export const eurlex_get_document = tool('eurlex_get_document', {
               .optional()
               .describe(
                 'Proposal withdrawal date (YYYY-MM-DD); present when withdrawn with a recorded date.',
+              ),
+            latest_events: z
+              .array(PROCEDURE_EVENT)
+              .optional()
+              .describe(
+                'Every step on the newest recorded date, without document lists. Absent when unavailable.',
+              ),
+            events: z
+              .array(PROCEDURE_EVENT)
+              .optional()
+              .describe(
+                'All dated steps, oldest first. Only with include_procedure_events and when available.',
               ),
             adopted_acts: z
               .array(z.string())
@@ -1356,7 +1373,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       .string()
       .optional()
       .describe(
-        `Body in the returned format and language (window in paged/full, joined slices in select), capped at ${MAX_CONTENT_LIMIT} chars; absent in metadata_only, empty window, or unavailable.`,
+        `Body in the returned format and language (window in paged/full, joined slices in select), capped at ${MAX_CONTENT_LIMIT} chars. Absent for find, outline, metadata_only, an empty window or an unavailable body.`,
       ),
     content_mode: z.string().describe('Applied content mode: "metadata_only", "paged", or "full".'),
     content_available: z
@@ -1411,7 +1428,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       .number()
       .int()
       .optional()
-      .describe('Start char offset of contiguous window (paged/full); absent for outline/select.'),
+      .describe('Start char offset of a contiguous window. Absent for outline, select and find.'),
     content_chars_returned: z
       .number()
       .int()
@@ -1422,10 +1439,34 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       .int()
       .optional()
       .describe('Total UTF-16 length of full body; absent if unavailable.'),
+    matches: z
+      .array(
+        z
+          .object({
+            offset: z.number().int().describe('UTF-16 start in the served body, including markup.'),
+            excerpt: z
+              .string()
+              .describe('Visible text with about 150 characters of context on each side.'),
+            section: z
+              .string()
+              .optional()
+              .describe('Innermost enclosing outline label where detected.'),
+          })
+          .describe('One visible occurrence.'),
+      )
+      .optional()
+      .describe('Find results in document order from offset. Absent when no search ran.'),
+    matches_total: z
+      .number()
+      .int()
+      .optional()
+      .describe(
+        'All matches in the served body, including those before offset. Absent when no search ran.',
+      ),
     has_more: z
       .boolean()
       .describe(
-        'True if body continues past contiguous window (resume at content_offset + content_chars_returned). Always false for metadata_only, outline, and select (check truncated).',
+        'True if more matches follow (resume at last offset + 1) or body continues past a contiguous window (resume at content_offset + content_chars_returned). Always false for metadata_only, outline, and select (check truncated).',
       ),
     language: z.string().describe('Effective content language code.'),
     requested_language: z
@@ -1514,7 +1555,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       .string()
       .optional()
       .describe(
-        'Optional runtime note on paging, voiding rulings, deleted Formex provisions, selection ambiguities, alias/consolidation resolution, unmerged amendments, partial CELLAR metadata, or corrigenda; absent otherwise.',
+        'Optional runtime note on paging, future ends of validity, missing procedure events, voiding rulings, deleted Formex provisions, selection ambiguities, alias/consolidation resolution, unmerged amendments, partial CELLAR metadata, or corrigenda; absent otherwise.',
       ),
     limit_clamp: limitClampEnrichment,
   },
@@ -1528,6 +1569,18 @@ export const eurlex_get_document = tool('eurlex_get_document', {
   },
 
   errors: [
+    {
+      reason: 'invalid_find',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A nonblank find contains no letter or digit.',
+      recovery: 'Include at least one letter or digit in find.',
+    },
+    {
+      reason: 'conflicting_find',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'find was combined with outline, select or metadata_only.',
+      recovery: 'Omit outline and select and use paged or full mode to search the body.',
+    },
     {
       reason: 'invalid_identifier_args',
       code: JsonRpcErrorCode.ValidationError,
@@ -1591,6 +1644,25 @@ export const eurlex_get_document = tool('eurlex_get_document', {
     const contentSvc = getEurLexContentService();
     const language = input.language as EurLexLanguage;
     const format = input.format as ContentFormat;
+    const find = input.find;
+    if (find && !/[\p{L}\p{Nd}]/u.test(find)) {
+      throw ctx.fail('invalid_find', 'find requires at least one letter or digit.');
+    }
+    if (find && (input.outline || input.select || input.content_mode === 'metadata_only')) {
+      throw ctx.fail(
+        'conflicting_find',
+        'find cannot be combined with outline, select or metadata_only.',
+      );
+    }
+    const maxMatches = find ? clampLimit(ctx, input.max_matches, MAX_MATCHES) : 0;
+    const moreMatches = (last: MatchPage['matches'][number], notice: string) => {
+      ctx.enrich.truncated({
+        shown: maxMatches,
+        cap: maxMatches,
+        guidance:
+          `Continue with the same find, format and language at offset=${last.offset + 1}. ${notice}`.trimEnd(),
+      });
+    };
 
     /** Editorial summaries have no CELEX or act structure. Never run them through act resolution. */
     const serveSummary = async (safeWorkUri: string) => {
@@ -1607,8 +1679,12 @@ export const eurlex_get_document = tool('eurlex_get_document', {
       if (body?.contentAvailable && format === 'markdown')
         notice.push('Converted from HTML to Markdown.');
       if (body?.contentOmissions) notice.push(contentOmissionNotice(body.contentOmissions));
+      const search =
+        body?.contentAvailable && find
+          ? findInBody(body.content, body.format, find, input.offset, maxMatches).page
+          : undefined;
       const page =
-        body?.contentAvailable && !input.outline && !input.select
+        body?.contentAvailable && !search && !input.outline && !input.select
           ? contentWindow(
               body.content,
               input.content_mode === 'full' ? 0 : input.offset,
@@ -1626,7 +1702,9 @@ export const eurlex_get_document = tool('eurlex_get_document', {
           ? extractSections(body.content, [], input.select as SectionSelectors, body.language)
           : undefined;
       if (selection?.fieldHints) notice.push(...selection.fieldHints);
-      if (hasMore && page) {
+      const last = search?.has_more && search.matches.at(-1);
+      if (last) moreMatches(last, notice.join(' '));
+      else if (hasMore && page) {
         ctx.enrich.truncated({
           shown: page.windowText.length,
           cap:
@@ -1658,6 +1736,7 @@ export const eurlex_get_document = tool('eurlex_get_document', {
           ? { requested_language: language, language_fallback: body.languageFallback }
           : {}),
         has_more: hasMore,
+        ...search,
         ...(body?.contentAvailable
           ? {
               content_chars_total: body.content.length,
@@ -1975,26 +2054,11 @@ export const eurlex_get_document = tool('eurlex_get_document', {
 
     const today = new Date().toISOString().slice(0, 10);
 
-    // Metadata fetch (#33): one query per multi-valued dimension, never a
-    // cross-product. The old single query was a LIMIT-20 cross-product of author ×
-    // legalBasis × eurovoc, so a heavily-classified act could drop source rows
-    // before aggregation — and authors were read from the first row only, losing
-    // co-legislators. Each dimension now gets its own query (as
-    // relation-traversal.ts runs one per relation type); the core query carries the
-    // single-valued fields. No dimension can truncate another.
-    //
-    // The CELEX resolves to one work first (#97): CELLAR holds some CELEX numbers
-    // under several works, and a CELEX-keyed join would read the union of all of
-    // them. Every metadata query then keys on the resolved work's IRI.
-    //
-    // A consolidated text records none of its act's metadata — its author is the
-    // Publications Office's provisional-data code, with no in-force flag, subjects,
-    // or legal basis — so those come from its linked base act (#110), while its
-    // identity (type, date, title, work) stays its own. `consolidationContext`
-    // arrives from the consolidation lookup, awaited alongside the resolution so it
-    // adds no serial round trip, and also tells whether this call is serving
-    // `current_consolidated_celex` so unmerged amending acts (#217) ride the same
-    // metadata batch.
+    /**
+     * Resolve a single work before reading its metadata (#97). A consolidated
+     * text keeps its own identity but inherits its linked base act's legal
+     * facts. Reuse that link from the concurrent consolidation query.
+     */
     const fetchMetadata = async (
       celex: string,
       consolidationContext: Promise<ConsolidationContext> | undefined,
@@ -2031,306 +2095,17 @@ export const eurlex_get_document = tool('eurlex_get_document', {
           identityNotice = resolved.notice;
         }
       }
-      const baseAct = consolidationData?.base;
       if (!workUri) return null;
-      const actWork = baseAct?.workUri ?? workUri;
-      const currentConsolidated =
-        baseAct && consolidationData?.current?.celex === celex
-          ? consolidationData.current
-          : undefined;
-      // Two of the in-force reasons (#111) ride the core query as aggregates: the
-      // latest end of validity and the CELEX of every act explicitly repealing this
-      // one. The end date aggregates over STR(): CELLAR computes a grouped MIN/MAX
-      // over an OPTIONAL xsd:date wrongly. The open-ended placeholder is filtered
-      // inside its OPTIONAL, so the MAX sees only real dates on an act that records
-      // one alongside it. The third, the earliest entry into force, is the first of
-      // the dates of effect the citation query reads.
-      //
-      // A case-law record's ECLI rides it too (#117), by eurlex_lookup_celex's
-      // rule: the resolved work's own, else the lowest any work of the CELEX
-      // records, since the canonical work can carry none while a copy does.
-      const caseLaw = isCaseLawCelex(celex);
-      const ecliSelect = caseLaw
-        ? '\n  (MIN(STR(?ownEcli)) AS ?ecli) (MIN(STR(?celexEcli)) AS ?anyEcli)'
-        : '';
-      const ecliPatterns = caseLaw
-        ? `
-  OPTIONAL { <${workUri}> cdm:case-law_ecli ?ownEcli . }
-  OPTIONAL {
-    ?celexWork cdm:resource_legal_id_celex ${celexLiteral(celex)} .
-    ?celexWork cdm:case-law_ecli ?celexEcli .
-  }`
-        : '';
-      // The rulings against an act (#256) ride it as well, so an act struck down is never
-      // served as if CELLAR recorded no ruling. A case-law record reads its own fate among
-      // the case-law facts.
-      const rulingsSelect = caseLaw ? '' : `\n  ${VOIDING_RULINGS_SELECT}`;
-      const rulingsPattern = caseLaw ? '' : voidingRulingsPattern(actWork);
-      // The title is read in English and, for any other language, in that language
-      // too (#133), each through its own expression variable: which one is served
-      // is known only once the body settles on a language, and the metadata stays
-      // one query. MAX(STR()) rather than SAMPLE picks the same title on every call
-      // when the work carries several in that language.
-      const languageTitleSelect =
-        language === 'EN' ? '' : '\n  (MAX(STR(?languageTitleValue)) AS ?languageTitle)';
-      const languageTitlePattern =
-        language === 'EN'
-          ? ''
-          : `
-  OPTIONAL {
-    ?languageExpr cdm:expression_belongs_to_work <${workUri}> .
-    ?languageExpr cdm:expression_uses_language <${LANGUAGE_AUTHORITY_URI}${LANGUAGE_TO_ISO_639_2[language].toUpperCase()}> .
-    ?languageExpr cdm:expression_title ?languageTitleValue .
-  }`;
-      // The citation facts (#169) have their own query (#173), run beside the core
-      // one: the served work's ELI, and the act's OJ reference, typed dates of
-      // effect, and transposition deadlines. Folded into the core query, their
-      // OPTIONALs multiplied its rows and cost more than the two queries run apart.
-      //
-      // Every type of the work rides as one space-separated `?type` (#197), as on
-      // search rows, and the English title as its greatest value, so an empty title
-      // literal CELLAR records beside the real one (12020W/PRO/01) never wins. The
-      // row is one per date and in-force flag, whatever the row order.
-      const citationQuery = actCitationQuery(workUri, actWork, baseAct ? baseAct.celex : celex);
-      const coreQuery = `
-SELECT ?date ?inForce
-  (MAX(STR(?workCelex)) AS ?ownCelex)
-  (MAX(STR(?linkedSummary)) AS ?summaryLink)
-  (MAX(STR(?linkedProposal)) AS ?proposalLink)
-  (GROUP_CONCAT(DISTINCT STR(?typeValue); separator=" ") AS ?type)
-  (MAX(STR(?consDateValue)) AS ?consDate)
-  (MAX(STR(?titleValue)) AS ?title)
-  (MAX(STR(?endOfValidityDate)) AS ?endOfValidity)
-  (GROUP_CONCAT(DISTINCT STR(?incompleteWork); separator=" ") AS ?incompleteRepealers)
-  (GROUP_CONCAT(DISTINCT STR(?repealerCelex); separator=" ") AS ?repealedBy)${rulingsSelect}${ecliSelect}${languageTitleSelect}
-WHERE {${ecliPatterns}
-  OPTIONAL { <${workUri}> cdm:resource_legal_id_celex ?workCelex . }
-  OPTIONAL { ?linkedSummary cdm:summary_legislation_eu_summarizes_resource_legal <${actWork}> ; cdm:summary_legislation_eu_obsolete false . }
-  OPTIONAL { ?linkedProposal ${PROPOSES_AMENDMENT} <${actWork}> . }
-  OPTIONAL { <${workUri}> cdm:work_has_resource-type ?typeValue . }
-  OPTIONAL { <${workUri}> cdm:work_date_document ?date . }
-  OPTIONAL { <${workUri}> cdm:act_consolidated_date ?consDateValue . }
-  OPTIONAL {
-    ?expr cdm:expression_belongs_to_work <${workUri}> .
-    ?expr cdm:expression_uses_language <${ENG_LANGUAGE_URI}> .
-    ?expr cdm:expression_title ?titleValue .
-  }${languageTitlePattern}
-  OPTIONAL { <${actWork}> cdm:resource_legal_in-force ?inForce . }
-  OPTIONAL {
-    <${actWork}> cdm:resource_legal_date_end-of-validity ?endOfValidityDate .
-    FILTER(STR(?endOfValidityDate) != "${OPEN_ENDED_VALIDITY}")
-  }
-  OPTIONAL {
-    ?repealer cdm:resource_legal_repeals_resource_legal <${actWork}> .
-    ?repealer cdm:resource_legal_id_celex ?repealerCelex .
-  }
-  OPTIONAL {
-    ?incompleteWork cdm:resource_legal_repeals_resource_legal <${actWork}> .
-    ${INCOMPLETE_WORK}
-  }${rulingsPattern}
-} GROUP BY ?date ?inForce LIMIT 5`;
-      // Legal bases and EuroVoc subjects resolve inline (#67): each dimension
-      // query joins the identifying literal (CELEX / language-filtered
-      // skos:prefLabel) as an OPTIONAL and groups per URI, so the label rides the
-      // same round trip and a URI with no label still yields its row. Anchoring on
-      // VALUES ?work + BIND(IF(EXISTS ...)) with the pattern inside OPTIONAL (#299)
-      // returns a sentinel row distinguishing a zero-row full replica ("1") from a
-      // split-brain partial replica ("0") with zero extra requests.
-      const legalBasisQuery = `
-SELECT ?legalBasis (SAMPLE(?celexValue) AS ?celex) ?hasCelex WHERE {
-  VALUES ?work { <${actWork}> }
-  BIND(IF(EXISTS { ?work cdm:resource_legal_id_celex ?_c . }, 1, 0) AS ?hasCelex)
-  OPTIONAL {
-    <${actWork}> cdm:resource_legal_based_on_resource_legal ?legalBasis .
-    OPTIONAL { ?legalBasis cdm:resource_legal_id_celex ?celexValue . }
-  }
-} GROUP BY ?legalBasis ?hasCelex LIMIT ${META_DIMENSION_LIMIT}`;
-      const eurovocQuery = `
-SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
-  VALUES ?work { <${actWork}> }
-  BIND(IF(EXISTS { ?work cdm:resource_legal_id_celex ?_c . }, 1, 0) AS ?hasCelex)
-  OPTIONAL {
-    <${actWork}> cdm:work_is_about_concept_eurovoc ?eurovoc .
-    OPTIONAL {
-      ?eurovoc skos:prefLabel ?labelValue .
-      FILTER(LANG(?labelValue) = "${language.toLowerCase()}")
-    }
-  }
-} GROUP BY ?eurovoc ?hasCelex LIMIT ${META_DIMENSION_LIMIT}`;
-
-      const nationalQuery = `SELECT ?field (MIN(STR(?rawValue)) AS ?value) ?hasCelex WHERE {
-  VALUES ?work { <${workUri}> }
-  BIND(IF(EXISTS { ?work cdm:resource_legal_id_celex ?_c . }, 1, 0) AS ?hasCelex)
-  OPTIONAL {
-    VALUES (?predicate ?field) {
-      (cdm:measure_national_implementing_name_official_journal "journal")
-      (cdm:measure_national_implementing_number_official_journal "number")
-      (cdm:measure_national_implementing_page_official_journal "pages")
-      (cdm:measure_national_implementing_date_official_journal "publication_date")
-      (cdm:measure_national_implementing_date_notification "notification_date")
-    }
-    <${workUri}> ?predicate ?rawValue .
-  }
-} GROUP BY ?field ?hasCelex LIMIT 5`;
-      // A case-law record reads the facts CELLAR records on the case (#178), from
-      // its resolved work; any other act the legislative procedures it belongs to
-      // (#180), from its base act for a consolidated text. No case-law work links
-      // to a procedure dossier, so each kind sends only the query that can match.
-      // The article locations the act's amending acts changed (#188) are read
-      // alongside, for legislation only, and matched to the articles setting its dates
-      // of effect once the citation row is in.
-      //
-      // The corrigenda (#242) are read for the work served, never a consolidated text's
-      // base act: no corrigendum corrects a consolidated text (none of the 29,722
-      // corrects edges targets a sector-0 work, 2026-12-18), so one is not asked about.
-      // Case law sends no read either; eurlex_get_relations lists its rectification
-      // orders under corrected_by. Best-effort, as the unmerged-amendments read is, each
-      // ending at its own deadline inside the budget the call's queries share.
-      const [
-        coreBindings,
-        citationBindings,
-        agents,
-        legalBasisBindings,
-        eurovocBindings,
-        nationalBindings,
-        caseLawFacts,
-        proceduresResult,
-        dateAmendmentBindings,
-        unmergedAmendments,
-        corrigenda,
-      ] = await Promise.all([
-        sparqlSvc.query(coreQuery, ctx),
-        sparqlSvc.query(citationQuery, ctx),
-        fetchWorkAgents(sparqlSvc, actWork, ctx),
-        sparqlSvc.query(legalBasisQuery, ctx),
-        sparqlSvc.query(eurovocQuery, ctx),
-        celex.startsWith('7') ? sparqlSvc.query(nationalQuery, ctx) : Promise.resolve([]),
-        caseLaw
-          ? fetchCaseLawFacts(sparqlSvc, [workUri], CASE_LAW_FACTS, ctx)
-          : Promise.resolve(undefined),
-        caseLaw
-          ? Promise.resolve({ procedures: [], partialMetadata: false })
-          : fetchLegislativeProcedures(sparqlSvc, actWork, ctx),
-        caseLaw ? Promise.resolve([]) : sparqlSvc.query(dateAmendmentsQuery(actWork), ctx),
-        currentConsolidated && !caseLaw
-          ? fetchUnmergedAmendments(sparqlSvc, actWork, currentConsolidated.asOf, today, ctx)
-          : Promise.resolve(undefined),
-        caseLaw || isConsolidatedCelex(celex)
-          ? Promise.resolve(undefined)
-          : fetchCorrigenda(sparqlSvc, workUri, ctx),
-      ]);
-
-      /** One entry per distinct URI, carrying the companion literal when bound. */
-      const collectResolved = (
-        bindings: SparqlBinding[],
-        uriVariable: string,
-        literalVariable: string,
-      ): { uri: string; literal?: string }[] => {
-        const byUri = new Map<string, string | undefined>();
-        for (const b of bindings) {
-          const uri = CellarSparqlService.bindingValue(b, uriVariable);
-          if (!uri) continue;
-          const literal = CellarSparqlService.bindingValue(b, literalVariable);
-          if (!byUri.has(uri) || (literal && !byUri.get(uri))) byUri.set(uri, literal);
-        }
-        return [...byUri].map(([uri, literal]) => ({ uri, ...(literal ? { literal } : {}) }));
-      };
-
-      const hasMissingCelex = (bindings: readonly SparqlBinding[]) =>
-        bindings.some((b) => CellarSparqlService.bindingValue(b, 'hasCelex') === '0');
-
-      const first = coreBindings[0];
-      const [summaries, proposalGuidance] = await Promise.all([
-        CellarSparqlService.bindingValue(first, 'summaryLink')
-          ? fetchLegislationSummaries(sparqlSvc, actWork, language, ctx)
-          : [],
-        CellarSparqlService.bindingValue(first, 'proposalLink')
-          ? proposalNotice(sparqlSvc, actWork, ctx)
-          : undefined,
-      ]);
-      const citation = readActCitation(citationBindings[0]);
-      const nationalMeasure = NationalMeasureSchema.parse(
-        Object.fromEntries(
-          nationalBindings.flatMap((binding) => {
-            const field = CellarSparqlService.bindingValue(binding, 'field');
-            const raw = CellarSparqlService.bindingValue(binding, 'value');
-            // publication_date and notification_date carry CELLAR's undated placeholder too.
-            const value = field?.endsWith('_date') ? cellarDate(raw) : raw;
-            return field && value ? [[field, value]] : [];
-          }),
-        ),
-      );
-      const ownCelex = CellarSparqlService.bindingValue(first, 'ownCelex');
-      const consDate = cellarDate(CellarSparqlService.bindingValue(first, 'consDate'));
-      const unlinkedPartialConsolidated =
-        isConsolidatedCelex(celex) && !baseAct && consDate !== undefined;
-      const actWorkPartial =
-        !unlinkedPartialConsolidated &&
-        (isActCitationPartial(citationBindings[0]) ||
-          agents.partialMetadata ||
-          hasMissingCelex(legalBasisBindings) ||
-          hasMissingCelex(eurovocBindings) ||
-          proceduresResult.partialMetadata);
-      const partialMetadata =
-        partialWorks.has(workUri) ||
-        (!ownCelex && !(isConsolidatedCelex(celex) && consDate !== undefined)) ||
-        actWorkPartial ||
-        hasMissingCelex(nationalBindings);
-      const resourceType =
-        resolveResourceTypeLabels(CellarSparqlService.bindingValue(first, 'type')) ??
-        (consDate ? resolveResourceTypeLabels(CONS_TEXT_RESOURCE_TYPE_URI) : undefined);
-      const date = cellarDate(CellarSparqlService.bindingValue(first, 'date')) ?? consDate;
-      return {
+      return readDocumentMetadata(sparqlSvc, ctx, {
+        celex,
         workUri,
+        consolidationData,
         identityNotice,
-        partialMetadata,
-        summaries,
-        proposalGuidance,
-        nationalMeasure: Object.keys(nationalMeasure).length ? nationalMeasure : undefined,
-        baseActCelex: baseAct?.celex,
-        resourceType,
-        date,
-        title: CellarSparqlService.bindingValue(first, 'title'),
-        languageTitle: CellarSparqlService.bindingValue(first, 'languageTitle'),
-        ecli:
-          CellarSparqlService.bindingValue(first, 'ecli') ||
-          CellarSparqlService.bindingValue(first, 'anyEcli'),
-        inForce: CellarSparqlService.parseBoolean(
-          CellarSparqlService.bindingValue(first, 'inForce'),
-        ),
-        // Every date of effect is a real cdm:resource_legal_date_entry-into-force value
-        // (#187), sorted by date, so the first is the earliest entry into force.
-        entryIntoForce: citation.dates_of_effect?.[0]?.date,
-        // The MAX sees a no-date value only when the act records no real end date (#187).
-        endOfValidity: cellarDate(CellarSparqlService.bindingValue(first, 'endOfValidity'))?.slice(
-          0,
-          10,
-        ),
-        incompleteRepealers: CellarSparqlService.bindingValue(first, 'incompleteRepealers'),
-        repealedBy: (CellarSparqlService.bindingValue(first, 'repealedBy') ?? '')
-          .split(' ')
-          .filter(Boolean)
-          .sort(),
-        voidingRulings: readVoidingRulings(first),
-        citation,
-        agents,
-        legalBases: collectResolved(legalBasisBindings, 'legalBasis', 'celex').map(
-          ({ uri, literal }) => ({ work_uri: uri, ...(literal ? { celex_number: literal } : {}) }),
-        ),
-        eurovoc: collectResolved(eurovocBindings, 'eurovoc', 'label').map(({ uri, literal }) => ({
-          concept_uri: uri,
-          ...(literal ? { label: literal } : {}),
-        })),
-        caseLawFacts: caseLawFacts?.get(workUri),
-        procedures: proceduresResult.procedures,
-        dateAmendments: readDateAmendments(
-          dateAmendmentBindings,
-          citationBindings[0],
-          citation.deadlines,
-        ),
-        unmergedAmendments,
-        corrigenda,
-      };
+        partialWork: partialWorks.has(workUri),
+        language,
+        includeProcedureEvents: input.include_procedure_events,
+        today,
+      });
     };
 
     const fetchBody = (celex: string) =>
@@ -2338,15 +2113,28 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
         ? Promise.resolve(null)
         : contentSvc.fetchContent(celex, language, format, bodyRequest);
 
-    // Consolidation lookup + opt-in resolution (#29, #109). The lookup keys on the
-    // CELEX alone, so it starts at once and runs concurrently with CELEX
-    // resolution, the metadata, and the body. It names the act's current
-    // consolidated version and, for a consolidated text, its base act, which
-    // fetchMetadata awaits alongside the resolution. resolve "current_consolidated"
-    // must know which work to serve before fetching, so it awaits the lookup first
-    // — an inherent serial step on the opt-in path only. Whichever text is served,
-    // the lookup's base act is its base when it is a consolidated text.
-    const consolidation = findConsolidation(sparqlSvc, requestedCelex, ctx);
+    /**
+     * CELEX aliases can resolve a new work or reveal a partial replica before
+     * this read. Honor that result even if a previous page used another work.
+     * UTC day affects both consolidation and unmerged amendment queries.
+     */
+    ctx.signal.throwIfAborted();
+    const resolvedAlias = resolutions.get(requestedCelex);
+    const aliasResolution = resolvedAlias ? await resolvedAlias : undefined;
+    const snapshots = documentSnapshots(sparqlSvc);
+    const snapshotKey = JSON.stringify([
+      requestedCelex,
+      knownWorks.get(requestedCelex) ?? aliasResolution?.works.get(requestedCelex),
+      input.resolve,
+      language,
+      input.include_procedure_events,
+      today,
+    ]);
+    const resolvedCleanly = !partialWorks.size && !aliasResolution?.notice;
+    const snapshot = resolvedCleanly ? snapshots.get(snapshotKey) : undefined;
+    const consolidation = snapshot
+      ? Promise.resolve(snapshot.context)
+      : findConsolidation(sparqlSvc, requestedCelex, ctx);
     const contextOf = (celex: string) => (isConsolidatedCelex(celex) ? consolidation : undefined);
 
     let servedCelex = requestedCelex;
@@ -2354,7 +2142,10 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
     let body: Awaited<ReturnType<typeof fetchBody>>;
     let context: Awaited<typeof consolidation>;
 
-    if (input.resolve === 'current_consolidated') {
+    if (snapshot) {
+      ({ servedCelex, context, metaResult } = structuredClone(snapshot));
+      body = await fetchBody(servedCelex);
+    } else if (input.resolve === 'current_consolidated') {
       context = await consolidation;
       servedCelex = context.current?.celex ?? requestedCelex;
       [metaResult, body] = await Promise.all([
@@ -2370,6 +2161,11 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
         fetchBody(requestedCelex),
         consolidation,
       ]);
+    }
+
+    ctx.signal.throwIfAborted();
+    if (!snapshot && resolvedCleanly && metaResult?.complete) {
+      snapshots.set(snapshotKey, structuredClone({ servedCelex, context, metaResult }));
     }
 
     ctx.log.info('Document metadata fetch', {
@@ -2486,6 +2282,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
       dates_of_effect?: DateOfEffect[];
       deadlines?: Deadline[];
       end_of_validity?: string;
+      end_dates?: EndDate[];
       transposition_deadlines?: string[];
       procedures?: LegislativeProcedure[];
       corrigenda?: Corrigendum[];
@@ -2520,7 +2317,8 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
       };
       selected_sections?: SelectedSection[];
       structure_detected?: boolean;
-    } & CaseLawFacts = {
+    } & CaseLawFacts &
+      Partial<MatchPage> = {
       celex_number: servedCelex,
       content_mode: input.content_mode,
       content_available: false,
@@ -2539,7 +2337,11 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
     // body fell back to English. Without a body, the served language is the one
     // requested.
     const servedLanguage = body?.language ?? language;
-    const servedTitle = (servedLanguage !== 'EN' && metaResult.languageTitle) || metaResult.title;
+    const servedTitle = [
+      servedLanguage !== 'EN' ? metaResult.languageTitle : undefined,
+      metaResult.title,
+      metaResult.nationalDecision?.title,
+    ].find((value) => value?.trim());
     let parsedAdvocateGeneral: string | undefined;
     if (metaResult.title && isCaseLawCelex(servedCelex)) {
       /**
@@ -2566,7 +2368,10 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
     }
     // #178: each case-law fact is present only when CELLAR records a value for it.
     Object.assign(result, metaResult.caseLawFacts, voidingRulingFields(metaResult.voidingRulings));
-    if (metaResult.ecli) result.ecli = metaResult.ecli;
+    const ecli = metaResult.ecli || metaResult.nationalDecision?.ecli;
+    if (ecli) result.ecli = ecli;
+    if (metaResult.nationalDecision?.countries)
+      result.countries = metaResult.nationalDecision.countries;
     if (metaResult.date) result.date = metaResult.date;
     if (metaResult.resourceType) result.resource_type = metaResult.resourceType;
     // #33: surface every author. author_institution stays the primary (first) for
@@ -2599,6 +2404,9 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
     }
     // #169: the citation facts hold whatever in_force says.
     const { citation } = metaResult;
+    if (citation.end_dates) result.end_dates = citation.end_dates;
+    const recordedEnd = futureEnd(citation.end_dates, metaResult.inForce, today);
+    if (recordedEnd) result.end_of_validity = recordedEnd.date;
     if (citation.eli) result.eli = citation.eli;
     if (citation.oj_reference) result.oj_reference = citation.oj_reference;
     if (citation.dates_of_effect) result.dates_of_effect = citation.dates_of_effect;
@@ -2731,18 +2539,29 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
         // once against the HTML it was rendered from so its quoted headings are
         // told apart (#106) and a judgment's section headings found; an html or
         // xml body carries its own markup and is parsed here.
-        const structure = () =>
+        const structure = (): DocumentStructure =>
           body.headings
             ? {
                 headings: body.headings,
                 boundaries: body.boundaries ?? [],
-                paragraphs: body.paragraphs,
-                rankedBoundaries: body.rankedBoundaries,
-                deletedSpans: undefined,
+                ...(body.paragraphs ? { paragraphs: body.paragraphs } : {}),
+                ...(body.rankedBoundaries ? { rankedBoundaries: body.rankedBoundaries } : {}),
               }
             : readDocumentStructure(servedCelex, full, format, body.language);
 
-        if (input.outline) {
+        if (find) {
+          const { page, deletedActs } = findInBody(
+            full,
+            body.format,
+            find,
+            input.offset,
+            maxMatches,
+            body.format === 'text' ? undefined : structure(),
+          );
+          Object.assign(result, page);
+          result.content_chars_returned = 0;
+          if (deletedActs) deletedXmlNotice = formexDeletedNotice(deletedActs, 'excerpt text');
+        } else if (input.outline) {
           // Structure-only view: the detected headings and their offsets into the
           // same body the floor pages, no body text. Ignores offset/limit/select.
           // No parseable structure yields an empty outline, never an error. The
@@ -2876,7 +2695,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
             }
           }
         }
-        if (result.has_more && isCaseLawCelex(servedCelex)) caseLawStructure = structure();
+        if (!find && result.has_more && isCaseLawCelex(servedCelex)) caseLawStructure = structure();
       }
     }
 
@@ -2897,7 +2716,10 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
         : undefined;
     const partialMetadataNotice = metaResult.partialMetadata ? PARTIAL_METADATA_NOTICE : undefined;
     const trailingNotice = [
+      recordedEnd ? endNotice(recordedEnd) : undefined,
+      procedureEventNotice(metaResult.procedureEventsRead),
       body?.notice,
+      metaResult.nationalDecisionNotice,
       metaResult.proposalGuidance,
       metaResult.summaries === undefined
         ? 'CELLAR did not answer the lookup for legislation summaries.'
@@ -2934,7 +2756,10 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
       .join(' ');
     const withTrailingNotice = (guidance: string) =>
       trailingNotice ? `${guidance} ${trailingNotice}` : guidance;
-    if (result.has_more) {
+    const lastMatch = result.has_more && result.matches?.at(-1);
+    if (lastMatch) {
+      moreMatches(lastMatch, trailingNotice);
+    } else if (result.has_more) {
       const nextOffset = (result.content_offset ?? 0) + (result.content_chars_returned ?? 0);
       const cap =
         input.content_mode === 'full'
@@ -3063,6 +2888,11 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
       lines.push(`**Repealed by:** ${escList(result.repealed_by)}`);
     }
     if (result.end_of_validity) lines.push(`**End of validity:** ${esc(result.end_of_validity)}`);
+    if (result.end_dates?.length) {
+      lines.push(
+        `**End dates:** ${result.end_dates.map(({ date, type, act, provision }) => `${esc(date)} (${[type, act && esc(act), provision && esc(provision)].filter(Boolean).join(', ')})`).join(', ')}`,
+      );
+    }
     if (result.entry_into_force) {
       lines.push(`**Entry into force:** ${esc(result.entry_into_force)}`);
     }
@@ -3094,6 +2924,20 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
       lines.push(
         `**Procedure:** ${esc(procedure.reference)}${facts.length > 0 ? ` — ${facts.join('; ')}` : ''}`,
       );
+      for (const [label, steps] of [
+        ['Latest event', procedure.latest_events],
+        ['Event', procedure.events],
+      ] as const) {
+        for (const step of steps ?? []) {
+          const details = [
+            esc(step.date),
+            step.event && esc(step.event),
+            step.institutions && `institutions: ${escList(step.institutions)}`,
+            step.documents && `documents: ${escList(step.documents)}`,
+          ];
+          lines.push(`**${label}:** ${details.filter(Boolean).join(' — ')}`);
+        }
+      }
     }
     // #242: one line per corrigendum, its date when recorded and its languages.
     for (const corrigendum of result.corrigenda ?? []) {
@@ -3187,6 +3031,19 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
       // get their own line and the contiguous-window line is gated on
       // content_offset: neither returns a contiguous span, so describing either as
       // a character range would report a window that does not exist (#80).
+      if (result.matches) {
+        lines.push(
+          `**Body** (${result.content_mode}, find): searched the whole ${total}-character body in ${result.language} (${result.content_format}). ${result.matches_total} ${result.matches_total === 1 ? 'match' : 'matches'} in total, ${result.matches.length} shown, has_more ${result.has_more}. ${returned} body characters returned.`,
+        );
+        if (result.matches.length === 0 && result.matches_total)
+          lines.push('No more matches from this offset.');
+        for (const hit of result.matches) {
+          lines.push(
+            '',
+            `**Offset ${hit.offset}**${hit.section ? ` — ${esc(hit.section)}` : ''}: ${esc(hit.excerpt)}`,
+          );
+        }
+      }
       if (result.outline) {
         lines.push(
           `**Body** (${result.content_mode}, outline): structure only — ${result.outline.length} heading${result.outline.length === 1 ? '' : 's'} indexed over a ${total}-character body, ${returned} body characters returned.`,
@@ -3309,7 +3166,7 @@ SELECT ?eurovoc (SAMPLE(?labelValue) AS ?label) ?hasCelex WHERE {
             ? formatLiteralSource(result.content, result.content_format)
             : result.content,
         );
-      } else if (!result.outline && !result.selection) {
+      } else if (!result.outline && !result.selection && !result.matches) {
         lines.push('');
         lines.push(
           `*No content at offset ${start} — past the end of the ${total}-character body. Lower offset to read.*`,

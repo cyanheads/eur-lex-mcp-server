@@ -307,6 +307,153 @@ describe('fetchLegislativeProcedures', () => {
   });
 });
 
+describe('procedure events (#337)', () => {
+  const term = (value: string) => ({ type: 'literal', value });
+  const key = (value: string) => ({ type: 'uri', value: `${WORK}.${value}` });
+  const first = { ...row(flagged('2018/0135/CNS', 'adopted')), procedure: key('a') };
+  const second = {
+    ...row({ ...flagged('2021/0430/CNS', 'withdrawn'), withdrawalDate: '2026-10-29' }),
+    procedure: key('b'),
+  };
+  const signature = {
+    procedure: first.procedure,
+    event: key('01'),
+    eventDate: term('2026-09-16'),
+    eventLabel: term('Signature'),
+  };
+  const council = term('Council of the European Union');
+  const parliament = term('European Parliament');
+  const supplement = {
+    procedure: first.procedure,
+    event: key('02'),
+    eventDate: term('2026-10-02'),
+    eventLabel: term('Supplement'),
+  };
+  const withdrawal = {
+    procedure: second.procedure,
+    event: key('03'),
+    eventDate: term('2026-10-29'),
+    eventLabel: term('Withdrawal by Commission'),
+  };
+  const steps = [
+    {
+      ...signature,
+      institution: parliament,
+      eventWork: key('doc1'),
+      eventCelex: term('32026R2202'),
+    },
+    { ...signature, institution: council, eventWork: key('doc2') },
+    { ...signature, institution: council, eventWork: key('doc1'), eventCelex: term('32026R2202') },
+    supplement,
+    { ...supplement, event: key('04') },
+    withdrawal,
+  ];
+  const invoke = (events: Row[], full: boolean) => {
+    const query = vi.fn(async (q: string) =>
+      q.includes('cdm:event_legal_part_of_dossier') ? events : [second, first],
+    );
+    return { query, read: fetchLegislativeProcedures({ query }, WORK, createMockContext(), full) };
+  };
+  it('keeps distinct same-day events, both signing institutions and each document once, independent of row order', async () => {
+    const { query, read } = invoke(steps, true);
+    const result = await read;
+    expect(result.eventsRead).toBe('read');
+    const newest = { date: '2026-10-02', event: 'Supplement' };
+    const withdrawn = { date: '2026-10-29', event: 'Withdrawal by Commission' };
+    expect(result.procedures).toEqual([
+      {
+        reference: '2018/0135(CNS)',
+        status: 'adopted',
+        latest_events: [newest, newest],
+        events: [
+          {
+            date: '2026-09-16',
+            event: 'Signature',
+            institutions: ['Council of the European Union', 'European Parliament'],
+            documents: ['32026R2202', `${WORK}.doc2`],
+          },
+          newest,
+          newest,
+        ],
+      },
+      {
+        reference: '2021/0430(CNS)',
+        status: 'withdrawn',
+        withdrawal_date: '2026-10-29',
+        latest_events: [withdrawn],
+        events: [withdrawn],
+      },
+    ]);
+    expect((await invoke(steps.toReversed(), true).read).procedures).toEqual(result.procedures);
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(query.mock.calls[0]?.[0]).toContain('SELECT ?procedureRef ?procedure');
+    expect(query.mock.calls[1]?.[0]).toContain(`VALUES ?procedure { <${WORK}.b> <${WORK}.a> }`);
+    expect(query).toHaveBeenLastCalledWith(
+      expect.stringContaining('cdm:event_legal_contains_work'),
+      expect.anything(),
+      { timeoutMs: BEST_EFFORT_READ_TIMEOUT_MS },
+    );
+  });
+  it('does not join documents by default or add empty arrays to a procedure without events', async () => {
+    const { query, read } = invoke([steps[0]!], false);
+    const result = await read;
+    expect(result.procedures).toEqual([
+      {
+        reference: '2018/0135(CNS)',
+        status: 'adopted',
+        latest_events: [
+          { date: '2026-09-16', event: 'Signature', institutions: ['European Parliament'] },
+        ],
+      },
+      { reference: '2021/0430(CNS)', status: 'withdrawn', withdrawal_date: '2026-10-29' },
+    ]);
+    expect(query.mock.calls[1]?.[0]).not.toContain('cdm:event_legal_contains_work');
+  });
+  it('marks sparse records as incomplete and retains dated steps without invented labels', async () => {
+    const { read } = invoke(
+      [
+        { procedure: first.procedure, event: key('a'), eventDate: term('1001-01-01') },
+        { procedure: first.procedure, event: key('b'), eventDate: term('2026-10-01') },
+      ],
+      true,
+    );
+    const result = await read;
+    expect(result.eventsRead).toBe('partial');
+    expect(result.procedures[0]?.events).toEqual([{ date: '2026-10-01' }]);
+  });
+  it('never sends an unsafe dossier IRI', async () => {
+    const query = vi.fn(async () => [{ ...first, procedure: key('bad> ?s ?p ?o') }]);
+    const result = await fetchLegislativeProcedures({ query }, WORK, createMockContext());
+    expect(result.eventsRead).toBe('partial');
+    expect(query).toHaveBeenCalledTimes(1);
+  });
+  it('degrades only upstream failures and propagates aborts and bugs', async () => {
+    const fail = (error: Error, signal?: AbortSignal) =>
+      fetchLegislativeProcedures(
+        {
+          query: async (q: string) => {
+            if (q.includes('cdm:event_legal_part_of_dossier')) throw error;
+            return [second];
+          },
+        },
+        WORK,
+        createMockContext(signal ? { signal } : {}),
+        true,
+      );
+    const timeout = serviceUnavailable('timeout', { reason: 'sparql_timeout' });
+    await expect(fail(timeout)).resolves.toMatchObject({
+      eventsRead: 'unread',
+      procedures: [
+        { reference: '2021/0430(CNS)', status: 'withdrawn', withdrawal_date: '2026-10-29' },
+      ],
+    });
+    await expect(fail(timeout, AbortSignal.abort())).rejects.toBe(timeout);
+    const cancelled = new McpError(JsonRpcErrorCode.RequestCancelled, 'Request cancelled');
+    await expect(fail(cancelled)).rejects.toBe(cancelled);
+    await expect(fail(new TypeError('unexpected'))).rejects.toThrow(TypeError);
+  });
+});
+
 describe('fetchLegislativeProceduresBatch', () => {
   const WORK_EPRIVACY =
     'http://publications.europa.eu/resource/cellar/b54bd5d0-d809-11e6-ad7c-01aa75ed71a1';

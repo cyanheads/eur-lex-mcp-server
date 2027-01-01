@@ -157,6 +157,14 @@ function noBases(q: string) {
 
 // --- Service mock ---
 const mockQuery = vi.fn();
+const resolvedCreator = [
+  { agent: { type: 'uri', value: 'http://publications.europa.eu/resource/cellar/creator' } },
+];
+const isAuthorLookup = (q: string) => q.includes('SELECT DISTINCT ?agent WHERE');
+/** A page whose matching creators cannot all fit must retain its inline author pattern. */
+const manyCreators = Array.from({ length: 180 }, (_, n) => ({
+  agent: { type: 'uri', value: `http://publications.europa.eu/resource/cellar/creator-${n}` },
+}));
 let mockMaxResults = 100;
 vi.mock('@/services/cellar-sparql/cellar-sparql-service.js', () => ({
   getCellarSparqlService: () => ({
@@ -469,6 +477,54 @@ describe('eurlex_search_documents', () => {
     expect(notice).toMatch(/^No rows returned for keyword=.*trying a shorter keyword/);
     expect(notice).toContain('Retry later for recent acts.');
     expect(notice).not.toContain('No documents matched');
+  });
+
+  it('keeps English when present and reads national metadata for the selected page (#335)', async () => {
+    const celex = '82025DE0327(51)';
+    const uri = 'http://publications.europa.eu/resource/cellar/german';
+    const ecli = 'ECLI:DE:BGH:2025:270325UIZR186.17.0';
+    const title = 'BGH; 2025-03-27; I ZR 186/17';
+    mockQuery.mockImplementation(async (q: string) => {
+      if (isAuthorLookup(q)) return resolvedCreator;
+      if (q.includes('GROUP BY ?celex'))
+        return [
+          makeDocBinding(celex, { workUri: uri }),
+          makeDocBinding('82003XX1212(01)', { title: 'EFTA Court' }),
+          makeDocBinding('32016R0679'),
+        ];
+      if (!q.includes('cdm:work_title')) return [];
+      const nationalWork = { type: 'uri', value: uri };
+      return [
+        {
+          nationalWork,
+          nationalTitle: { value: title },
+          nationalCountry: {
+            value: 'http://publications.europa.eu/resource/authority/country/DEU',
+          },
+          nationalEcli: { value: ecli },
+        },
+        {
+          nationalWork: { value: 'http://publications.europa.eu/resource/cellar/82003XX1212(01)' },
+          nationalTitle: { value: 'Other title' },
+          nationalCountry: {
+            value: 'http://publications.europa.eu/resource/authority/corporate-body/EFTA_SUC',
+          },
+        },
+      ];
+    });
+    const result = await runToolContract(eurlex_search_documents, {
+      author_institution: 'Bundesgerichtshof',
+    });
+    const { documents } = eurlex_search_documents.output.parse(result.structuredContent);
+    expect(documents[0]).toMatchObject({ celex_number: celex, title, ecli, countries: ['DEU'] });
+    expect(documents[1]?.title).toBe('EFTA Court');
+    expect(documents[1]).not.toHaveProperty('countries');
+    expect(documents[2]).not.toHaveProperty('title');
+    const text = readCommonMark(contentText(result));
+    for (const value of [title, ecli, 'DEU']) expect(text).toContain(value);
+    const queries = mockQuery.mock.calls.filter(([q]) => q.includes('cdm:work_title'));
+    expect(queries).toHaveLength(1);
+    expect(queries[0]?.[0]).not.toContain('32016R0679');
   });
 
   // --- Happy paths ---
@@ -936,6 +992,105 @@ describe('eurlex_search_documents', () => {
     expect(text).toContain('**Type:** Implementing Directive');
   });
 
+  describe('Effective dates (#338)', () => {
+    const transposition = {
+      ...makeDocBinding('32025L0001', { date: '2025-01-01' }),
+      publicationDate: { type: 'literal', value: '2025-01-02' },
+      effectiveDates: { type: 'literal', value: '2027-01-30 2027-01-29 2027-01-30' },
+    };
+    it('pages once per CELEX by earliest matching date including inside the loading check', async () => {
+      mockQuery
+        .mockResolvedValueOnce([transposition, { incompleteActs: { type: 'literal', value: '2' } }])
+        .mockResolvedValue([]);
+      const filters = {
+        effective_from: '2027-01-01',
+        effective_to: '2027-06-30',
+        effective_type: 'transposition',
+        published_from: '2025-01-01',
+        date_from: '2025-01-01',
+        document_type: 'DIR',
+      };
+      const result = await runToolContract(eurlex_search_documents, filters);
+      expect(result.structuredContent).toMatchObject({
+        query_echo: filters,
+        documents: [
+          {
+            celex_number: '32025L0001',
+            date: '2025-01-01',
+            publication_date: '2025-01-02',
+            effective_dates: ['2027-01-29', '2027-01-30'],
+          },
+        ],
+        notice: expect.stringContaining('recently modified'),
+      });
+      expect(contentText(result)).toContain('**Effective dates:** 2027-01-29, 2027-01-30');
+      const [query] = searchQueries();
+      expect(query).toContain('cdm:directive_date_transposition ?effective');
+      expect(query).toContain('MIN(STR(?effective)) AS ?pageFirst');
+      expect(query).toContain('ORDER BY ?pageFirst STR(?celexNumber) LIMIT 21 OFFSET 0');
+      expect(query).toContain('ORDER BY ?firstEffective STR(?celex)');
+      expect(query).toContain('FILTER(?effective <= "2027-06-30"^^xsd:date)');
+    });
+
+    it.each([{ effective_from: '2027-01-01' }, { effective_to: '2027-01-31' }])(
+      'uses a single bound alone and suggests broadening an empty range %j',
+      async (filters) => {
+        mockQuery.mockResolvedValue([]);
+        const result = await runToolContract(eurlex_search_documents, filters);
+        expect(result.structuredContent).toMatchObject({
+          query_echo: { ...filters, effective_type: 'effect' },
+          documents: [],
+          notice: expect.stringContaining('expanding the effective date range'),
+        });
+        expect(searchQueries()[0]).toContain('cdm:resource_legal_date_entry-into-force ?effective');
+        expect(searchQueries()[0]).toContain('!STRSTARTS(STR(?celexNumber), "0")');
+      },
+    );
+
+    it.each([
+      [{ effective_type: 'deadline', keyword: 'oil' }, 'effective_type_without_range'],
+      [{ effective_from: '2027-02-29' }, 'invalid_date_range'],
+      [{ effective_from: '2027-01-04', effective_to: '2027-01-01' }, 'invalid_date_range'],
+      [{ effective_from: '', effective_to: '', effective_type: '' }, 'no_filters'],
+    ] as const)('rejects %j before querying', async (filters, reason) => {
+      const ctx = createMockContext({ errors: eurlex_search_documents.errors });
+      await expect(
+        eurlex_search_documents.handler(eurlex_search_documents.input.parse(filters), ctx),
+      ).rejects.toMatchObject({ data: { reason } });
+      expect(mockQuery).not.toHaveBeenCalled();
+    });
+
+    it('keeps the upper bound at the sort window and warns about repeated CELEX numbers', async () => {
+      mockQuery.mockResolvedValueOnce([transposition]).mockResolvedValue([]);
+      const result = await runToolContract(eurlex_search_documents, {
+        offset: 9999,
+        effective_to: '2027-06-30',
+        effective_type: 'transposition',
+      });
+      expect(result.structuredContent).toMatchObject({
+        has_more: false,
+        notice: expect.stringContaining('effective_from=2027-01-29, effective_to=2027-06-30'),
+      });
+      expect(contentText(result)).toContain('CELEX numbers can repeat');
+      expect(searchQueries()[0]).toContain('LIMIT 1 OFFSET 9999');
+    });
+
+    it('filters individual end axioms before paging and includes consolidations on request', async () => {
+      mockQuery.mockResolvedValue([]);
+      await runToolContract(eurlex_search_documents, {
+        effective_type: 'ENDS',
+        effective_from: '2027-01-01',
+        include_consolidated: true,
+      });
+      const [q] = searchQueries();
+      expect(q).toContain('annotatedTarget> ?effective');
+      expect(q).toContain('FIN/VAL/PART');
+      expect(q).toContain('FIN/MANDAT');
+      expect(q).not.toContain('!STRSTARTS(STR(?celexNumber), "0")');
+      for (const d of ['1001-01-01', '1002-02-02', '9999-12-31']) expect(q).toContain(d);
+    });
+  });
+
   describe('Official Journal publication dates (#308)', () => {
     it('pages by first publication, retaining the separate document date on both surfaces', async () => {
       mockQuery
@@ -1217,16 +1372,16 @@ describe('eurlex_search_documents', () => {
       expect(query).toMatch(/\}\s*UNION\s*\{\s*\?agent cdm:court_national_name/);
       expect(query).toContain('?agent skos:prefLabel ?agentLabel .');
       expect(query).toContain('FILTER(LANG(?agentLabel) = "en")');
-      // Once, where the query decides which works match: a dated search's page subquery.
       expect(query.split('cdm:court_national_name').length - 1).toBe(1);
-      expect(query).not.toContain('FILTER EXISTS');
+      expect(query).toContain('FILTER EXISTS { ?work cdm:work_created_by_agent ?agent . }');
+      expect(searchQueries()).toEqual([]);
     },
   );
 
   it.each([{}, { date_from: '2003-11-11', date_to: '2003-11-11' }])(
     'keeps authority authors required and paged with date bounds %j (#163 characterization)',
     async (dates) => {
-      mockQuery.mockResolvedValue([]);
+      mockQuery.mockResolvedValueOnce(resolvedCreator).mockResolvedValue([]);
       const result = await runToolContract(eurlex_search_documents, {
         author_institution: 'European Parliament',
         keyword: 'data protection',
@@ -1238,9 +1393,13 @@ describe('eurlex_search_documents', () => {
       const query = mockQuery.mock.calls[0]?.[0] as string;
       expect(query).toContain('?agent skos:prefLabel ?agentLabel');
       expect(query).toContain('FILTER(LANG(?agentLabel) = "en")');
-      expect(query).toContain('GROUP BY ?celexNumber');
-      expect(query).toContain('LIMIT 21 OFFSET 0');
-      expect(query).not.toMatch(/OPTIONAL\s*\{[^}]*work_created_by_agent/);
+      const [page] = searchQueries();
+      expect(page).toContain('GROUP BY ?celexNumber');
+      expect(page).toContain('LIMIT 21 OFFSET 0');
+      expect(page).toContain(
+        'VALUES ?agent { <http://publications.europa.eu/resource/cellar/creator> }',
+      );
+      expect(page).not.toMatch(/OPTIONAL\s*\{[^}]*work_created_by_agent/);
     },
   );
 
@@ -2985,6 +3144,44 @@ describe('eurlex_search_documents', () => {
   // --- #259: each row carries the in-force flag of the work it resolves to ---
 
   describe('row in-force flag (#259)', () => {
+    it('#333 keeps one search row with the base act’s latest future end and an independent matching date', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(new Date('2026-12-31T12:00:00Z'));
+        const celex = '02015L0849-20241230';
+        mockQuery.mockImplementation(async (q: string) => {
+          if (q.includes('GROUP BY ?celexNumber'))
+            return [{ ...makeDocBinding(celex), effectiveDates: literal('2027-01-31') }];
+          if (!isResolutionQuery(q)) return [];
+          expect(q).toContain('?inForceBase cdm:resource_legal_date_end-of-validity ?baseEnd');
+          return ['2027-07-09', '2027-01-31'].map((value) => ({
+            celexNumber: literal(celex),
+            work: iri(`${CELLAR}cons`),
+            baseInForce: literal('1'),
+            baseEnd: literal(value),
+          }));
+        });
+        const result = await runToolContract(eurlex_search_documents, {
+          effective_type: 'ends',
+          effective_from: '2027-01-01',
+          include_consolidated: true,
+        });
+        expect(result.structuredContent).toMatchObject({
+          total: 1,
+          documents: [
+            {
+              celex_number: celex,
+              in_force: true,
+              end_of_validity: '2027-07-09',
+              effective_dates: ['2027-01-31'],
+            },
+          ],
+        });
+        expect(contentText(result)).toContain('**End of validity:** 2027-07-09');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
     /** The works CELLAR holds under a CELEX, with the flags it records on each or on its base act. */
     interface FlaggedWork {
       baseInForce?: '0' | '1';
@@ -3137,6 +3334,7 @@ describe('eurlex_search_documents', () => {
     ): void {
       mockQuery.mockImplementation(async (q: string, ctx: { signal: AbortSignal }) => {
         if (isNarrowerCount(q)) return count(ctx.signal);
+        if (isAuthorLookup(q)) return resolvedCreator;
         return q.includes('GROUP BY ?celexNumber') ? rows : (noBases(q) ?? []);
       });
     }
@@ -3343,7 +3541,7 @@ describe('eurlex_search_documents', () => {
         expect(subquery).toMatch(
           /\} GROUP BY \?celexNumber ORDER BY DESC\(\?pageDate\) \?celexNumber LIMIT 21 OFFSET 20\n {2}\}$/,
         );
-        for (const filter of ['?agentLabel', '?kwTitle', '?inForce = true', '?selectedType']) {
+        for (const filter of ['VALUES ?agent', '?kwTitle', '?inForce = true', '?selectedType']) {
           expect(subquery, filter).toContain(filter);
         }
       },
@@ -3477,7 +3675,8 @@ describe('eurlex_search_documents', () => {
       });
       expect(structured.notice).toContain('author_institution=zzqx agency');
       expect(contentText(result)).toContain(`> ${structured.notice as string}`);
-      expect(searchQueries()[0]).toContain(`bif:contains "'zzqx agency'"`);
+      expect(mockQuery.mock.calls[0]?.[0]).toContain(`bif:contains "'zzqx agency'"`);
+      expect(searchQueries()).toEqual([]);
     });
 
     // --- #186: the broadening steps name only filters the call set ---
@@ -3964,9 +4163,11 @@ SELECT
 
     async function searchQuery(input: Record<string, unknown>): Promise<string> {
       mockQuery.mockImplementation(async (q: string) =>
-        q.includes('GROUP BY ?celexNumber')
-          ? [makeDocBinding('32024R0001', { date: '2024-03-15' })]
-          : [],
+        isAuthorLookup(q)
+          ? manyCreators
+          : q.includes('GROUP BY ?celexNumber')
+            ? [makeDocBinding('32024R0001', { date: '2024-03-15' })]
+            : [],
       );
       await eurlex_search_documents.handler(
         eurlex_search_documents.input.parse(input),
@@ -4003,9 +4204,11 @@ SELECT
 
     it('bounds a date_to-only search below in the page subquery, ahead of date_to (#159)', async () => {
       mockQuery.mockImplementation(async (q: string) =>
-        q.includes('GROUP BY ?celexNumber')
-          ? [makeDocBinding('31997L0066', { date: '1997-12-15' })]
-          : [],
+        isAuthorLookup(q)
+          ? resolvedCreator
+          : q.includes('GROUP BY ?celexNumber')
+            ? [makeDocBinding('31997L0066', { date: '1997-12-15' })]
+            : [],
       );
       const result = await runToolContract(eurlex_search_documents, {
         keyword: 'privacy',
@@ -4130,6 +4333,7 @@ SELECT
 
     it('matches author and a whole-CELEX keyword in the page subquery alone (#144)', async () => {
       mockQuery.mockImplementation(async (q: string) => {
+        if (isAuthorLookup(q)) return manyCreators;
         if (q.includes('GROUP BY ?celexNumber')) return [makeDocBinding('32016R0679')];
         return q.includes('VALUES ?kwCelex {')
           ? [{ kwCelex: { type: 'literal', value: '32016R0679' } }]
@@ -4891,7 +5095,7 @@ describe('eurlex_search_documents CELLAR failure contract (#145)', () => {
   ] as const)(
     'reports %s with its declared code and the tool’s recovery',
     async (reason, code, error, unsetFilters) => {
-      mockQuery.mockRejectedValue(error());
+      mockQuery.mockResolvedValueOnce(resolvedCreator).mockRejectedValue(error());
       const declared = eurlex_search_documents.errors?.find((e) => e.reason === reason);
 
       const result = await runToolContract(eurlex_search_documents, {
@@ -4972,12 +5176,13 @@ describe('eurlex_search_documents CELLAR failure contract (#145)', () => {
   });
 
   it('gives a timed-out page query of a call that set every listed filter the contract recovery alone', async () => {
-    mockQuery.mockRejectedValue(
-      serviceUnavailable('CELLAR SPARQL query timed out on Virtuoso', {
+    mockQuery.mockImplementation(async (q: string) => {
+      if (isAuthorLookup(q)) return resolvedCreator;
+      throw serviceUnavailable('CELLAR SPARQL query timed out on Virtuoso', {
         reason: 'sparql_timeout',
         retryable: false,
-      }),
-    );
+      });
+    });
 
     const result = await runToolContract(eurlex_search_documents, {
       document_type: 'REG',

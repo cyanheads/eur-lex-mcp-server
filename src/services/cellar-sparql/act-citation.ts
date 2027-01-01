@@ -14,6 +14,7 @@ import { LANGUAGE_AUTHORITY_URI } from './cdm-labels.js';
 import { BEST_EFFORT_READ_TIMEOUT_MS, isDegradableCellarError } from './cellar-read.js';
 import { CellarSparqlService } from './cellar-sparql-service.js';
 import { normalizePublicationsEli, PUBLICATIONS_ELI_NAMESPACE } from './eli-resolution.js';
+import { type EndDate, endDatePattern, readEndDates } from './end-dates.js';
 import { incompleteWorksNotice, withIncompleteWorks } from './incomplete-works.js';
 import { cellarDate } from './sort-window.js';
 import type { SparqlBinding } from './types.js';
@@ -50,6 +51,7 @@ export interface ActCitation {
   dates_of_effect?: DateOfEffect[];
   deadlines?: Deadline[];
   eli?: string;
+  end_dates?: EndDate[];
   oj_reference?: string;
   transposition_deadlines?: string[];
 }
@@ -127,6 +129,7 @@ SELECT
   (GROUP_CONCAT(DISTINCT CONCAT(STR(?entryIntoForceDate), "|", COALESCE(STR(?effectType), ""), "|", COALESCE(ENCODE_FOR_URI(STR(?effectComment)), "")); separator=" ") AS ?datesOfEffect)
   (GROUP_CONCAT(DISTINCT CONCAT(STR(?deadline), "||", COALESCE(ENCODE_FOR_URI(STR(?deadlineComment)), "")); separator=" ") AS ?deadlines)
   (GROUP_CONCAT(DISTINCT STR(?transpositionDate); separator=" ") AS ?transposition)
+  (GROUP_CONCAT(DISTINCT CONCAT(STR(?endDate), "||", COALESCE(ENCODE_FOR_URI(STR(?endDateComment)), "")); separator=" ") AS ?endDates)
   (MIN(CONCAT(COALESCE(STR(?ojIssueDate), ""), "|", COALESCE(STR(?ojIssueCollection), ""), "|", COALESCE(STR(?ojIssueNumber), ""), "|", COALESCE(STR(?ojIssueClass), ""))) AS ?ojIssue)
   (MIN(CONCAT(COALESCE(STR(?ojActDate), ""), "|", COALESCE(STR(?ojActCollection), ""), "|", COALESCE(STR(?ojActYear), ""), "|", COALESCE(STR(?ojActNumber), ""))) AS ?ojAct)
   (GROUP_CONCAT(DISTINCT CONCAT(STR(?ojEnglishFirst), "|", COALESCE(STR(?ojEnglishLast), "")); separator=" ") AS ?ojEnglishPages)${
@@ -161,6 +164,7 @@ WHERE {
     FILTER(STRSTARTS(STR(?eliAliasValue), "${PUBLICATIONS_ELI_NAMESPACE}"))
   }
   OPTIONAL { <${actWork}> cdm:directive_date_transposition ?transpositionDate . }
+  OPTIONAL { ${endDatePattern(`<${actWork}>`, '?endDate')} }
   OPTIONAL {
     <${actWork}> cdm:resource_legal_published_in_official-journal ?ojIssueWork .
     ?ojIssueWork cdm:publication_general_date_publication ?ojIssueDate ;
@@ -472,6 +476,20 @@ export function readActCitation(binding: SparqlBinding | undefined): ActCitation
     originalPages: pairs('ojOriginalPages'),
   });
   const datesOfEffect = readDatesOfEffect(value('datesOfEffect'));
+  const ends = new Map<string, EndDate>();
+  for (const { date, comment } of datedItems(value('endDates'))) {
+    if (date === '9999-12-31') continue;
+    for (const entry of readEndDates(date, comment.replace(COMMENT_TOKEN, '{$1}'))) {
+      ends.set(JSON.stringify(entry), entry);
+    }
+  }
+  const endDates = [...ends.values()].sort(
+    (a, b) =>
+      a.date.localeCompare(b.date) ||
+      a.type.localeCompare(b.type) ||
+      (a.act ?? '').localeCompare(b.act ?? '') ||
+      PROVISION_ORDER.compare(a.provision ?? '', b.provision ?? ''),
+  );
   const deadlines = readDeadlines(value('deadlines'));
   // A deadline CELLAR records with no date (#187) is dropped, real ones beside it kept.
   const transposition = [
@@ -491,6 +509,7 @@ export function readActCitation(binding: SparqlBinding | undefined): ActCitation
     ...(eli ? { eli } : {}),
     ...(ojReference ? { oj_reference: ojReference } : {}),
     ...(datesOfEffect.length > 0 ? { dates_of_effect: datesOfEffect } : {}),
+    ...(endDates.length ? { end_dates: endDates } : {}),
     ...(deadlines.length > 0 ? { deadlines } : {}),
     ...(transposition.length > 0 ? { transposition_deadlines: transposition } : {}),
   };

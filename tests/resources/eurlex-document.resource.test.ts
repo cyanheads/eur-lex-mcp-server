@@ -968,6 +968,33 @@ describe('eurlex_document_resource', () => {
       expect(result.advocates_general).toEqual(['Biondi']);
     });
 
+    it('#335: the resource reads the native work title, ECLI and country', async () => {
+      const celexNumber = '82003PT1111(51)';
+      mockQuery.mockImplementation(async (q: string) =>
+        q.includes('cdm:work_title')
+          ? [
+              {
+                nationalWork: { value: canonicalWork(celexNumber) },
+                nationalTitle: { value: 'Supremo Tribunal # SJ200311110031376' },
+                nationalEcli: { value: 'ECLI:PT:TEST:2003:1' },
+                nationalCountry: {
+                  value: 'http://publications.europa.eu/resource/authority/country/PRT',
+                },
+              },
+            ]
+          : fakeCellar(q),
+      );
+      const result = await eurlex_document_resource.handler(
+        { celexNumber },
+        createMockContext({ errors: eurlex_document_resource.errors }),
+      );
+      expect(result).toMatchObject({
+        title: 'Supremo Tribunal # SJ200311110031376',
+        countries: ['PRT'],
+        ecli: 'ECLI:PT:TEST:2003:1',
+      });
+    });
+
     it('#96: a national-court decision names the court', async () => {
       const result = await read('82003PT1111(51)');
 
@@ -1172,6 +1199,35 @@ describe('eurlex_document_resource', () => {
   // --- #169: the citation facts, read as eurlex_get_document reads them ---
 
   describe('citation facts (#169)', () => {
+    it('#333 reads the consolidated text’s future end from its base act', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(new Date('2026-12-31T12:00:00Z'));
+        mockQuery.mockImplementation(async (q: string) => {
+          if (!q.includes('AS ?endDates)')) return fakeConsolidationCellar(q);
+          expect(q).toContain(`<${WORK.aiAct}> cdm:resource_legal_date_end-of-validity ?endDate`);
+          return [
+            { endDates: { type: 'literal', value: '2027-07-31||%7BP%2FPAR%7D%2032026D1437' } },
+          ];
+        });
+        const params = eurlex_document_resource.params!.parse({
+          celexNumber: '02024R1689-20260727',
+        });
+        expect(
+          await eurlex_document_resource.handler(
+            params,
+            createMockContext({ errors: eurlex_document_resource.errors }),
+          ),
+        ).toMatchObject({
+          in_force: true,
+          end_of_validity: '2027-07-31',
+          end_dates: [{ date: '2027-07-31', type: 'extended', act: '32026D1437' }],
+          notice: expect.stringContaining('2027-07-31'),
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
     const read = async (celex: string) => {
       mockQuery.mockImplementation(fakeConsolidationCellar);
       const ctx = createMockContext({ errors: eurlex_document_resource.errors });
@@ -1411,6 +1467,55 @@ describe('eurlex_document_resource', () => {
   // --- #180: the legislative procedures, read as eurlex_get_document reads them ---
 
   describe('legislative procedures (#180)', () => {
+    it.each([true, false])(
+      '#337 preserves dossier status when the latest event lookup succeeds or fails (%s)',
+      async (ok) => {
+        const procedure = {
+          type: 'uri',
+          value: 'http://publications.europa.eu/resource/cellar/dossier',
+        };
+        mockQuery.mockImplementation(async (q: string) => {
+          if (q.includes('cdm:event_legal_part_of_dossier')) {
+            if (!ok) throw serviceUnavailable('event timeout', { reason: 'sparql_timeout' });
+            return [
+              {
+                procedure,
+                event: { type: 'uri', value: 'urn:event' },
+                eventDate: { type: 'literal', value: '2024-07-12' },
+                eventLabel: { type: 'literal', value: 'Publication in the Official Journal' },
+              },
+            ];
+          }
+          const rows = await fakeConsolidationCellar(q);
+          return q.includes('cdm:procedure_code_interinstitutional_reference_procedure')
+            ? rows.map((r) => ({ ...r, procedure }))
+            : rows;
+        });
+        const params = eurlex_document_resource.params!.parse({
+          celexNumber: '02024R1689-20260727',
+        });
+        const result = await eurlex_document_resource.handler(
+          params,
+          createMockContext({ errors: eurlex_document_resource.errors }),
+        );
+        expect(result).toHaveProperty('procedures', [
+          {
+            reference: '2021/0106(COD)',
+            status: 'adopted',
+            adopted_acts: ['32024R1689'],
+            ...(ok
+              ? {
+                  latest_events: [
+                    { date: '2024-07-12', event: 'Publication in the Official Journal' },
+                  ],
+                }
+              : {}),
+          },
+        ]);
+        if (!ok)
+          expect(result).toMatchObject({ notice: expect.stringContaining('procedure events') });
+      },
+    );
     const read = async (celex: string) => {
       mockQuery.mockImplementation(fakeConsolidationCellar);
       const ctx = createMockContext({ errors: eurlex_document_resource.errors });

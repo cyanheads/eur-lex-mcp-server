@@ -1042,6 +1042,19 @@ describe('CellarSparqlService typed failures (#26)', () => {
         status: 500,
         body: `${body}\n\nSPARQL query:\nSELECT ?s WHERE { ?s ?p "query execution timed out" }`,
       });
+      // Exercise combined phrase diagnostics on the inline page, when the author list cannot fit.
+      const combined = 'keyword' in input && 'author_institution' in input;
+      if (combined) {
+        const bindings = Array.from({ length: 180 }, (_, i) => ({
+          agent: {
+            type: 'uri',
+            value: `http://publications.europa.eu/resource/cellar/creator-${i}`,
+          },
+        }));
+        vi.mocked(fetch).mockResolvedValueOnce(
+          Response.json({ head: { vars: ['agent'] }, results: { bindings } }),
+        );
+      }
       const result = await runToolContract(eurlex_search_documents, input);
       expect(result.structuredContent).toMatchObject({
         error: {
@@ -1051,6 +1064,26 @@ describe('CellarSparqlService typed failures (#26)', () => {
       });
       expect(result.content).toMatchObject([
         { text: expect.stringContaining(`Recovery: ${hint}`) },
+      ]);
+      expect(fetch).toHaveBeenCalledTimes(combined ? 2 : 1);
+    });
+
+    it('attributes a refusal at the creator lookup only to the author, even beside a title keyword', async () => {
+      stubFetchRaw({ ok: false, status: 500, body: tooLong });
+      const result = await runToolContract(eurlex_search_documents, {
+        keyword: 'Tribunal',
+        author_institution: 'Court',
+      });
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          data: {
+            reason: 'invalid_search_phrase',
+            recovery: { hint: 'Shorten author_institution.' },
+          },
+        },
+      });
+      expect(result.content).toMatchObject([
+        { text: expect.stringContaining('Shorten author_institution.') },
       ]);
       expect(fetch).toHaveBeenCalledTimes(1);
     });

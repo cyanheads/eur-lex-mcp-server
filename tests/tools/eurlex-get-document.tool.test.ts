@@ -152,6 +152,7 @@ describe('eurlex_get_document', () => {
 
   it.each([
     { offset: 9999 },
+    { find: 'ordinary', max_matches: 1 },
     { outline: true },
     { select: { articles: '99' } },
     { limit: 5 },
@@ -702,6 +703,8 @@ describe('eurlex_get_document', () => {
 
   it('advertises only reachable document error reasons', () => {
     expect(eurlex_get_document.errors?.map((entry) => entry.reason)).toEqual([
+      'invalid_find',
+      'conflicting_find',
       'invalid_identifier_args',
       'not_found',
       'content_challenge',
@@ -807,9 +810,9 @@ describe('eurlex_get_document', () => {
     });
 
     it('closes each reason with its own line, and only no_representation names the language', async () => {
-      const closings = await Promise.all(
-        REASONS.map(async (reason) => (await unavailable(reason)).closing),
-      );
+      // Each case configures the same content service mock.
+      const closings: string[] = [];
+      for (const reason of REASONS) closings.push((await unavailable(reason)).closing);
 
       expect(new Set(closings).size).toBe(3);
       for (const closing of closings) expect(closing).toMatch(/^\*.+\*$/);
@@ -1829,6 +1832,158 @@ describe('eurlex_get_document', () => {
         language: 'EN',
       });
     };
+
+    it('treats blank find as absent on an ordinary offset page', async () => {
+      mockStructured();
+      const response = await runToolContract(eurlex_get_document, {
+        celex_number: '32016R0679',
+        find: '  ',
+        offset: 1,
+        limit: 1,
+      });
+      expect(response.structuredContent).toMatchObject({ content: 'p', content_offset: 1 });
+    });
+
+    it('pages matches by raw position with whole-act counts and innermost labels', async () => {
+      mockStructured();
+      const args = {
+        celex_number: '32016R0679',
+        find: 'régulation',
+        max_matches: 1,
+        content_mode: 'full',
+      };
+      const first = STRUCTURED_BODY.indexOf('Regulation');
+      const second = STRUCTURED_BODY.lastIndexOf('Regulation');
+      const page = async (offset: number) => {
+        const response = await runToolContract(eurlex_get_document, { ...args, offset });
+        expect(response.structuredContent).toMatchObject({
+          matches_total: 2,
+          content_chars_total: STRUCTURED_BODY.length,
+          content_chars_returned: 0,
+          has_more: offset === 0,
+        });
+        expect(response.structuredContent).not.toHaveProperty('content');
+        expect(response.structuredContent).not.toHaveProperty('content_offset');
+        const text = response.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+        expect(text).toContain('2 matches');
+        expect(text).not.toContain('No content at offset');
+        return { result: eurlex_get_document.output.parse(response.structuredContent), text };
+      };
+      const a = await page(0);
+      expect(a.result?.matches).toEqual([
+        {
+          offset: first,
+          section: 'Article 1',
+          excerpt: expect.stringContaining('This Regulation lays down rules.'),
+        },
+      ]);
+      expect(a.text).toContain('Article 1');
+      expect(a.text).toContain(`offset=${first + 1}`);
+      const b = await page(first + 1);
+      expect(b.result?.matches).toEqual([
+        {
+          offset: second,
+          section: 'Article 2',
+          excerpt: expect.stringContaining('applies broadly'),
+        },
+      ]);
+      expect(b.text).toContain('Article 2');
+      const empty = await page(second + 1);
+      expect(empty.result?.matches).toEqual([]);
+      expect(empty.text).toContain('No more matches');
+    });
+
+    it.each([
+      [{ find: '— ! 🦉' }, 'invalid_find', 'letter or digit'],
+      [{ find: 'a', outline: true }, 'conflicting_find', 'paged or full'],
+      [{ find: 'a', select: 'Article 2' }, 'conflicting_find', 'paged or full'],
+      [{ find: 'a', content_mode: 'metadata' }, 'conflicting_find', 'paged or full'],
+    ] as const)('refuses %j before any reads', async (args, reason, hint) => {
+      const response = await runToolContract(eurlex_get_document, {
+        celex_number: '32016R0679',
+        ...args,
+      });
+      expect(response.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason, recovery: { hint: expect.stringContaining(hint) } },
+        },
+      });
+      expect(response.content).toEqual([
+        expect.objectContaining({ text: expect.stringContaining(reason) }),
+      ]);
+      expect(mockSparqlQuery).not.toHaveBeenCalled();
+      expect(mockFetchContent).not.toHaveBeenCalled();
+    });
+
+    it('distinguishes no visible match in a served body from unavailable text', async () => {
+      mockStructured();
+      const args = { celex_number: '32016R0679', find: 'oj-ti-art' };
+      const empty = await runToolContract(eurlex_get_document, args);
+      expect(empty.structuredContent).toMatchObject({
+        matches: [],
+        matches_total: 0,
+        has_more: false,
+        content_chars_total: STRUCTURED_BODY.length,
+        language: 'EN',
+      });
+      expect(empty.content[0]).toMatchObject({
+        text: expect.stringContaining(
+          `whole ${STRUCTURED_BODY.length}-character body in EN (html). 0 matches`,
+        ),
+      });
+      mockFetchContent.mockResolvedValue({
+        content: '',
+        contentAvailable: false,
+        language: 'EN',
+        format: 'html',
+        unavailabilityReason: 'upstream_failure',
+      });
+      const unavailable = await runToolContract(eurlex_get_document, args);
+      expect(unavailable.structuredContent).toMatchObject({
+        content_status: 'unavailable',
+        content_unavailability_reason: 'upstream_failure',
+      });
+      expect(unavailable.structuredContent).not.toHaveProperty('matches_total');
+      expect(unavailable.content[0]).toMatchObject({
+        text: expect.stringContaining('upstream_failure'),
+      });
+    });
+
+    it('counts overlapping hits and clamps only the find page, preserving literal excerpts on both surfaces', async () => {
+      mockStructured();
+      const raw = `🦉 &lt;foo&gt; [link](url) **a** &amp; ${'a'.repeat(102)}`;
+      mockFetchContent.mockResolvedValue({
+        content: raw,
+        contentAvailable: true,
+        language: 'EN',
+        format: 'html',
+      });
+      const args = { celex: '32016R0679', find: 'aa', max_chars: 1 };
+      const first = await runToolContract(eurlex_get_document, args);
+      expect(first.structuredContent).toMatchObject({
+        matches: expect.arrayContaining([
+          { offset: raw.indexOf('aa'), excerpt: `🦉 <foo> [link](url) **a** & ${'a'.repeat(102)}` },
+        ]),
+        matches_total: 101,
+        has_more: true,
+      });
+      expect(eurlex_get_document.output.parse(first.structuredContent).matches).toHaveLength(20);
+      const capped = await runToolContract(eurlex_get_document, { ...args, max_matches: 101 });
+      expect(capped.structuredContent).toMatchObject({
+        matches_total: 101,
+        has_more: true,
+        limit_clamp: { requested: 101, applied: 100 },
+      });
+      const hits = eurlex_get_document.output.parse(capped.structuredContent).matches;
+      expect(hits).toHaveLength(100);
+      expect(hits?.at(-1)?.offset).toBe(raw.indexOf('aa') + 99);
+      const rendered = readCommonMark(
+        capped.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n'),
+      );
+      expect(rendered).toContain('🦉 <foo> [link](url) **a** & ');
+      expect(rendered).toContain('101 → 100');
+    });
 
     it('outline: true returns the heading list with offsets and no body', async () => {
       const ctx = createMockContext({ errors: eurlex_get_document.errors });
@@ -4747,6 +4902,47 @@ describe('eurlex_get_document', () => {
       expect(text).not.toContain('76d5fb73');
     });
 
+    it('#335: a served expression outranks the full national work title on both surfaces', async () => {
+      const celex = '82003PT1111(51)';
+      const native = 'Supremo Tribunal de Justiça # SJ200311110031376';
+      mockSparqlQuery.mockImplementation(async (q: string) => {
+        if (q.includes('cdm:work_title'))
+          return [
+            {
+              nationalWork: uri(canonicalWork(celex)),
+              nationalTitle: literal(native),
+              nationalCountry: uri('http://publications.europa.eu/resource/authority/country/PRT'),
+              nationalEcli: literal('ECLI:PT:TEST:2003:1'),
+            },
+          ];
+        if (q.includes('cdm:work_has_resource-type'))
+          return [
+            {
+              celexNumber: literal(celex),
+              ...(q.includes('?languageTitle') ? { languageTitle: literal('Português') } : {}),
+            },
+          ];
+        return fakeCellar(q);
+      });
+      for (const [language, title] of [
+        ['en', native],
+        ['pt', 'Português'],
+      ] as const) {
+        const result = await runToolContract(eurlex_get_document, {
+          celex_number: celex,
+          language,
+          content_mode: 'metadata_only',
+        });
+        expect(result.structuredContent).toMatchObject({
+          title,
+          countries: ['PRT'],
+          ecli: 'ECLI:PT:TEST:2003:1',
+        });
+        for (const field of [title, 'PRT', 'ECLI:PT:TEST:2003:1'])
+          expect(readCommonMark(textOf(result))).toContain(field);
+      }
+    });
+
     it('#96: a national-court decision names the court by cdm:court_national_name', async () => {
       const result = await getDocument({ celex_number: '82003PT1111(51)' });
 
@@ -5179,6 +5375,43 @@ describe('eurlex_get_document', () => {
     const textOf = (result: Awaited<ReturnType<typeof getDocument>>) =>
       result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
     const REASON_FIELDS = ['repealed_by', 'entry_into_force', 'end_of_validity'] as const;
+    it('#333 retains the #111 repeal date and CELEX on an act no longer in force', async () => {
+      expect(structuredOf(await getDocument('31995L0046'))).toMatchObject({
+        in_force: false,
+        end_of_validity: '2018-05-24',
+        repealed_by: ['32016R0679'],
+      });
+    });
+
+    it('#333 reports future repeal on both surfaces without changing the flag', async () => {
+      vi.setSystemTime(new Date('2026-12-31T23:59:59Z'));
+      mockSparqlQuery.mockImplementation(async (q: string) => {
+        if (q.includes('AS ?datesOfEffect)')) {
+          return [
+            {
+              endDates: {
+                type: 'literal',
+                value: `2027-07-09||${encodedComment('{A/PAR} 32024L1640')}`,
+              },
+            },
+          ];
+        }
+        return fakeConsolidationCellar(q);
+      });
+      const result = await runToolContract(eurlex_get_document, {
+        celex_number: '32016R0679',
+        content_mode: 'metadata_only',
+      });
+      expect(structuredOf(result)).toMatchObject({
+        in_force: true,
+        end_of_validity: '2027-07-09',
+        end_dates: [{ date: '2027-07-09', type: 'repealed', act: '32024L1640' }],
+      });
+      expect(result.structuredContent).toMatchObject({
+        notice: expect.stringContaining('2027-07-09'),
+      });
+      expect(textOf(result)).toContain('2027-07-09 (repealed, 32024L1640)');
+    });
     const REASON_LINES = ['**Repealed by:**', '**Entry into force:**', '**End of validity:**'];
     const FD_335 = 'http://publications.europa.eu/resource/authority/fd_335/';
 
@@ -6155,6 +6388,58 @@ describe('eurlex_get_document', () => {
   // --- #180: the legislative procedures an act belongs to ---
 
   describe('legislative procedures (#180)', () => {
+    it.each([false, true])(
+      '#337 includes the newest event and gates the full timeline (%s)',
+      async (full) => {
+        const procedure = { type: 'uri', value: `${CELLAR}dossier` };
+        const event = { type: 'uri', value: `${CELLAR}dossier.01` };
+        mockSparqlQuery.mockImplementation(async (q: string) => {
+          if (q.includes('cdm:event_legal_part_of_dossier')) {
+            expect(q.includes('cdm:event_legal_contains_work')).toBe(full);
+            return [
+              {
+                procedure,
+                event,
+                eventDate: { type: 'literal', value: '2024-07-12' },
+                eventLabel: { type: 'literal', value: 'Publication in the Official Journal' },
+                ...(full
+                  ? {
+                      eventWork: { type: 'uri', value: `${CELLAR}work` },
+                      eventCelex: { type: 'literal', value: '32024R1689' },
+                    }
+                  : {}),
+              },
+            ];
+          }
+          const rows = await fakeConsolidationCellar(q);
+          return q.includes('cdm:procedure_code_interinstitutional_reference_procedure')
+            ? rows.map((r) => ({ ...r, procedure }))
+            : rows;
+        });
+        const result = await runToolContract(eurlex_get_document, {
+          celex_number: '32024R1689',
+          content_mode: 'metadata_only',
+          ...(full ? { include_procedure_events: true } : {}),
+        });
+        const latest = { date: '2024-07-12', event: 'Publication in the Official Journal' };
+        expect(structuredOf(result).procedures).toEqual([
+          {
+            ...AI_ACT_PROCEDURE,
+            latest_events: [latest],
+            ...(full ? { events: [{ ...latest, documents: ['32024R1689'] }] } : {}),
+          },
+        ]);
+        expect(textOf(result)).toContain(
+          '**Latest event:** 2024-07-12 — Publication in the Official Journal',
+        );
+        expect(
+          textOf(result).includes(
+            '**Event:** 2024-07-12 — Publication in the Official Journal — documents: 32024R1689',
+          ),
+        ).toBe(full);
+        expect(sent().filter((q) => q.includes('cdm:event_legal_part_of_dossier'))).toHaveLength(1);
+      },
+    );
     const getDocument = (celex: string) => {
       mockSparqlQuery.mockImplementation(fakeConsolidationCellar);
       return runToolContract(eurlex_get_document, {
@@ -6805,7 +7090,7 @@ describe('eurlex_get_document', () => {
       expect(input.resolve).toBe('as_requested');
     });
 
-    it('advertises content_mode in tools/list exactly as before', () => {
+    it('advertises the existing content_mode options and search behavior in tools/list', () => {
       const schema = z.toJSONSchema(eurlex_get_document.input, { io: 'input' }) as {
         properties: Record<string, unknown>;
       };
@@ -6814,7 +7099,7 @@ describe('eurlex_get_document', () => {
         enum: ['metadata_only', 'paged', 'full'],
         default: 'paged',
         description:
-          'How much of the body to return. "paged" (default) returns an offset/limit window; "full" requests from the start and returns at most 100000 characters with continuation metadata when more exists; "metadata_only" skips the content fetch. offset and limit apply only to "paged".',
+          'How much of the body to return. "paged" (default) returns an offset/limit window. "full" requests from the start and returns at most 100000 characters with continuation metadata when more exists. Both support find across the whole body. "metadata_only" skips the content fetch.',
       });
     });
   });
@@ -7739,7 +8024,7 @@ describe('eurlex_get_document', () => {
     it.each(['identifier', 'id'])(
       'still rejects %s, which could name any of the three identifier inputs',
       async (key) => {
-        const hint = `Unknown key ${key}. This tool accepts: celex_number, eli_uri, work_uri, resolve, language, format, content_mode, offset, limit, outline, include_recitals, select.`;
+        const hint = `Unknown key ${key}. This tool accepts: celex_number, eli_uri, work_uri, resolve, language, format, content_mode, offset, limit, find, max_matches, outline, include_procedure_events, include_recitals, select.`;
 
         const result = await callTool({ [key]: '32016R0679' });
 
@@ -9220,6 +9505,23 @@ describe('eurlex_get_document selection Body line after a cap cut, and outline g
       '</ENACTING.TERMS></CONS.DOC></CONS.ACT>',
     ].join('');
 
+    it('keeps Formex deletion notices when visible text in an excerpt was deleted', async () => {
+      serveBody('02014L0065-20260606', DELETED_XML, 'xml');
+      const { result, text, notice } = await run('02014L0065-20260606', {
+        format: 'xml',
+        find: 'deleted para',
+      });
+      expect(result.matches_total).toBe(2);
+      expect(result.matches?.[0]).toMatchObject({
+        offset: DELETED_XML.indexOf('Deleted para'),
+        section: 'Article 27',
+        excerpt: expect.stringContaining('Deleted para 1. Deleted para 2.'),
+      });
+      expect(text).toContain('Deleted para 1.');
+      expect(notice).toContain('32024L0790');
+      expect(text).toContain('32024L0790');
+    });
+
     it('#269: fires deletion notice on select and paged/full windows overlapping DELETED spans, naming each ACTIVE.DOC once, and stays silent on clean slices', async () => {
       serveBody('02014L0065-20260606', DELETED_XML, 'xml');
 
@@ -9676,7 +9978,10 @@ describe('eurlex_get_document truncation guidance by served CELEX family (#300)'
     if (celex === '02016R0679-20160504' && Object.keys(metaOpts).length === 0) {
       mockSparqlQuery.mockImplementation((q: string) => fakeConsolidationCellar(q));
     } else {
-      mockSparqlQuery.mockResolvedValue([makeMetaBinding({ celex, ...metaOpts })]);
+      const row = makeMetaBinding({ celex, ...metaOpts });
+      mockSparqlQuery.mockImplementation(async (q: string) =>
+        q.includes('cdm:work_title') ? [{ nationalWork: row.work }] : [row],
+      );
     }
     mockFetchContent.mockResolvedValue({
       content,

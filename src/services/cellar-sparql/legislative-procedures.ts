@@ -11,6 +11,7 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import { BEST_EFFORT_READ_TIMEOUT_MS, isDegradableCellarError } from './cellar-read.js';
 import { CellarSparqlService } from './cellar-sparql-service.js';
 import { isSafeSparqlIri } from './eli-resolution.js';
+import { type EventRead, type ProcedureTimeline, readProcedureEvents } from './procedure-events.js';
 import { queryRequestChunks } from './request-chunks.js';
 import type { SparqlBinding } from './types.js';
 
@@ -28,7 +29,7 @@ export interface LegislativeProcedureSummary {
 }
 
 /** One interinstitutional procedure; each optional field is absent when CELLAR records none. */
-export interface LegislativeProcedure extends LegislativeProcedureSummary {
+export interface LegislativeProcedure extends LegislativeProcedureSummary, ProcedureTimeline {
   /** CELEX of each act the procedure produced, sorted. */
   adopted_acts?: string[];
   /** `cdm:dossier_date_withdrawn`, on a procedure flagged withdrawn. */
@@ -37,6 +38,7 @@ export interface LegislativeProcedure extends LegislativeProcedureSummary {
 
 /** Procedures of one act, with a warning for a missing CELEX or dossier reference. */
 export interface LegislativeProceduresResult {
+  eventsRead: EventRead;
   partialMetadata: boolean;
   procedures: LegislativeProcedure[];
 }
@@ -143,7 +145,8 @@ function compareByReference(
 }
 
 /**
- * Read the interinstitutional procedures of `actWork` in one query: the dossiers
+ * Read the interinstitutional procedures of `actWork`, then fetch their events
+ * separately so an unavailable timeline cannot hide a dossier. Match the dossiers
  * carrying a procedure reference that the work is part of
  * (`cdm:work_part_of_dossier`, the link a proposal carries), that produced it
  * (`cdm:dossier_produces_resource_legal`, the only link most adopted acts carry), or
@@ -171,16 +174,17 @@ export async function fetchLegislativeProcedures(
   svc: Pick<CellarSparqlService, 'query'>,
   actWork: string,
   ctx: Context,
+  fullTimeline = false,
 ): Promise<LegislativeProceduresResult> {
   const query = `
-SELECT ?procedureRef ?hasCelex ?adopted ?withdrawn ?pending ?notAdopted ?withdrawalDate ?adoptedActs ?partialDossier WHERE {
+SELECT ?procedureRef ?procedure ?hasCelex ?adopted ?withdrawn ?pending ?notAdopted ?withdrawalDate ?adoptedActs ?partialDossier WHERE {
   {
     VALUES ?work { <${actWork}> }
     BIND(IF(EXISTS { ?work cdm:resource_legal_id_celex ?_c . }, 1, 0) AS ?hasCelex)
   }
   UNION
   {
-    SELECT ?procedureRef
+    SELECT ?procedureRef ?procedure
       (MAX(?_partial) AS ?partialDossier)
       (MAX(STR(?adoptedFlag)) AS ?adopted)
       (MAX(STR(?withdrawnFlag)) AS ?withdrawn)
@@ -214,6 +218,7 @@ SELECT ?procedureRef ?hasCelex ?adopted ?withdrawn ?pending ?notAdopted ?withdra
 
   let partialMetadata = false;
   const procedures: LegislativeProcedure[] = [];
+  const byDossier = new Map<string, LegislativeProcedure>();
   for (const b of await svc.query(query, ctx)) {
     if (CellarSparqlService.bindingValue(b, 'hasCelex') === '0') partialMetadata = true;
     if (CellarSparqlService.bindingValue(b, 'partialDossier') === '1') partialMetadata = true;
@@ -228,14 +233,17 @@ SELECT ?procedureRef ?hasCelex ?adopted ?withdrawn ?pending ?notAdopted ?withdra
     ]
       .filter(Boolean)
       .sort();
-    procedures.push({
+    const procedure: LegislativeProcedure = {
       reference: citedReference(stored),
       ...(status ? { status } : {}),
       ...(withdrawalDate ? { withdrawal_date: withdrawalDate } : {}),
       ...(adoptedActs.length > 0 ? { adopted_acts: adoptedActs } : {}),
-    });
+    };
+    procedures.push(procedure);
+    if (b.procedure?.value) byDossier.set(b.procedure.value, procedure);
   }
-  return { procedures: procedures.sort(compareByReference), partialMetadata };
+  const eventsRead = await readProcedureEvents(svc, byDossier, ctx, fullTimeline);
+  return { procedures: procedures.sort(compareByReference), partialMetadata, eventsRead };
 }
 
 /**

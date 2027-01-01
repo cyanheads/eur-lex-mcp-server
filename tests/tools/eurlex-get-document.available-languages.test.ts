@@ -330,6 +330,23 @@ describe('eurlex_get_document naming the languages a work is held in (#241)', ()
       expect(reads).toEqual([`${item}1`, `${item}2`]);
       expect(languagesQueries()).toHaveLength(1);
     });
+    it('searches the joined PDF text with its notices, language and raw offsets', async () => {
+      const { structured, text } = await call({ ...args, format: 'markdown', find: '1 statement' });
+      expect(structured).toMatchObject({
+        content_source: 'pdf',
+        content_format: 'text',
+        language: 'EN',
+        requested_language: 'FR',
+        matches_total: 1,
+        matches: [{ offset: 8, excerpt: 'Article 1 Statement' }],
+        has_more: false,
+      });
+      expect(text).toContain('Article 1 Statement');
+      expect(text).toContain('columns');
+      expect(text).toContain(`${item}2`);
+      expect(text).toContain('Offset 8');
+      expect(reads).toEqual([`${item}1`, `${item}2`]);
+    });
     it('reports actual holdings and links without extracting for XML', async () => {
       const { structured, text } = await call({ ...args, format: 'xml' });
       expect(structured.alternative_representations).toEqual(

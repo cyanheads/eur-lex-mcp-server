@@ -71,7 +71,7 @@ export async function proposalNotice(
   svc: Pick<CellarSparqlService, 'query'>,
   work: string,
   ctx: Context,
-): Promise<string | undefined> {
+): Promise<{ complete: boolean; notice: string | undefined }> {
   const query = `SELECT DISTINCT ?proposal ?proposalId ?proposalDate ?adopter ?terminal
     ?procedureRef ?_procedureType ?_procedureAlias ?_dossierType ?_dossierAlias ?_partial WHERE {
     ?proposal ${PROPOSES_AMENDMENT} <${work}> .
@@ -91,7 +91,7 @@ export async function proposalNotice(
     bindings = await svc.query(query, ctx, { timeoutMs: BEST_EFFORT_READ_TIMEOUT_MS });
   } catch (error) {
     if (!isDegradableCellarError(error, ctx.signal)) throw error;
-    return incomplete;
+    return { complete: false, notice: incomplete };
   }
   const proposals = new Map<string, string>();
   const excluded = new Set<string>();
@@ -125,5 +125,8 @@ export async function proposalNotice(
   const sentence = names.length
     ? `CELLAR lists amendment proposals ${names.join(', ')} without a recorded adopting act, adoption, withdrawal or non-adoption. This does not establish that they are pending. See amendment_proposed_by in eurlex_get_relations.`
     : undefined;
-  return [sentence, partial ? incomplete : undefined].filter(Boolean).join(' ') || undefined;
+  return {
+    complete: !partial,
+    notice: [sentence, partial ? incomplete : undefined].filter(Boolean).join(' ') || undefined,
+  };
 }
