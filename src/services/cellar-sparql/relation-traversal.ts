@@ -14,7 +14,12 @@ import { type CaseLawFacts, fetchCaseLawFacts } from './case-law-facts.js';
 import { ENG_LANGUAGE_URI, parseCaseLawTitle, resolveResourceTypeLabels } from './cdm-labels.js';
 import { BEST_EFFORT_READ_TIMEOUT_MS, isDegradableCellarError } from './cellar-read.js';
 import { CellarSparqlService } from './cellar-sparql-service.js';
-import { CITES_PREDICATE, citedArticleFilter, readCitations } from './citation-annotations.js';
+import {
+  CITES_PREDICATE,
+  citationEdge,
+  nationalReferences,
+  readCitations,
+} from './citation-annotations.js';
 import {
   CELEX_ALIAS_NAMESPACE,
   celexAliasUri,
@@ -27,6 +32,7 @@ import { INCOMPLETE_WORK, incompleteWorksNotice, withIncompleteWorks } from './i
 import type { CelexSector } from './keyword-match.js';
 import { citedReference, partialDossierPattern } from './legislative-procedures.js';
 import { ACTION_VALUES, CASE_ACTIONS, readRulings } from './lodged-case.js';
+import { fetchNationalDecisions } from './national-decisions.js';
 import { enrichProposals, PROPOSES_AMENDMENT } from './proposed-amendments.js';
 import { queryRequestChunks } from './request-chunks.js';
 import {
@@ -85,6 +91,8 @@ export function relationFields(r: WorkRelation) {
     ...(r.publicationDate ? { publication_date: r.publicationDate } : {}),
     ...(r.notificationDate ? { notification_date: r.notificationDate } : {}),
     ...(r.relatedTitle ? { related_title: r.relatedTitle } : {}),
+    ...(r.countries ? { countries: r.countries } : {}),
+    ...(r.ecli ? { ecli: r.ecli } : {}),
     ...(r.recordedAgainst ? { recorded_against: r.recordedAgainst } : {}),
     ...(r.resourceType ? { resource_type: r.resourceType } : {}),
     ...(r.procedureReferences ? { procedure_references: r.procedureReferences } : {}),
@@ -489,7 +497,7 @@ export function compactProvision(value: string): string {
 /**
  * The filter keeping a row only when CELLAR records its edge as reaching `article`: an
  * `interpreted_by` row by one of its recorded provisions, an incoming `cites` row by one
- * of its cited fragments ({@link citedArticleFilter}). Pushed into the paged query, so
+ * of its cited fragments ({@link citationEdge}). Pushed into the paged query, so
  * LIMIT, OFFSET, and the sentinel row count matching works alone.
  */
 function articleFilterClause(
@@ -500,7 +508,6 @@ function articleFilterClause(
   article: ArticleFilter,
 ): string {
   const [source, target] = edgeEnds(sourceTerm, related, direction);
-  if (predicate === CITES_PREDICATE) return citedArticleFilter(source, target, article);
   return `FILTER EXISTS { ${locationAxiom('?articleAxiom', source, predicate, target, '?articleLocation')} FILTER(REGEX(STR(?articleLocation), "${escapeSparqlLiteral(articleLocationPattern(article))}")) }`;
 }
 
@@ -567,8 +574,25 @@ function copyExclusion(related: string): string {
   return `FILTER NOT EXISTS { ${related} cdm:resource_legal_id_celex ?ownCelex . ${rival} }`;
 }
 
+/** Only national decisions can originate the additional citation paths. */
+function nationalCitations(
+  direction: 'outgoing' | 'incoming',
+  celex?: CelexConstraint,
+  outgoing?: readonly string[],
+) {
+  if (direction === 'outgoing') return outgoing;
+  return celex?.sectors?.includes('8') === false ? undefined : ('incoming' as const);
+}
+
 /** The triple from `source` to `target`, or the longer pattern a shared procedure or a case notice needs. */
-function relationEdge(source: string, predicate: string, target: string): string {
+function relationEdge(
+  source: string,
+  predicate: string,
+  target: string,
+  national: 'incoming' | readonly string[] | undefined,
+  article?: ArticleFilter,
+): string {
+  if (predicate === CITES_PREDICATE) return citationEdge(source, target, national, article);
   if (predicate === MEMBER_PREDICATE) {
     // Virtuoso miscorrelates EXISTS in this grouped query and admits bare objects.
     return `${target} ${MEMBERSHIP} ?dossier . ?dossier cdm:procedure_code_interinstitutional_reference_procedure ?procedureRef ; cdm:dossier_contains_work ${source} . FILTER(${source} != ${target}) ${source} ?property ?object .`;
@@ -591,10 +615,12 @@ function relationArm(
   celex?: CelexConstraint,
   article?: ArticleFilter,
   versions?: readonly TreatyVersion[],
+  outgoing?: readonly string[],
 ): string {
   const sourceTerm = versions ? VERSION_WORK : `<${workUri}>`;
   const [source, target] = edgeEnds(sourceTerm, '?relatedWork', direction);
-  const edge = `${versions ? `${versionValues(versions)}\n    ` : ''}${relationEdge(source, predicate, target)}`;
+  const national = nationalCitations(direction, celex, outgoing);
+  const edge = `${versions ? `${versionValues(versions)}\n    ` : ''}${relationEdge(source, predicate, target, national, article)}`;
   const celexFilter = celex
     ? celexFilters('?relatedCelex', celex)
         .map((filter) => `\n    ${filter}`)
@@ -627,9 +653,10 @@ function relationArm(
   const celexTriple = celex
     ? `?relatedWork cdm:resource_legal_id_celex ?relatedCelex .`
     : `OPTIONAL { ?relatedWork cdm:resource_legal_id_celex ?relatedCelex . }`;
-  const articleFilter = article
-    ? `\n    ${articleFilterClause(sourceTerm, '?relatedWork', predicate, direction, article)}`
-    : '';
+  const articleFilter =
+    article && predicate !== CITES_PREDICATE
+      ? `\n    ${articleFilterClause(sourceTerm, '?relatedWork', predicate, direction, article)}`
+      : '';
   // `?relatedDate` drives the per-direction ordering below; it stays OPTIONAL so
   // related works without a document date still return (they sort last under DESC).
   return `${edge}
@@ -719,6 +746,7 @@ function buildRelationQuery(
   article?: ArticleFilter,
   versions?: readonly TreatyVersion[],
   includeMeasureDates = false,
+  outgoing?: readonly string[],
 ): string {
   const actions = spec.predicate === ACTION_PREDICATE;
   const members = spec.predicate === MEMBER_PREDICATE;
@@ -736,7 +764,7 @@ function buildRelationQuery(
   const subquery = (direction: 'outgoing' | 'incoming') => {
     const [armVersions, armArticle] = direction === 'incoming' ? [versions, article] : [];
     return `{ ${projection}${armVersions ? recordedAgainst : ''} WHERE {
-    ${relationArm(workUri, spec.predicate, direction, celex, armArticle, armVersions)}
+    ${relationArm(workUri, spec.predicate, direction, celex, armArticle, armVersions, outgoing)}
   } ${paging} }`;
   };
   const page =
@@ -1232,14 +1260,19 @@ function continuationQuery(
   celex?: CelexConstraint,
   article?: ArticleFilter,
   versions?: readonly TreatyVersion[],
+  outgoing?: readonly string[],
 ): string {
   // Over a version set (#199) the edge reaches any version, and DISTINCT lists a work
   // whose edges reach two of them once per date and CELEX, as without one.
   const sourceTerm = versions ? VERSION_WORK : `<${workUri}>`;
   const [source, target] = edgeEnds(sourceTerm, '?work', direction);
-  const edge = `${versions ? `${versionValues(versions)} ` : ''}${relationEdge(source, predicate, target)}`;
+  const national = nationalCitations(direction, celex, outgoing);
+  const edge = `${versions ? `${versionValues(versions)} ` : ''}${relationEdge(source, predicate, target, national, article)}`;
   const select =
-    versions || predicate === MEMBER_PREDICATE || predicate === ACTION_PREDICATE
+    versions ||
+    predicate === MEMBER_PREDICATE ||
+    predicate === ACTION_PREDICATE ||
+    (predicate === CITES_PREDICATE && national)
       ? 'SELECT DISTINCT'
       : 'SELECT';
   const celexPattern = `${
@@ -1248,7 +1281,7 @@ function continuationQuery(
           .map((filter) => ` ${filter}`)
           .join('')}`
       : 'OPTIONAL { ?work cdm:resource_legal_id_celex ?celex }'
-  } ${copyExclusion('?work')}${article ? ` ${articleFilterClause(sourceTerm, '?work', predicate, direction, article)}` : ''}`;
+  } ${copyExclusion('?work')}${article && predicate !== CITES_PREDICATE ? ` ${articleFilterClause(sourceTerm, '?work', predicate, direction, article)}` : ''}`;
   return lastDate
     ? `${select} ?work ?celex ?date WHERE { ${edge} ?work cdm:work_date_document ?date . ${celexPattern} FILTER(?date <= "${lastDate}"^^xsd:date) } ORDER BY DESC(?date) ?work`
     : `${select} ?work ?celex WHERE { ${edge} ${celexPattern} FILTER NOT EXISTS { ?work cdm:work_date_document ?date } } ORDER BY ?work`;
@@ -1304,7 +1337,7 @@ const RELATION_CASE_LAW_FACTS = ['countries', 'procedure_types'] as const;
  *
  * `article` narrows `interpreted_by` to the rulings with a recorded provision in
  * that article ({@link articleLocationPattern}), and with `citations` set the incoming
- * side of `cites` to the works annotated as citing it ({@link citedArticleFilter}),
+ * side of `cites` to the works recorded as citing it ({@link citationEdge}),
  * pushed into the paged query and its window-end continuation; every other type, and
  * the outgoing side of `cites`, ignores it.
  *
@@ -1443,6 +1476,7 @@ export async function traverseRelations(
       ): Promise<{
         type: RelationType;
         bindings: SparqlBinding[];
+        outgoing?: Map<string, Set<string>>;
         celex?: CelexConstraint;
         versions?: readonly TreatyVersion[];
       }> => {
@@ -1472,8 +1506,13 @@ export async function traverseRelations(
         } else if (type === 'consolidated_version') {
           celex = {};
         }
+        const outgoing =
+          type === 'cites' && sourceCelex?.startsWith('8')
+            ? await nationalReferences(svc, workUri, ctx)
+            : undefined;
         return {
           type,
+          ...(outgoing ? { outgoing } : {}),
           bindings: await readPage(
             type,
             buildRelationQuery(
@@ -1485,6 +1524,7 @@ export async function traverseRelations(
               articleFor(type),
               versions,
               type === 'national_transposition',
+              outgoing ? [...outgoing.keys()] : undefined,
             ),
           ),
           ...(celex ? { celex } : {}),
@@ -1502,7 +1542,7 @@ export async function traverseRelations(
   const pageRowsByType = new Map<RelationType, WorkRelation[]>();
   const graphNotices: string[] = [];
   let hasMore = false;
-  for (const { type, bindings, celex, versions } of perType) {
+  for (const { type, bindings, celex, versions, outgoing } of perType) {
     const versionCelex = new Map(versions?.map((version) => [version.workUri, version.celex]));
     // Each row beside the date its page sorted it on, CELLAR's undated placeholder
     // included: the row reports a real date alone, and a window end continues from
@@ -1633,6 +1673,7 @@ export async function traverseRelations(
             celex,
             direction === 'incoming' ? articleFor(type) : undefined,
             direction === 'incoming' ? versions : undefined,
+            outgoing ? [...outgoing.keys()] : undefined,
           ),
         });
       }
@@ -1665,6 +1706,7 @@ export async function traverseRelations(
 
   const citesRows = options.citations ? pageRowsByType.get('cites') : undefined;
   if (citesRows) {
+    const outgoingReferences = perType.find(({ type }) => type === 'cites')?.outgoing;
     const versions = versionsFor('cites');
     followUps.push(
       (async () => {
@@ -1672,8 +1714,13 @@ export async function traverseRelations(
           const citations = await readCitations(
             svc,
             versions?.length
-              ? { workUri, citedTerm: VERSION_WORK, versionValues: versionValues(versions) }
-              : { workUri, citedTerm: `<${workUri}>` },
+              ? {
+                  workUri,
+                  outgoing: outgoingReferences,
+                  citedTerm: VERSION_WORK,
+                  versionValues: versionValues(versions),
+                }
+              : { workUri, outgoing: outgoingReferences, citedTerm: `<${workUri}>` },
             citesRows,
             ctx,
           );
@@ -1716,6 +1763,30 @@ export async function traverseRelations(
         })(),
       );
     }
+  }
+
+  const decisions = relations.filter((row) => row.relatedCelexNumber?.startsWith('8'));
+  if (decisions.length) {
+    followUps.push(
+      (async () => {
+        const national = await fetchNationalDecisions(
+          svc,
+          decisions.map((row) => ({
+            work_uri: row.relatedWorkUri,
+            celex_number: row.relatedCelexNumber,
+          })),
+          ctx,
+        );
+        if (national.notice) graphNotices.push(national.notice);
+        for (const row of decisions) {
+          const data = national.byWork.get(row.relatedWorkUri);
+          if (!data) continue;
+          if (!row.relatedTitle?.trim() && data.title) row.relatedTitle = data.title;
+          if (data.countries) row.countries = data.countries;
+          if (data.ecli) row.ecli = data.ecli;
+        }
+      })(),
+    );
   }
 
   if (options.caseLaw) {

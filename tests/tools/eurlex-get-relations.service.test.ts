@@ -429,10 +429,16 @@ it('sends the same relation queries as before the treaty version set outside its
   };
   const now: Record<string, { count: number; sha256: string }> = {};
   for (const [label, input] of Object.entries(cases)) {
-    // The copy exclusion (#209), measure-date joins (#221, #260), and consolidated alias
-    // UNION (#295) are normalized out to verify the other 14 types stayed byte-identical.
+    // Remove the national citation alternatives (#334), consolidated alias (#295),
+    // copy exclusion (#209) and measure dates (#221, #260) for the original digest.
     const queries = (await relationQueriesFor(input))
       .map(relationPage)
+      .map((q) =>
+        q.replace(
+          /\{ (\?relatedWork cdm:work_cites_work <[^>]+> \.) \} UNION \{ \?relatedWork cdm:case-law_national_based_on_resource_legal [^\n]+ \}/,
+          '$1',
+        ),
+      )
       .map((q) => withoutConsolidatedAliasFallback(withoutMeasureDates(withoutCopyExclusion(q))))
       .toSorted();
     now[label] = { count: queries.length, sha256: digest(queries) };
@@ -656,7 +662,7 @@ function treatyCellar(edges: Edge[], options: { failFacts?: number; failFollowUp
       }
       if (!query.includes('?relatedDateMax')) return respond([]);
       return respond(
-        query.split(' UNION ').flatMap((arm) => {
+        query.split(' UNION { SELECT').flatMap((arm) => {
           if (!arm.includes('BIND("incoming" AS ?direction)')) return [];
           const predicate = /\?relatedWork (cdm:[\w-]+) /.exec(arm)?.[1];
           const named = /\?relatedWork cdm:[\w-]+ <([^>]+)>/.exec(arm)?.[1];
@@ -1231,7 +1237,7 @@ it('leaves copies out of every relation arm before paging, each exclusion bindin
       (q) => !q.includes('cdm:act_consolidated_based_on_resource_legal'),
     );
     expect(nonConsolidated).toHaveLength(RELATION_TYPES.length - 1);
-    const arms = nonConsolidated.flatMap((query) => relationPage(query).split(' UNION '));
+    const arms = nonConsolidated.flatMap((query) => relationPage(query).split(' UNION { SELECT'));
     // cites reads both directions.
     expect(arms).toHaveLength(RELATION_TYPES.length);
     for (const arm of arms) {

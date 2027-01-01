@@ -383,6 +383,53 @@ describe('eurlex_document_relations_resource', () => {
     expect(sparql).toContain('REGEX(STR(?relatedCelex), "^72016L0680[A-Z]{3}")');
   });
 
+  it('includes national decision citations in the bounded summary without reading annotations (#334)', async () => {
+    const ctx = createMockContext({ errors: eurlex_document_relations_resource.errors });
+    const decision = `${CELLAR}decision`;
+    const route = routeQuery({ resolve: [makeResolveBinding(GDPR_WORK_URI)] });
+    mockQuery.mockImplementation(async (q: string) => {
+      if (q.includes('cdm:work_title'))
+        return [
+          {
+            nationalWork: { value: decision },
+            nationalTitle: { value: 'BGH; 2025-03-27; I ZR 186/17' },
+            nationalCountry: {
+              value: 'http://publications.europa.eu/resource/authority/country/DEU',
+            },
+            nationalEcli: { value: 'ECLI:DE:BGH:2025:270325UIZR186.17.0' },
+          },
+        ];
+      return q.includes('cdm:case-law_national_act_reference_european') &&
+        q.includes('cdm:case-law_national_based_on_resource_legal')
+        ? [
+            makeRelationBinding({
+              relatedWork: decision,
+              direction: 'incoming',
+              relatedCelex: '82025DE0327(51)',
+            }),
+          ]
+        : route(q);
+    });
+    const result = await eurlex_document_relations_resource.handler(
+      { celexNumber: '32016R0679' },
+      ctx,
+    );
+    expect(result).toMatchObject({
+      relations: [
+        {
+          relation_type: 'cites',
+          direction: 'incoming',
+          related_celex_number: '82025DE0327(51)',
+          related_work_uri: decision,
+          related_title: 'BGH; 2025-03-27; I ZR 186/17',
+          countries: ['DEU'],
+          ecli: 'ECLI:DE:BGH:2025:270325UIZR186.17.0',
+        },
+      ],
+    });
+    expect(mockQuery.mock.calls.some(([q]) => q.includes('?nationalFragment'))).toBe(false);
+  });
+
   // --- #85: national_transposition rows carry the member state ---
 
   it('carries related_member_state on national_transposition rows and on no other type (#85)', async () => {

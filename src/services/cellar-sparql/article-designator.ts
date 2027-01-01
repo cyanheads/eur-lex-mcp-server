@@ -150,12 +150,17 @@ const CITED_ORDINALS: Readonly<Record<string, string>> = { a: 'BIS?', c: 'QUAR?T
  * suffix (`A820`, `A82BIS`) never match. Of the 18,506 article fragments CELLAR writes in
  * these freer forms, among 1.36 million, 185 match no article, most of them doubly
  * lettered (`A08BISTER`), and none matches two (2026-12-21); the articles after the
- * first of a range or list are not read.
+ * first of a range or list are not read on ordinary annotations. National references
+ * explicitly give ranges as A15-A22 or A18-21. Match either endpoint, never an
+ * interior number or a paragraph suffix such as the 7 in A05P2-7.
  *
  * `T` opens an indent only before a digit, which no ending here starts with, so `17t`
  * matches `A17T` beside an ordinal; `AL1` is an *alinéa*, not Article 17a's `L1`.
  */
-export function citedArticlePattern(article: ArticleFilter): string {
+export function citedArticlePattern(
+  article: ArticleFilter,
+  kind: 'annotation' | 'national' = 'annotation',
+): string {
   const { number, letter } = article;
   const ordinal = letter ? (CITED_ORDINALS[letter] ?? latinOrdinal(letter)) : undefined;
   const suffixes = letter
@@ -167,5 +172,9 @@ export function citedArticlePattern(article: ArticleFilter): string {
         ...(ordinal ? [` ?${ordinal}`] : []),
       ]
     : [];
-  return `^${CITED_ARTICLE_CONTAINER}A ?0*${number}${alternation(suffixes)}${CITED_ARTICLE_END}`;
+  const start =
+    kind === 'national'
+      ? ` *(-?${CITED_ARTICLE_CONTAINER}A|A[0-9]+ *- *A?)`
+      : `${CITED_ARTICLE_CONTAINER}A`;
+  return `^${start} ?0*${number}${alternation(suffixes)}${CITED_ARTICLE_END}`;
 }

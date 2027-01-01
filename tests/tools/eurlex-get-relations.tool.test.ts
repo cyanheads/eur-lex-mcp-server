@@ -5251,6 +5251,7 @@ describe('eurlex_get_relations', () => {
         'publication_date',
         'notification_date',
         'related_title',
+        'ecli',
         'countries',
         'procedure_types',
         'referring_court',
@@ -6560,7 +6561,7 @@ describe('eurlex_get_relations', () => {
     OPTIONAL { ?relatedWork cdm:work_date_document ?relatedDate . }
     BIND("outgoing" AS ?direction)
   ${PAGING} UNION ${SELECT_ARM}
-    ?relatedWork cdm:work_cites_work <${GDPR_WORK_URI}> .
+    { ?relatedWork cdm:work_cites_work <${GDPR_WORK_URI}> . } UNION { ?relatedWork cdm:case-law_national_based_on_resource_legal <${GDPR_WORK_URI}> . <${GDPR_WORK_URI}> cdm:resource_legal_id_celex ?basisId . } UNION { ?relatedWork cdm:case-law_national_act_reference_european ?ref . <${GDPR_WORK_URI}> cdm:resource_legal_id_celex ?refId . FILTER(STRBEFORE(CONCAT(STR(?ref), "-"), "-")=STR(?refId)) }
     OPTIONAL { ?relatedWork cdm:resource_legal_id_celex ?relatedCelex . }
     ${COPY_EXCLUSION}
     OPTIONAL { ?relatedWork cdm:work_date_document ?relatedDate . }
@@ -6655,7 +6656,7 @@ describe('eurlex_get_relations', () => {
         if (typeof q !== 'string') return [];
         if (isResolutionQuery(q)) return resolveRowsFor(q, [makeResolveBinding(GDPR_WORK_URI)]);
         if (isProvisionsQuery(q) || isSummaryQuery(q)) return [];
-        return q.split(' UNION ').flatMap((arm) => {
+        return q.split(' UNION { SELECT').flatMap((arm) => {
           const incoming = /\?relatedWork (cdm:[\w-]+) </.exec(arm)?.[1];
           const outgoing = /> (cdm:[\w-]+) \?relatedWork \./.exec(arm)?.[1];
           const direction = incoming ? 'incoming' : 'outgoing';
@@ -7208,8 +7209,12 @@ describe('eurlex_get_relations CELLAR sort window (#154)', () => {
       `cites (outgoing): SELECT ?work ?celex WHERE { <${MERGER_WORK_URI}> cdm:work_cites_work ?work .`,
     );
     expect(notice).toContain(
-      `cites (incoming): SELECT ?work ?celex WHERE { ?work cdm:work_cites_work <${MERGER_WORK_URI}> .`,
+      `cites (incoming): SELECT DISTINCT ?work ?celex WHERE { { ?work cdm:work_cites_work <${MERGER_WORK_URI}> .`,
     );
+    expect(notice).toContain(
+      `?work cdm:case-law_national_based_on_resource_legal <${MERGER_WORK_URI}>`,
+    );
+    expect(notice).toContain('?work cdm:case-law_national_act_reference_european ?ref');
   });
 
   it('keeps every subquery of every relation type and direction inside the window', async () => {

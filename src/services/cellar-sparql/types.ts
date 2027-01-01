@@ -42,11 +42,13 @@ export interface WorkRelation {
   citations?: WorkCitation[];
   /**
    * Sorted ISO 3166-1 alpha-3 country codes from `cdm:case-law_originates_in_country`.
-   * Set on sector-6 case-law relations only, when the traversal reads case-law facts
+   * Set on sector-6 and sector-8 relations, when the traversal reads case-law facts
    * and CELLAR records at least one non-provisional country.
    */
   countries?: string[];
   direction: 'outgoing' | 'incoming';
+  /** ECLI recorded on a national decision. */
+  ecli?: string;
   /**
    * Lowest recorded notification date of a national implementing measure (`YYYY-MM-DD`),
    * work-level rather than directive-scoped. Set on `national_transposition` relations

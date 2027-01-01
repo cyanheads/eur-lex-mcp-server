@@ -180,12 +180,15 @@ const RelationsOutputSchema = z.object({
           related_title: z
             .string()
             .optional()
-            .describe('Related work English title; absent if unrecorded (no fallback language).'),
+            .describe(
+              'English title, falling back to the recorded work title for national decisions. Absent if unrecorded.',
+            ),
+          ecli: z.string().optional().describe('National decision ECLI, where recorded.'),
           countries: z
             .array(z.string())
             .optional()
             .describe(
-              'Originating alpha-3 country codes (sector-6 case law only); absent if none or lookup failed.',
+              'Originating alpha-3 country codes (case law in sectors 6 and 8); absent if none or lookup failed.',
             ),
           procedure_types: z
             .array(z.string())
@@ -253,7 +256,7 @@ const RelationsOutputSchema = z.object({
     .describe('Offset + applied limit; present when has_more is true.'),
   requested_relation_types: z
     .array(z.string())
-    .describe('Requested relation types (explicit list or all 27).'),
+    .describe(`Requested relation types (explicit list or all ${RELATION_TYPES.length}).`),
   member_states: z
     .array(z.string())
     .optional()
@@ -492,7 +495,7 @@ function articleNotice(
 export const eurlex_get_relations = tool('eurlex_get_relations', {
   title: 'Get CELLAR Relationship Graph',
   description:
-    'Traverse CDM links and shared procedures of an EU act: lodged cases and their rulings, proposed amendments, documents in the same procedure, what it amends or is amended by, what it repeals or is repealed by (explicit and implicit), its consolidated versions, national transposition measures (on a first page also counted per member state, naming the member states with none), its legal basis and the works adopted under it, the proposal it adopts (or, for a proposal, the act that adopted it), the CJEU rulings interpreting it (or, for a ruling, the acts it interprets), the rulings that annulled it, upheld its validity, declared it invalid, or dismissed an action against it (for a ruling, also those that set it aside or dismissed an appeal against it, and the works it annulled, set aside, upheld, declared invalid, or left standing), the corrigenda correcting it (or, for a corrigendum, the act it corrects), and works that cite it. Amendment, repeal, interpretation, adoption, annulment, validity, invalidity, and confirmation rows carry the provisions CELLAR records each edge as targeting, sector-6 case-law rows carry their originating countries, procedure types, referring court, and case reference where recorded, include_citation_paragraphs adds to cites rows the provision or paragraph cited and the paragraphs citing it, article narrows lodged_case and interpreted_by (and, with that input, the works citing this act) to one article, and related_sectors keeps only the related works of the named CELEX sectors (3 legal acts, 5 preparatory acts, 6 case law, …). Returns direct relations only, one hop from the act; procedure_documents reaches the other documents of a procedure through that procedure. Results are paginated per relation type and direction. Requires a CELEX number or CELLAR work URI.',
+    'Traverse CDM links and shared procedures of an EU act: lodged cases and their rulings, proposed amendments, documents in the same procedure, what it amends or is amended by, what it repeals or is repealed by (explicit and implicit), its consolidated versions, national transposition measures (on a first page also counted per member state, naming the member states with none), its legal basis and the works adopted under it, the proposal it adopts (or, for a proposal, the act that adopted it), the CJEU rulings interpreting it (or, for a ruling, the acts it interprets), the rulings that annulled it, upheld its validity, declared it invalid, or dismissed an action against it (for a ruling, also those that set it aside or dismissed an appeal against it, and the works it annulled, set aside, upheld, declared invalid, or left standing), the corrigenda correcting it (or, for a corrigendum, the act it corrects), and works that cite it. Citations include national decisions linked by legal basis or European reference, without implying how a court ruled. Amendment, repeal, interpretation, adoption, annulment, validity, invalidity, and confirmation rows carry the provisions CELLAR records each edge as targeting, national decisions carry their work title when English is missing, countries and ECLI where recorded, sector-6 case-law rows carry their originating countries, procedure types, referring court, and case reference where recorded, include_citation_paragraphs adds to cites rows the provision or paragraph cited and the paragraphs citing it, article narrows lodged_case and interpreted_by (and, with that input, the works citing this act) to one article, and related_sectors keeps only the related works of the named CELEX sectors (3 legal acts, 5 preparatory acts, 6 case law, …). Returns direct relations only, one hop from the act; procedure_documents reaches the other documents of a procedure through that procedure. Results are paginated per relation type and direction. Requires a CELEX number or CELLAR work URI.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     celex_number: z
@@ -559,7 +562,7 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
       .boolean()
       .default(false)
       .describe(
-        'Add citations to cites rows: which provision or paragraph each citation names and which paragraphs of the citing work make it (default false). One ruling can cite an act in dozens of places, so rows grow. Lets article narrow incoming cites rows. With an explicit relation_types, include cites.',
+        'Add citations to cites rows: which provision or paragraph each citation names and which paragraphs of the citing work make it (default false). National references can carry only the cited provision. Article ranges in those references match their explicit endpoints. One ruling can cite an act in dozens of places, so rows grow. Lets article narrow incoming cites rows. With an explicit relation_types, include cites.',
       ),
     related_sectors: z
       .array(
@@ -1225,7 +1228,6 @@ export const eurlex_get_relations = tool('eurlex_get_relations', {
 
     const relations = workRelations.map((r) => ({
       ...relationFields(r),
-      ...(r.countries ? { countries: r.countries } : {}),
       ...(r.procedureTypes ? { procedure_types: r.procedureTypes } : {}),
       ...(r.referringCourt ? { referring_court: r.referringCourt } : {}),
       ...(r.caseReference ? { case_reference: r.caseReference } : {}),
@@ -1388,6 +1390,7 @@ function formatRelationsPage(result: RelationsPage): { type: 'text'; text: strin
       const title = item.related_title ? ` · ${md(item.related_title)}` : '';
       lines.push(`- ${label}${memberState}${date}${publication}${notification}${title}`);
       if (item.countries) lines.push(`  - countries: ${item.countries.map(md).join(', ')}`);
+      if (item.ecli) lines.push(`  - ECLI: ${md(item.ecli)}`);
       if (item.procedure_types) {
         lines.push(`  - procedure types: ${item.procedure_types.map(md).join('; ')}`);
       }

@@ -33,8 +33,10 @@ interface Annotation {
 }
 interface Graph {
   annotations: Annotation[];
+  basedOn?: [string, string][];
   /** Edges as `[citing, cited]`. */
   edges: [string, string][];
+  national?: [string, string][];
   works: Record<string, Work>;
 }
 
@@ -63,6 +65,14 @@ function cellar(graph: Graph, fail: (query: string) => boolean = () => false) {
     );
   const ends = (direction: string, related: string, sources: string[]): [string, string][] =>
     sources.map((source) => (direction === 'incoming' ? [related, source] : [source, related]));
+  const references = (arm: string, a: string, b: string) =>
+    arm.includes('cdm:case-law_national_act_reference_european') ||
+    arm.includes(`"${works[b]?.celex}"^^xsd:string`)
+      ? (graph.national ?? []).flatMap(([from, value]) => {
+          const [celex, ...parts] = value.split('-');
+          return from === a && celex === works[b]?.celex ? [parts.join('-')] : [];
+        })
+      : [];
 
   const pageRows = (query: string) =>
     query.split(' UNION { SELECT').flatMap((arm) => {
@@ -74,6 +84,8 @@ function cellar(graph: Graph, fail: (query: string) => boolean = () => false) {
       const sectors = /IN \(([^)]*)\)/.exec(/SUBSTR[^\n]*/.exec(arm)?.[0] ?? '')?.[1];
       const written = /REGEX\(STR\(\?citedArticle\), "((?:[^"\\]|\\.)*)", "i"\)/.exec(arm)?.[1];
       const article = written && new RegExp(written.replaceAll('\\\\', '\\'), 'i');
+      const pattern = /REGEX\(STRAFTER\(STR\(\?ref\), "-"\), "([^"]+)"/.exec(arm)?.[1];
+      const nationalArticle = pattern && new RegExp(pattern, 'i');
       const copies = arm.includes('?citingCopy');
       const sole = arm.includes('FILTER NOT EXISTS { ?articleCitation');
       const [, limit = '0', offset = '0'] = /LIMIT (\d+) OFFSET (\d+)/.exec(arm) ?? [];
@@ -81,20 +93,28 @@ function cellar(graph: Graph, fail: (query: string) => boolean = () => false) {
         .filter((w) => !works[w]?.copy)
         .filter((w) => !sectors || sectors.includes(`"${works[w]?.celex?.[0]}"`))
         .filter((w) =>
-          ends(direction, w, sources).some(([a, b]) =>
-            edges.some(([citing, cited]) => citing === a && cited === b),
-          ),
-        )
-        .filter(
-          (w) =>
-            !article ||
-            annotations.some(
-              (a) =>
-                readFor(w, copies).includes(a.of) &&
-                a.cited.some((c) => sources.includes(c)) &&
-                (!sole || a.cited.length === 1) &&
-                a.to?.some((fragment) => article.test(fragment)),
-            ),
+          ends(direction, w, sources).some(([a, b]) => {
+            const national = references(arm, a, b);
+            if (
+              !article &&
+              arm.includes('cdm:case-law_national_based_on_resource_legal') &&
+              graph.basedOn?.some(([from, to]) => a === from && b === to)
+            )
+              return true;
+            if (national.some((fragment) => !nationalArticle || nationalArticle.test(fragment)))
+              return true;
+            if (!edges.some(([citing, cited]) => citing === a && cited === b)) return false;
+            return (
+              !article ||
+              annotations.some(
+                (a) =>
+                  readFor(w, copies).includes(a.of) &&
+                  a.cited.some((c) => sources.includes(c)) &&
+                  (!sole || a.cited.length === 1) &&
+                  a.to?.some((fragment) => article.test(fragment)),
+              )
+            );
+          }),
         )
         .sort(
           (a, b) => `${works[b]?.date}`.localeCompare(`${works[a]?.date}`) || a.localeCompare(b),
@@ -109,7 +129,11 @@ function cellar(graph: Graph, fail: (query: string) => boolean = () => false) {
             ? {
                 recordedAgainst: lit(
                   sources
-                    .filter((s) => edges.some(([a, b]) => a === w && b === s))
+                    .filter(
+                      (s) =>
+                        edges.some(([a, b]) => a === w && b === s) ||
+                        references(arm, w, s).length > 0,
+                    )
                     .map(uri)
                     .join(' '),
                 ),
@@ -130,7 +154,7 @@ function cellar(graph: Graph, fail: (query: string) => boolean = () => false) {
       return keyed.flatMap((related) =>
         ends(direction, related, sources).flatMap(([citing, cited]) => {
           const read = readFor(citing, copies);
-          return annotations.flatMap((a, node) =>
+          const ordinary = annotations.flatMap((a, node) =>
             read.includes(a.of) && a.cited.includes(cited) && (!sole || a.cited.length === 1)
               ? (a.to ?? [undefined]).flatMap((to) =>
                   (a.from ?? [undefined]).map((from) => ({
@@ -143,6 +167,14 @@ function cellar(graph: Graph, fail: (query: string) => boolean = () => false) {
                 )
               : [],
           );
+          return [
+            ...ordinary,
+            ...references(arm, citing, cited).map((fragment) => ({
+              relatedWork: { type: 'uri', value: uri(related) },
+              direction: lit(direction),
+              nationalFragment: lit(fragment),
+            })),
+          ];
         }),
       );
     });
@@ -158,6 +190,32 @@ function cellar(graph: Graph, fail: (query: string) => boolean = () => false) {
       const failed = fail(query);
       init.signal?.throwIfAborted();
       if (failed) return new Response('Virtuoso 37000 Error SP030: rejected', { status: 400 });
+      if (query.includes('SELECT ?ref WHERE')) {
+        const source = id(
+          /<([^>]+)> cdm:case-law_national_act_reference_european/.exec(query)?.[1] ?? '',
+        );
+        const bindings = (graph.national ?? [])
+          .filter(([from]) => from === source)
+          .map(([, ref]) => ({ ref: lit(ref) }));
+        return new Response(JSON.stringify({ head: { vars: [] }, results: { bindings } }));
+      }
+      if (query.includes('VALUES ?nationalWork')) {
+        const bindings = Object.keys(works)
+          .filter((k) => query.includes(`<${uri(k)}>`))
+          .map((k) => ({
+            nationalWork: lit(uri(k)),
+            ...(k === 'court'
+              ? {
+                  nationalTitle: lit('BGH; 2025-03-27; I ZR 186/17'),
+                  nationalCountry: lit(
+                    'http://publications.europa.eu/resource/authority/country/DEU',
+                  ),
+                  nationalEcli: lit('ECLI:DE:BGH:2025:270325UIZR186.17.0'),
+                }
+              : {}),
+          }));
+        return new Response(JSON.stringify({ head: { vars: [] }, results: { bindings } }));
+      }
       const bindings = isResolutionQuery(query)
         ? requestedCelex(query).flatMap((celex) =>
             Object.keys(works)
@@ -402,6 +460,137 @@ describe('eurlex_get_relations include_citation_paragraphs (#257)', () => {
     expect(Math.max(...queries.map((q) => Buffer.byteLength(q, 'utf8')))).toBeLessThanOrEqual(8192);
     // The case-law facts follow-ups go out beside them.
     expect(stats.maxInFlight).toBeGreaterThanOrEqual(followUps.length);
+  });
+});
+
+describe('national references (#334)', () => {
+  const graph: Graph = {
+    works: {
+      act: { celex: '32012R1215', date: '2012-12-12' },
+      court: { celex: '82025DE0327(51)', date: '2025-03-27' },
+      newer: { celex: '82026SI0204(51)', date: '2026-02-04' },
+      prior: { celex: '82016AT0331(01)', date: '2016-03-31' },
+      bare: { celex: '82024SI1120(51)', date: '2024-11-20' },
+      ruling: { celex: '62022CJ0757', date: '2024-07-11' },
+      agreement: { celex: '21994A0103(01)', date: '1994-01-03' },
+    },
+    edges: [
+      ['prior', 'act'],
+      ['newer', 'act'],
+    ],
+    basedOn: [
+      ['newer', 'act'],
+      ['bare', 'act'],
+    ],
+    national: [
+      ['court', '32012R1215-A07PT2'],
+      ['court', '32012R1215-A63P1PTA)'],
+      ['court', '62022CJ0757'],
+      ['court', '21994A0103(01)-A04(1)'],
+      ['court', ''],
+      ['court', 'ECJ C-185/07 Allianz'],
+      ['court', '32012R12150-A07'],
+      ['newer', '32012R1215-A73'],
+      ['newer', '32012R1215-A39'],
+    ],
+    annotations: [{ of: 'newer', cited: ['act'], to: ['A39'] }],
+  };
+  const args = {
+    celex_number: '32012R1215',
+    related_sectors: ['8'],
+    include_citation_paragraphs: true,
+  };
+  it('retains the ordinary annotation and empty page for an excluded sector', async () => {
+    cellar(graph);
+    const { page } = await call({ ...args, related_sectors: ['6'] });
+    expect(page.relations).toEqual([]);
+    expect((await call({ ...args, article: '39' })).page.relations[0]?.citations).toContainEqual({
+      cited: 'A39',
+    });
+  });
+  it('pages the union once per work and merges the recorded places', async () => {
+    const { queries } = cellar(graph);
+    const { page, text } = await call({ ...args, limit: 2 });
+    expect(celexOf(page)).toEqual(['82026SI0204(51)', '82025DE0327(51)']);
+    expect(page.relations[0]?.citations).toEqual([{ cited: 'A39' }, { cited: 'A73' }]);
+    expect(page.next_offset).toBe(2);
+    expect(readCommonMark(text)).toContain('A63P1PTA');
+    expect(page.relations[1]).toMatchObject({
+      countries: ['DEU'],
+      related_title: 'BGH; 2025-03-27; I ZR 186/17',
+      ecli: 'ECLI:DE:BGH:2025:270325UIZR186.17.0',
+    });
+    for (const value of [
+      'DEU',
+      'BGH; 2025-03-27; I ZR 186/17',
+      'ECLI:DE:BGH:2025:270325UIZR186.17.0',
+    ])
+      expect(readCommonMark(text)).toContain(value);
+    const second = await call({ ...args, limit: 2, offset: 2 });
+    expect(celexOf(second.page)).toEqual(['82024SI1120(51)', '82016AT0331(01)']);
+    expect(second.page.has_more).toBe(false);
+    const narrowed = await call({ ...args, article: '7' });
+    expect(celexOf(narrowed.page)).toEqual(['82025DE0327(51)']);
+    expect(narrowed.page.relations[0]?.citations).toEqual([
+      { cited: 'A07PT2' },
+      { cited: 'A63P1PTA' },
+    ]);
+    expect(
+      queries.some(
+        (q) =>
+          q.includes('cdm:case-law_national_act_reference_european') &&
+          q.includes('?articleCitation'),
+      ),
+    ).toBe(true);
+  });
+  it.each(['A15-A22', 'A15-22', 'A15 -A22'])(
+    'matches the explicit endpoints of %s',
+    async (fragment) => {
+      cellar({
+        ...graph,
+        national: [
+          ['court', `32012R1215-${fragment}`],
+          ['newer', '32012R1215-A15P1-22'],
+        ],
+      });
+      expect(celexOf((await call({ ...args, article: '15' })).page)).toEqual([
+        '82026SI0204(51)',
+        '82025DE0327(51)',
+      ]);
+      expect(celexOf((await call({ ...args, article: '22' })).page)).toEqual(['82025DE0327(51)']);
+      expect(celexOf((await call({ ...args, article: '21' })).page)).toEqual([]);
+    },
+  );
+  it('joins treaty versions before paging and preserves each version’s evidence', async () => {
+    const works = {
+      ...graph.works,
+      older: { celex: '12012E267', date: '2012-01-01' },
+      latest: { celex: '12016E267', date: '2016-01-01' },
+    };
+    cellar({
+      ...graph,
+      works,
+      national: [
+        ['court', '12012E267-PTB)'],
+        ['court', '12016E267-P2'],
+      ],
+    });
+    const { page } = await call({ ...args, celex_number: '12016E267' });
+    expect(celexOf(page)).toEqual(['82025DE0327(51)']);
+    expect(page.relations[0]).toMatchObject({
+      recorded_against: ['12012E267', '12016E267'],
+      citations: [{ cited: 'P2' }, { cited: 'PTB' }],
+    });
+  });
+  it('resolves complete identifiers and leaves bare CELEX references without places', async () => {
+    cellar(graph);
+    const { page } = await call({
+      celex_number: '82025DE0327(51)',
+      include_citation_paragraphs: true,
+    });
+    expect(celexOf(page, 'outgoing')).toEqual(['62022CJ0757', '32012R1215', '21994A0103(01)']);
+    expect(page.relations[0]).not.toHaveProperty('citations');
+    expect(page.relations[2]?.citations).toEqual([{ cited: 'A04(1)' }]);
   });
 });
 
