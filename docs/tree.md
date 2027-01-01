@@ -1,6 +1,6 @@
 # eur-lex-mcp-server - Directory Structure
 
-Generated on: 2026-12-30 03:32:40
+Generated on: 2027-01-01 05:00:59
 
 ```text
 eur-lex-mcp-server/
@@ -200,8 +200,12 @@ eur-lex-mcp-server/
 │   │   │   ├── citation-annotations.ts
 │   │   │   ├── consolidation-fields.ts
 │   │   │   ├── corrigenda.ts
+│   │   │   ├── document-author.ts
+│   │   │   ├── document-metadata.ts
 │   │   │   ├── eli-resolution.ts
+│   │   │   ├── end-dates.ts
 │   │   │   ├── eurovoc-hierarchy.ts
+│   │   │   ├── eurovoc-labels.ts
 │   │   │   ├── held-celex.ts
 │   │   │   ├── in-force.ts
 │   │   │   ├── incomplete-works.ts
@@ -211,8 +215,10 @@ eur-lex-mcp-server/
 │   │   │   ├── legislation-summaries.ts
 │   │   │   ├── legislative-procedures.ts
 │   │   │   ├── lodged-case.ts
+│   │   │   ├── national-decisions.ts
 │   │   │   ├── oj-reference.ts
 │   │   │   ├── preparatory-reference.ts
+│   │   │   ├── procedure-events.ts
 │   │   │   ├── proposed-amendments.ts
 │   │   │   ├── relation-traversal.ts
 │   │   │   ├── request-chunks.ts
@@ -229,6 +235,7 @@ eur-lex-mcp-server/
 │   │       ├── block-tags.ts
 │   │       ├── dom-elements.ts
 │   │       ├── eurlex-content-service.ts
+│   │       ├── find-in-body.ts
 │   │       ├── formex-package.ts
 │   │       ├── html-to-markdown.ts
 │   │       ├── image-markers.ts
@@ -283,6 +290,7 @@ eur-lex-mcp-server/
 │   │   ├── corrigenda.test.ts
 │   │   ├── eli-resolution.test.ts
 │   │   ├── eurlex-content-service.test.ts
+│   │   ├── find-in-body.test.ts
 │   │   ├── formex-package.test.ts
 │   │   ├── held-celex.test.ts
 │   │   ├── html-to-markdown.test.ts
@@ -292,6 +300,7 @@ eur-lex-mcp-server/
 │   │   ├── legal-bases.test.ts
 │   │   ├── legislative-procedures.test.ts
 │   │   ├── markdown-tables.test.ts
+│   │   ├── national-decisions.test.ts
 │   │   ├── oj-reference.test.ts
 │   │   ├── preparatory-reference.test.ts
 │   │   ├── request-chunks.test.ts
@@ -315,6 +324,7 @@ eur-lex-mcp-server/
 │   │   ├── eurlex-get-document.corrigenda.test.ts
 │   │   ├── eurlex-get-document.formex-package.test.ts
 │   │   ├── eurlex-get-document.markdown-tables.test.ts
+│   │   ├── eurlex-get-document.metadata-cache.test.ts
 │   │   ├── eurlex-get-document.proposals.test.ts
 │   │   ├── eurlex-get-document.summaries.test.ts
 │   │   ├── eurlex-get-document.tool.test.ts
@@ -327,6 +337,7 @@ eur-lex-mcp-server/
 │   │   ├── eurlex-lookup-celex.tool.test.ts
 │   │   ├── eurlex-query-sparql.tool.test.ts
 │   │   ├── eurlex-query-sparql.trailing-values.test.ts
+│   │   ├── eurlex-search-documents.authors.test.ts
 │   │   ├── eurlex-search-documents.folding.test.ts
 │   │   ├── eurlex-search-documents.tool.test.ts
 │   │   ├── partial-replica-fallback.test.ts

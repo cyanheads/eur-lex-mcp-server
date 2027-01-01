@@ -65,7 +65,7 @@ export const eurlex_browse_subjects = tool('eurlex_browse_subjects', {
     concepts: z.array(z.object({
       concept_uri: z.string().describe('Full EuroVoc concept URI, usable in the eurovoc_concept filter.'),
       pref_label: z.string().describe('Preferred label in the requested language.'),
-      concept_code: z.string().optional().describe('Numeric EuroVoc concept code.'),
+      concept_code: z.string().optional().describe('Recorded EuroVoc notation.'),
     })).describe('Matching EuroVoc concepts.'),
     total_found: z.number().int().describe('Total concepts returned.'),
     keyword: z.string().describe('Search keyword used.'),
@@ -243,8 +243,12 @@ src/
       citation-annotations.ts           # Places a citation is made from and to: the cites article filter and follow-up read
       consolidation-fields.ts           # Current version and supersession for the served CELEX
       corrigenda.ts                     # Corrigenda correcting a work: CELEX, date, and expression languages, read best-effort for eurlex_get_document
+      document-author.ts                # Resolve matching creators before document search, with fallback for large sets
+      document-metadata.ts              # Assemble metadata and cache complete reads with the consolidation decision
       eli-resolution.ts                 # ELI → work resolution, CELEX/ELI/work-URI normalizers, case-number grammar, SPARQL-safety and input-validity primitives
+      end-dates.ts                      # Validity date annotations and whole-act date filters
       eurovoc-hierarchy.ts              # EuroVoc narrower-concept match and count, and the broader concepts and narrower counts of a page of concepts
+      eurovoc-labels.ts                 # Cache language vocabularies and rank matching labels locally
       held-celex.ts                     # The CELEX CELLAR holds one numbering convention away from a CELEX that names no work, and the not_found naming them
       in-force.ts                       # CELLAR's in-force flag of a resolved work, a consolidated text's read from its base act
       incomplete-works.ts               # Same-response evidence for linked works missing both CELEX and date
@@ -254,8 +258,10 @@ src/
       legislative-procedures.ts         # Interinstitutional procedures of an act: reference, status, withdrawal date, and the acts produced
       joined-case.ts                    # Case aliases and joins shared by notices and case searches
       lodged-case.ts                    # Notice actions, matching rulings and joined cases
+      national-decisions.ts             # Sector-8 work titles, countries and ECLIs
       oj-reference.ts                   # Official Journal reference parser and resolution to the act's CELEX
       preparatory-reference.ts          # Commission document number and procedure reference parser and resolution to a CELEX
+      procedure-events.ts               # Latest steps and full timelines by dossier
       proposed-amendments.ts            # Proposals, partial and full adoption, outcome notices
       relation-traversal.ts             # Relation-type model, paged per-type traversal, and the per-member-state transposition count
       request-chunks.ts                 # Shared splitter: keyed lookups split to CELLAR's 8,192-byte request limit, sent 6 at a time
@@ -269,6 +275,7 @@ src/
       types.ts                          # SPARQL binding types
     eurlex-content/
       eurlex-content-service.ts         # EUR-Lex content API GET client, language fallback, body cache
+      find-in-body.ts                   # Visible-text matches with offsets in the served rendition
       pdf-text.ts                       # Verified PDF streams in document order and plain text extraction
       act-structure.ts                  # Outline and section selection over acts, rulings, guidelines and communications
       formex-package.ts                 # Zipped Formex 4 package reader (manifest-ordered parts)

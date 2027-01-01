@@ -56,13 +56,15 @@ CELLAR stores most relations one way only. The reverse-named predicates (`…ame
 | The proposal `?act` adopts | `?act cdm:resource_legal_adopts_resource_legal ?proposal` |
 | Proposed amendments | `?proposal cdm:resource_legal_proposes_to_amend_resource_legal ?act`. Check `?adopter cdm:resource_legal_partially_adopts_resource_legal ?proposal` as well as full adoption |
 | Legislative history | `?dossier cdm:dossier_contains_work ?member`. Require a procedure reference to identify the dossier |
+| Dated procedure steps | `?event cdm:event_legal_part_of_dossier ?dossier ; cdm:event_legal_date ?date`. Group documents and institutions by event URI within each dossier |
 | Preliminary questions | `?notice a cdm:communication_case_new ; (cdm:communication_case_new_submits_preliminary_question_resource_legal\|cdm:case-law_requests_interpretation_resource_legal) ?act`. Notices up to early 2015 carry only the second predicate. The axiom can name the article |
 | Actions for annulment | `?notice a cdm:communication_case_new ; (cdm:communication_case_new_requests_annulment_of_resource_legal\|cdm:case-law_requests_annulment_of_resource_legal) ?act`, split by date the same way |
 | Current summaries | `?summary cdm:summary_legislation_eu_summarizes_resource_legal ?act ; cdm:summary_legislation_eu_obsolete false` |
 | National measures transposing `?dir` | `?measure cdm:measure_national_implementing_implements_resource_legal ?dir` |
 | Citations | `?a cdm:work_cites_work ?b` (both directions are meaningful) |
+| National decisions | `?decision cdm:case-law_national_based_on_resource_legal ?act` points to a work. `cdm:case-law_national_act_reference_european` can hold a CELEX and a provision in one string, such as `32012R1215-A07PT2` |
 | Subjects | `?work cdm:work_is_about_concept_eurovoc ?concept` |
-| Authors | `?work cdm:work_created_by_agent ?agent . ?agent skos:prefLabel ?name` |
+| Authors | `?work cdm:work_created_by_agent ?agent . ?agent skos:prefLabel ?name` or `?agent cdm:court_national_name ?name` |
 | Joined cases and their AG opinions | `?ruling cdm:case-law_joins_case_court/owl:sameAs? ?joinedCase` — target IRIs take `/resource/case/celex%3A{CELEX}`, `/resource/case/{CELEX}`, or `/resource/case/{court}-{num}%2F{yy}[%20{suffix}]` (single-digit `{y}` for 2000–2009), either directly or via `owl:sameAs` on a `/resource/cellar/{uuid}` `cdm:case_court` node; a joined ruling's AG opinion is one hop away via `?ruling cdm:case-law_has_conclusions_opinion_advocate-general ?opinion` |
 | Dates | `cdm:work_date_document`, `cdm:resource_legal_date_entry-into-force`, `cdm:resource_legal_date_end-of-validity`, `cdm:resource_legal_date_deadline`, `cdm:directive_date_transposition`, `cdm:measure_national_implementing_date_notification`, `cdm:measure_national_implementing_date_official_journal` |
 | First Official Journal publication | Earliest `cdm:official-journal-act_date_publication` or `cdm:resource_legal_published_in_official-journal/cdm:publication_general_date_publication`. A later issue can be a reprint |
@@ -162,7 +164,7 @@ SELECT DISTINCT ?celex ?loc WHERE {
 }
 ```
 
-Directives whose transposition deadline falls in 2026:
+Directives whose transposition deadline falls in 2026. For a paged list use `eurlex_search_documents` with `effective_type: "transposition"` and the same bounds. The raw query returns one row per date.
 
 ```sparql
 SELECT DISTINCT ?celex ?deadline WHERE {
