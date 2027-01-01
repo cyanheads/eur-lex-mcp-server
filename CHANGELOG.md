@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.21.13](changelog/0.21.x/0.21.13.md) — 2026-12-31
+
+Search within an EU act, find legislation by effective date and follow national court citations and legislative timelines.
+
 ## [0.21.12](changelog/0.21.x/0.21.12.md) — 2026-12-30
 
 Proposal recitals stay selectable across Word style changes, and empty search pages keep retry guidance alongside CELLAR loading warnings.
